@@ -5,7 +5,7 @@
 <meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name=theme-color content=#101722>
 <meta name=referrer content=no-referrer>
-<title>Hagency Meet</title>
+<title>Hagency Meeting</title>
 <link rel=stylesheet href=/assets/styles.css>
 <script defer src=/assets/app.js></script>
 </head>
@@ -17,7 +17,7 @@
 <time id=clock>00:00</time>
 <b id=rec hidden data-t="● REC|● 录制中"></b>
 <button id=view></button>
-<button id=flip data-icon=flip data-t="Flip|翻转"></button>
+<button id=flip hidden data-icon=flip data-t="Flip camera|翻转镜头"></button>
 </header>
 <div id=sharing hidden>
 <span data-t="Sharing screen|正在共享屏幕"></span>
@@ -27,7 +27,7 @@
 <div id=brand>
 <a href="/">
 <svg viewBox="0 0 36 36" fill=#72d3df><rect width=36 height=36 rx="6"/><path fill=#101722 d="M8 9h6v7l8-4v-3h6v18h-6v-9l-8 4v5H8z"/></svg>
-Hagency <b>Meet</b>
+Hagency <b>Meeting</b>
 </a>
 <button id=lang></button>
 </div>
@@ -50,7 +50,7 @@ Hagency <b>Meet</b>
 <div class=tile id=preview>
 <span class=avatar></span>
 <video autoplay muted playsinline webkit-playsinline></video>
-<button id=switch data-icon=flip data-t="Flip camera|翻转镜头"></button>
+<button id=switch hidden data-icon=flip data-t="Flip camera|翻转镜头"></button>
 <div id=pills>
 <button id=audioOff></button>
 <button id=videoOff></button>

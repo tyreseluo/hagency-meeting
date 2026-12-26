@@ -14,15 +14,116 @@ const meeting = {live_started_at_ms:5000,server_now_ms:3666000,title:'Engineerin
 const person = {peer_id:'self',display_name:'Guest',audio_muted:false,video_muted:false};
 const host = {peer_id:'host',display_name:'Anna Lee',role:'host',audio_muted:false,video_muted:true};
 let browser;
+// Real Chromium capture tracks behind a deterministic device list. Expose a second
+// desktop input on demand and simulate a phone that enumerates only its active lens.
+async function cameraChecks(touch) {
+  const page=await browser.newPage({hasTouch:touch,isMobile:touch,viewport:touch?{width:390,height:844}:{width:1200,height:800}});
+  page.setDefaultTimeout(6000);
+  const errors=[];
+  page.on('pageerror',e=>errors.push(e));
+  await page.addInitScript(()=>{
+    const md=navigator.mediaDevices, capture=md.getUserMedia.bind(md);
+    window.calls=[];
+    window.cameras=1;
+    md.enumerateDevices=async()=>['audio','video'].flatMap(k=>
+      Array.from({length:k==='audio'?2:cameras},(_,i)=>({kind:k+'input',deviceId:k+i,label:k+i})));
+    md.getUserMedia=async constraints=>{
+      calls.push(constraints);
+      const k=Object.keys(constraints)[0], options=constraints[k];
+      const stream=await capture({[k]:true});
+      const [track]=stream.getTracks();
+      const facingMode=options.facingMode?.ideal;
+      track.getSettings=()=>({deviceId:options.deviceId?.exact||k+'0',facingMode});
+      if (k==='video') window.camera=track;
+      return stream;
+    };
+  });
+  const origin='https://cameras.invalid';
+  await page.route('**/*',route=>{
+    const url=new URL(route.request().url());
+    if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path(url.pathname.split('/').pop())});
+    if(url.pathname.endsWith('/preview'))return route.fulfill({json:meeting});
+    if(url.pathname.endsWith('/join-guest'))return route.fulfill({json:{state:'joined',session_ticket:'test',meeting}});
+    return route.fulfill({body:html,contentType:'text/html'});
+  });
+  await page.routeWebSocket('**/api/v1/ws',ws=>ws.onMessage(raw=>{
+    if(JSON.parse(raw).type==='auth')ws.send(JSON.stringify({type:'welcome',meeting,self_peer_id:'self',participants:[person]}));
+  }));
+  const show=(id,visible=true)=>page.waitForSelector('#'+id,{state:visible?'visible':'hidden'});
+  const count=()=>page.evaluate(()=>calls.length);
+  const changeCameras=async n=>{
+    await page.evaluate(n=>{
+      window.cameras=n;
+      navigator.mediaDevices.dispatchEvent(new Event('devicechange'));
+    },n);
+    await page.waitForFunction(n=>document.querySelector('#video').length===n+1,n);
+  };
+  await page.goto(origin+'/j/839204518');
+  await show('preview video');
+  await page.waitForSelector('#audioOff[aria-pressed=true]');
+  await page.waitForFunction(()=>document.querySelector('#video').value==='video0');
+  assert.equal(await page.evaluate(()=>matchMedia('(pointer:coarse)').matches),touch);
+  await show('switch',touch);
+  if(!touch) {
+    await changeCameras(2);
+    await show('switch');
+  }
+  await page.click('#videoOff');
+  await page.click('#audioOff');
+  await show('switch',false);
+  const off=await count();
+  await page.evaluate(()=>document.querySelector('#switch').click());
+  await page.selectOption('#audio','audio1');
+  if(!touch)await page.selectOption('#video','video1');
+  assert.equal(await count(),off);
+  await show('preview video',false);
+  assert.equal(await page.evaluate(()=>document.querySelector('#preview video').srcObject),null);
+  await page.click('#audioOff');
+  await page.click('#videoOff');
+  await show('switch');
+  assert.equal(await page.evaluate(()=>calls.at(-2).audio.deviceId.exact),'audio1');
+  if(!touch)assert.equal(await page.evaluate(()=>calls.at(-1).video.deviceId.exact),'video1');
+  const flip=async (id,expected)=>{
+    await page.evaluate(()=>window.beforeFlip=camera);
+    await page.click('#'+id);
+    await page.waitForFunction(()=>beforeFlip.readyState==='ended'&&camera!==beforeFlip&&camera.readyState==='live');
+    await show(id);
+    const requested=await page.evaluate(()=>calls.at(-1).video);
+    assert.equal(touch?requested.facingMode.ideal:requested.deviceId.exact,expected);
+  };
+  await flip('switch',touch?'environment':'video0');
+  await page.fill('#name','Tester');
+  await page.fill('#pin','023456');
+  await page.click('#enter');
+  await show('flip');
+  await page.waitForSelector('#tiles video');
+  await flip('flip',touch?'user':'video1');
+  if(!touch){
+    await changeCameras(1);
+    await show('flip',false);
+    await changeCameras(2);
+    await show('flip');
+  }
+  await page.click('#cam');
+  await show('flip',false);
+  const stopped=await count();
+  await page.evaluate(()=>document.querySelector('#flip').click());
+  assert.equal(await count(),stopped);
+  assert.equal(await page.evaluate(()=>camera.readyState),'ended');
+  assert.deepEqual(errors,[]);
+  await page.close();
+  console.log(touch?'Phone lens switching passed':'Desktop camera switching passed');
+}
 (async()=>{
   browser = await chromium.launch({executablePath:process.env.CHROME_PATH,args:[
     '--use-fake-device-for-media-stream','--use-fake-ui-for-media-stream','--auto-select-desktop-capture-source=Entire screen']});
+  for (const touch of [false,true]) await cameraChecks(touch);
   for (const mobile of [false,true]) {
     const viewport = mobile?{width:360,height:780}:{width:1300,height:800};
     const page = await browser.newPage({viewport,isMobile:mobile,hasTouch:mobile,locale:mobile?'zh-CN':'en-US'});
     page.setDefaultTimeout(10000);
     const errors=[], events=[], requests=[];
-    let sock,participants=[person,host];
+    let offline=false,sock,participants=[person,host];
     const event = msg=>sock.send(JSON.stringify(msg));
     page.on('pageerror',e=>{console.error(e);errors.push(e)});
     const origin = mobile?'http://192.0.2.1:8090':'https://meet.invalid';
@@ -31,7 +132,7 @@ let browser;
       const req=route.request();
       const url=new URL(req.url());
       if (url.pathname.startsWith('/assets/')) return route.fulfill({path:path(url.pathname.split('/').pop())});
-      if (url.pathname.endsWith('/preview')) return route.fulfill({json:meeting});
+      if (url.pathname.endsWith('/preview')) return offline?route.abort():route.fulfill({json:meeting});
       if (url.pathname.endsWith('/join-guest')) {
         const data=req.postDataJSON();
         requests.push(data);
@@ -76,12 +177,37 @@ let browser;
     await click('next');
     await check('lobby');
     await check('pin');
+    assert.equal(await page.title(),'Hagency Meeting');
+    assert.equal((await page.textContent('#brand a')).trim(),'Hagency Meeting');
+    // Expose only the lobby poll callback so the retry tests don't sleep for 10s.
+    await page.addInitScript(()=>{
+      if (!location.search.includes('code=')) return;
+      const schedule=window.setInterval;
+      window.setInterval=(fn,ms,...args)=>{
+        if(ms===10000) window.pollLobby=fn;
+        return schedule(fn,ms,...args);
+      };
+    });
     meeting.locked=true;
     await page.goto(origin+'/?code=839-204-518');
     await check('error');
     assert(await page.isDisabled('#enter'));
+    await check('refresh',false);
+    assert.equal(await page.textContent('#meta'),'');
+    assert(!(await page.innerText('#lobby')).includes(meeting.host_display_name));
     meeting.locked=false;
+    meeting.participant_count=7;
+    await page.evaluate(()=>window.pollLobby());
+    await page.waitForFunction(()=>document.querySelector('#state').textContent.startsWith('7 '));
+    await check('refresh',false);
+    await check('error',false);
+    offline=true;
+    await page.evaluate(()=>window.pollLobby());
+    await check('refresh');
+    offline=false;
+    meeting.participant_count=2;
     await click('refresh');
+    await check('refresh',false);
     await check('error',false);
     assert(await page.isEnabled('#enter'));
     await page.goto(origin+(mobile?'/room/?lang=zh#?roomId=839204518&pwd=bad':'/j/839-204-518?pwd=good%26more&lang=en'));
@@ -109,6 +235,7 @@ let browser;
     await click('lang');
     await click('enter');
     await check('error');
+    await check('refresh',false);
     assert.equal(await page.textContent('#error'),mobile?'请输入 6 位入会密码':'Enter the 6-digit passcode');
     assert(await page.locator('#pin').evaluate(e=>e===document.activeElement));
     await fill('pin','12345x');
@@ -197,7 +324,7 @@ let browser;
       event({type:'host_control_applied',command:{action:'mute_peer',peer_id:'self'}});
       await expectEvent('update_media_state',m=>m.audio_muted);
       await click('mic');
-      await click('flip');
+      await check('flip',false);
     } else {
       await click('share');
       await check('sharing');
@@ -555,6 +682,13 @@ let browser;
     await page.waitForFunction(()=>document.querySelector('#preview video').videoWidth===320);
     await size('demo');
     assert(await page.isChecked('#sim'));
+    await check('switch',false);
+    assert(await page.evaluate(()=>{
+      const video=document.querySelector('#preview video');
+      const track=video.srcObject.getVideoTracks()[0];
+      document.querySelector('#switch').click();
+      return track.readyState==='live' && video.srcObject?.getVideoTracks()[0]===track;
+    }));
     await click('videoOff');
     await check('preview video',false);
     await click('videoOff');
