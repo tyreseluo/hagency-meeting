@@ -72,6 +72,10 @@ script_mod! {
                 MeetNote{text: "入会密码"}
                 schedule_pass := Input{empty_text: "设置 6 位入会密码" is_password: true input_mode: mod.ime.InputMode.Numeric}
             }
+            Field{
+                MeetNote{text: "主持人密码（选填，留空自动生成）"}
+                host_passcode := Input{empty_text: "输入 6 位主持人密码" is_password: true input_mode: mod.ime.InputMode.Numeric}
+            }
             waiting := MeetToggle{text: "开启等候室"}
             policy := MeetNote{text: "凭正确密码直接入会"}
             matrix := MeetToggle{text: "同时发送到当前聊天室"}
@@ -288,8 +292,12 @@ impl ScheduleMeetingDialogView {
             return Err("请输入会议主题");
         }
         let passcode = field(id!(schedule_pass));
-        if passcode.len() != 6 || !passcode.bytes().all(|b| b.is_ascii_digit()) {
+        if !hagency_meet_proto::validate_passcode(&passcode) {
             return Err("请设置 6 位数字密码");
+        }
+        let host_passcode = field(id!(host_passcode));
+        if !host_passcode.is_empty() && !hagency_meet_proto::validate_passcode(&host_passcode) {
+            return Err("主持人密码需为 6 位数字");
         }
         let delay = field(id!(start))
             .parse::<u32>()
@@ -310,6 +318,7 @@ impl ScheduleMeetingDialogView {
             start_ms: now_ms() + i64::from(delay) * 60000,
             duration_minutes,
             passcode,
+            host_passcode: (!host_passcode.is_empty()).then_some(host_passcode),
             policy,
             share_to_matrix,
             matrix_room_id: if share_to_matrix {

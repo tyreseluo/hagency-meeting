@@ -6,11 +6,15 @@ The host forwards Makepad events, including `Event::Actions`, to the widget tree
 
 - **MeetingHubView** accepts `set_server_url`, `set_personal_meeting_id` and `set_meetings`. Quick meetings emit `StartQuickMeeting`. The other three launch cards request standalone dialogs. The host owns their windows or mobile modal presentation.
 - **JoinMeetingDialogView** opens on `OpenJoinDialog`. Call `prepare(cx, display_name, share_screen_immediately)` before supplying clipboard text via `set_clipboard_hint`. The user chooses whether to fill the detected invitation. Handle `JoinDirect` in the host and use `set_error` for failures.
-- **ScheduleMeetingDialogView** opens on `ScheduleMeetingRequested`. Use `set_matrix_room` to identify the destination. The user chooses the six-digit PIN. `Schedule` carries a start in Unix milliseconds and duration in minutes. Open a Matrix room picker when sharing is requested without a room ID. Both dialogs emit `CloseModalDialog` on cancellation.
+- **ScheduleMeetingDialogView** opens on `ScheduleMeetingRequested`. Use `set_matrix_room` to identify the destination. The user chooses a six-digit meeting PIN. Forward the separate optional `Schedule.host_passcode` to the server. A blank field yields `None` for server generation. `Schedule` carries a start in Unix milliseconds and duration in minutes. Open a Matrix room picker when sharing is requested without a room ID. Both dialogs emit `CloseModalDialog` on cancellation.
 - **PreJoinLobbyView** receives `set_devices_enabled`, `set_device_label`, `set_microphone_level` (0–1), and `set_frame` or `set_rgba`. Hold the original join context in the host until `Join` or `CancelPreJoin`. The host handles permission requests, device selection and stopping preview capture.
-- **MeetingStageView** fills a desktop secondary window or a full-screen mobile page. Call `set_meeting` first. Pass the verified security mode via `set_security`, the local peer ID via `set_local_peer`, and update `set_host`, `set_locked`, `set_media`, `set_participants` and `set_waiting` from the session. Waiting entries are pairs of wait ID and display name. Relay chat broadcasts with `push_chat`. After layout or roster changes, `visible_tracks()` reports the current peer IDs and screen-share flags for video subscriptions. Deliver decoded NV12 frames to `set_frame` on the UI thread. The server enforces host privileges. Reapply actual media and route state if a device request fails.
+- **MeetingStageView** fills a desktop secondary window or a full-screen mobile page. Call `set_meeting` first. Pass the verified security mode via `set_security`, the local peer ID via `set_local_peer`, and update `set_local_role`, `set_locked`, `set_media`, `set_participants` and `set_waiting` from the session. Waiting entries are pairs of wait ID and display name. Relay chat broadcasts with `push_chat`. After layout or roster changes, `visible_tracks()` reports the current peer IDs and screen-share flags for video subscriptions. Deliver decoded NV12 frames to `set_frame` on the UI thread. The server enforces host privileges. Reapply actual media and route state if a device request fails.
 - **MeetingMiniPipView** fills a desktop mini-window. On mobile, mount it in a parent-sized overlay above the application. The visible card snaps inside the safe area. Override the platform default with `set_overlay`. Supply the active participant with `set_speaker`, then their camera frames via `set_frame`. Window lifetime and minimize/restore transitions belong to the host.
 - **TimelineMeetingCard** binds `org.hagency.meeting.invite` through `set_invite`. Apply subsequent `org.hagency.meeting.state` content through `set_state`. A false return means the meeting code did not match. For live counts, match the event to `meeting_code()` before calling `set_live_status`.
+
+## Joining from a room
+
+The timeline card displays the formatted meeting code and the participant passcode, when present. For older events, call `set_known_passcode(cx, Some(pin))` after `set_invite` using the room cache for this meeting. Pass `None` to clear it. Copy includes both fields when a PIN is available. Handle `JoinFromTimelineCard { meeting_code, passcode, pwd_token }` by joining directly with the current profile and device settings. Ended cards disable joining. Keep host credentials out of room messages and the participant passcode cache.
 
 ## Device selection, recording and handover
 
@@ -20,7 +24,17 @@ Handle `ToggleRecording` in the host. Update `set_recording_state` with local an
 
 ## Pre-join fields
 
+The preview mic and camera buttons mirror the form toggles and emit `SetMicrophone` and `SetCamera`. Call `set_devices_enabled` to synchronize both pairs after device changes. The quick controls hide while a device menu is open.
+
 Use the lobby's own `heading`, `display_name`, `passcode_group` and `passcode` widgets. Initialize the preview with `set_display_name` and the meeting badge with `set_meeting_code`. An empty code hides the badge. Read both input values from the lobby when handling `Join`.
+
+## Roles, microphone permissions and host claims
+
+Update `set_local_role(cx, role)` on role changes. Legacy `set_host(true)` preserves an existing cohost role. Hosts and cohosts can mute everyone, optionally prohibiting self-unmute through `MuteAll { allow_self_unmute: false }`. Relay `SetPeerUnmuteAllowed` for individual restrictions. Cohosts can moderate members and guests. Hosts can also moderate cohosts, assign or revoke cohost status through `SetCoHost`, and end the meeting for everyone.
+
+Apply `set_self_unmute_blocked(cx, blocked)` when microphone permissions change. A blocked attempt still emits `SetMicrophone(true)` for the host app to handle through the session. The stage keeps the mic muted until actual state arrives through `set_media`.
+
+Relay `ClaimHost { host_passcode }` to the server. Wait for approval before updating the role and calling `set_host_passcode(cx, Some(pin))`. A private `MeetingInfo.host_passcode` can also initialize this field. Only the current host sees the copyable PIN. Demotion clears it. Never log these actions or include this PIN in invitations.
 
 ## Member controls and chat
 

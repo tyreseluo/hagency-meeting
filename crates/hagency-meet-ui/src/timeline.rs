@@ -35,10 +35,13 @@ script_mod! {
                     MeetNote{width: Fit text: "会议号：" draw_text +: {color: #x202B3C}}
                     number := MeetTitle{draw_text +: {text_style: theme.font_code{font_size: 12}}}
                 }
-                host := MeetNote{max_lines: 1 text_overflow: TextOverflow.Ellipsis}
+                passcode_row := View{visible: false height: Fit align: Align{y: 0.5}
+                    MeetNote{width: Fit text: "会议密码：" draw_text +: {color: #x202B3C}}
+                    passcode_value := MeetTitle{draw_text +: {text_style: theme.font_code{font_size: 12}}}
+                }
             }
             View{height: 34 spacing: 8
-                copy := MeetButton{width: 96 height: 34 text: "复制会议号" visible: false}
+                copy := MeetButton{width: 96 height: 34 text: "复制信息" visible: false}
                 join := MeetPrimary{width: Fill height: 34 text: "立即加入" visible: false}
             }
         }
@@ -57,6 +60,8 @@ pub struct TimelineMeetingCard {
     #[rust]
     token: Option<String>,
     #[rust]
+    passcode: Option<String>,
+    #[rust]
     status: MeetingStatus,
 }
 impl TimelineMeetingCard {
@@ -71,6 +76,18 @@ impl TimelineMeetingCard {
     ) {
         self.update(cx, status, participant_count);
     }
+    pub fn set_known_passcode(&mut self, cx: &mut Cx, passcode: Option<&str>) {
+        let passcode = passcode.filter(|p| !p.is_empty());
+        if self.passcode.as_deref() == passcode {
+            return;
+        }
+        self.passcode = passcode.map(str::to_owned);
+        self.widget(cx, ids!(passcode_row))
+            .set_visible(cx, passcode.is_some());
+        self.widget(cx, ids!(passcode_value))
+            .set_text(cx, passcode.unwrap_or_default());
+        self.redraw(cx);
+    }
     pub fn set_invite(&mut self, cx: &mut Cx, invite: &MatrixMeetingInviteContent) {
         let code = MeetingCode::parse(&invite.meeting_code).ok();
         let same = self.meeting_id.as_ref() == Some(&invite.meeting_id) && self.code == code;
@@ -78,8 +95,7 @@ impl TimelineMeetingCard {
         self.code = code;
         self.token = invite.pwd_token.clone();
         self.widget(cx, ids!(subject)).set_text(cx, &invite.title);
-        self.widget(cx, ids!(host))
-            .set_text(cx, &format!("主持人 · {}", invite.host_display_name));
+        self.set_known_passcode(cx, invite.passcode.as_deref());
         self.widget(cx, ids!(number)).set_text(
             cx,
             &self
@@ -129,15 +145,17 @@ impl Widget for TimelineMeetingCard {
             return;
         };
         if self.button(cx, ids!(copy)).clicked(a) {
-            cx.copy_to_clipboard(&code.formatted());
+            let text = match &self.passcode {
+                Some(pin) => format!("会议号：{}\n会议密码：{pin}", code.formatted()),
+                None => code.formatted(),
+            };
+            cx.copy_to_clipboard(&text);
         }
         if self.status != MeetingStatus::Ended && self.button(cx, ids!(join)).clicked(a) {
-            cx.action(MeetUiAction::OpenPreJoin {
-                meeting_code: Some(code.digits().into()),
-                passcode: None,
+            cx.action(MeetUiAction::JoinFromTimelineCard {
+                meeting_code: code.digits().into(),
+                passcode: self.passcode.clone(),
                 pwd_token: self.token.clone(),
-                with_video: false,
-                share_screen_immediately: false,
             });
         }
     }
