@@ -5,16 +5,16 @@ use hagency_meet_proto::{
     VideoQualityLayer as Layer,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     io,
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 use str0m::{
     change::{SdpAnswer, SdpOffer, SdpPendingOffer},
     format::PayloadParams,
     media::{Direction, KeyframeRequestKind as Feedback, MediaKind, Mid, Rid, Rids},
-    net::TcpType,
+    net::{TcpType, Transmit},
     rtp::{RtpPacket, RtpWrite, SeqNo},
     Candidate, Event, Rtc,
 };
@@ -93,6 +93,7 @@ pub(crate) struct Peer {
     pub room: Id,
     pub ufrag: String,
     pub deadline: Option<Instant>,
+    pub transmits: VecDeque<Transmit>,
     pub signals: mpsc::Sender<Server>,
     pending: Option<SdpPendingOffer>,
     inputs: HashMap<Mid, Publication>,
@@ -109,6 +110,10 @@ impl Peer {
         let mut builder = Rtc::builder()
             .set_crypto_provider(Arc::new(rind_str0m::default_provider()))
             .set_ice_lite(true)
+            // Local stats and the on-wire RTCP reports have independent clocks.
+            .set_stats_interval(Some(Duration::from_secs(1)))
+            .set_rtcp_report_interval_audio(Duration::from_secs(1))
+            .set_rtcp_report_interval_video(Duration::from_secs(1))
             .set_rtp_mode(true)
             .clear_codecs()
             .enable_opus(true, false)
@@ -137,6 +142,7 @@ impl Peer {
             room,
             ufrag,
             deadline: None,
+            transmits: VecDeque::new(),
             signals,
             pending: None,
             inputs: HashMap::new(),
@@ -200,16 +206,6 @@ impl Peer {
                 }
                 Ok(())
             }
-            Client::SetSubscription {
-                peer_id,
-                track_kind,
-                layer,
-                enabled,
-            } => {
-                self.choices
-                    .insert((peer_id.into(), track_kind), enabled.then_some(layer));
-                Ok(())
-            }
             _ => Err(invalid("not an SFU signaling message")),
         }
     }
@@ -261,6 +257,19 @@ impl Peer {
                     }),
             },
         );
+    }
+
+    /// Store only overrides. An absent choice already subscribes at high quality.
+    pub fn set_subscription(&mut self, publisher: Id, kind: Kind, choice: Option<Layer>) -> bool {
+        let key = (publisher, kind);
+        if choice == Some(Layer::High) {
+            return self.choices.remove(&key).is_some();
+        }
+        if self.choices.get(&key) == Some(&choice) {
+            return false;
+        }
+        self.choices.insert(key, choice);
+        true
     }
 
     fn choice(&self, source: &Source) -> Option<Layer> {
