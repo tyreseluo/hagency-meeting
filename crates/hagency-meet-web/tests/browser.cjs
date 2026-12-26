@@ -9,7 +9,7 @@ const path = name=>join(__dirname,'../assets/',name);
 const html = readFileSync(path('index.html'),'utf8');
 const hash = require('node:crypto').createHash('sha256').update(readFileSync(join(__dirname,'../src/app.js'))).digest('hex');
 assert(readFileSync(path('app.js'),'utf8').split('\n')[0].includes(hash),'Rebuild assets/app.js with sh bundle.sh');
-const meeting = {title:'Engineering weekly',host_display_name:'Anna Lee',participant_count:2,
+const meeting = {live_started_at_ms:5000,server_now_ms:3666000,title:'Engineering weekly',host_display_name:'Anna Lee',participant_count:2,
   has_passcode:true,guest_screen_share_allowed:true,status:'live',locked:false};
 const person = {peer_id:'self',display_name:'Guest',audio_muted:false,video_muted:false};
 const host = {peer_id:'host',display_name:'Anna Lee',role:'host',audio_muted:false,video_muted:true};
@@ -35,7 +35,7 @@ let browser;
       if (url.pathname.endsWith('/join-guest')) {
         const data=req.postDataJSON();
         requests.push(data);
-        if (data.pwd_token==='bad') return route.fulfill({status:403,json:{code:'invalid_passcode'}});
+        assert(!('pwd_token' in data));
         return route.fulfill({json:mobile?{state:'waiting',wait_ticket:'wait',ws_url}:
           {state:'joined',session_ticket:'session',self_participant:person,meeting,ice_servers:[],ws_url}});
       }
@@ -84,10 +84,11 @@ let browser;
     await click('refresh');
     await check('error',false);
     assert(await page.isEnabled('#enter'));
-    await page.goto(origin+(mobile?'/room/#?roomId=839204518&pwd=bad':'/j/839-204-518?pwd=good%26more'));
-    await check('badge');
-    await check('pin',false);
-    assert.equal(await page.getAttribute('#deep','href'),'hagency://meet/839204518?pwd='+(mobile?'bad':'good%26more'));
+    await page.goto(origin+(mobile?'/room/?lang=zh#?roomId=839204518&pwd=bad':'/j/839-204-518?pwd=good%26more&lang=en'));
+    await check('pin');
+    assert(!page.url().includes('pwd'));
+    assert(page.url().includes('lang='));
+    assert.equal(await page.getAttribute('#deep','href'),'hagency://meet/839204518');
     const style=(selector,property)=>page.locator(selector).first().evaluate((el,p)=>getComputedStyle(el)[p],property);
     await fill('name',' 李雷 🌟 ');
     assert.equal(await style('#preview .avatar','backgroundColor'),'rgb(103, 124, 50)');
@@ -107,23 +108,28 @@ let browser;
     assert.equal(await lang(),mobile?'en':'zh-CN');
     await click('lang');
     await click('enter');
+    await check('error');
+    assert.equal(await page.textContent('#error'),mobile?'请输入 6 位入会密码':'Enter the 6-digit passcode');
+    assert(await page.locator('#pin').evaluate(e=>e===document.activeElement));
+    await fill('pin','12345x');
+    await click('enter');
+    assert.equal(requests.length,0);
+    await fill('pin','023456');
+    await click('enter');
     if (mobile) {
-      await check('pin');
-      await fill('pin','023456');
-      await click('enter');
       await check('notice');
       await expectEvent('auth',m=>m.session_ticket==='wait');
-      assert.deepEqual(requests[1],{display_name:'Guest',passcode:'023456'});
       event({type:'waiting_room_decision',admitted:true,session_ticket:'session'});
-    } else assert.deepEqual(requests[0],{display_name:'Guest',pwd_token:'good&more'});
+    }
     await check('stage');
     await expectEvent('auth',m=>m.session_ticket==='session');
     const state=await expectEvent('update_media_state');
+    assert.deepEqual(requests,[{display_name:'Guest',passcode:'023456'}]);
     assert.equal(state.video_muted,mobile);
     assert.equal(state.audio_muted,mobile);
     await size('stage');
     assert.deepEqual(await page.locator('nav button').evaluateAll(buttons=>buttons.map(b=>b.id)),
-      ['mic','cam','share','hand','copy','people','chat','leave']);
+      ['mic','cam','share','record','hand','copy','people','chat','leave']);
     assert.equal(await style('nav','borderRadius'),'10px');
     assert.equal(await style('body','backgroundColor'),'rgb(16, 23, 34)');
     const gallery = async (count,columns)=>{
@@ -134,14 +140,14 @@ let browser;
     };
     await gallery(2,mobile?1:2);
     assert.equal(await page.isVisible('#shield'),!mobile);
-    assert.match(await page.textContent('#clock'),/^\d+:\d{2}$/);
+    assert.match(await page.textContent('#clock'),/^01:01:0[1-9]$/);
     if (!mobile) {
       await page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>window.copied=text}}));
       await click('copy');
       await check('toast');
       assert.equal(await page.textContent('#toast'),'Invite copied');
       await click('invite');
-      assert.match(await page.evaluate(()=>window.copied),/839-204-518/);
+      assert.equal(await page.evaluate(()=>window.copied),'Engineering weekly\nMeeting ID: 839-204-518\n'+origin+'/j/839204518\nPasscode: 023456');
     }
     if (!mobile) {
       // Answer the initial browser offer, then offer the host downlinks as the SFU would.
@@ -206,6 +212,78 @@ let browser;
     await page.waitForSelector('.spot .focus');
     await click('view');
     await page.waitForSelector('.spot',{state:'detached'});
+    event({type:'recording_state_changed',recording_active:true,by_peer_id:'host',by_name:'Anna'});
+    await check('rec');
+    await page.waitForFunction(()=>document.querySelector('#toast').textContent.includes('Anna'));
+    event({type:'recording_state_changed',recording_active:false,by_peer_id:'host'});
+    await check('rec',false);
+    const record=async()=>{
+      await click('record');
+      await expectEvent('set_recording_state',m=>m.recording);
+      await check('rec');
+      await page.waitForTimeout(1100);
+    };
+    const save=async stop=>{
+      const download=page.waitForEvent('download');
+      await click(stop);
+      const file=await download;
+      assert.match(file.suggestedFilename(),/^Hagency-Meet-839204518-\d+\.(webm|mp4)$/);
+      const bytes=readFileSync(await file.path());
+      assert(bytes.length>1000);
+      // Decode the saved container rather than trusting MediaRecorder.start().
+      const tracks=await page.evaluate(async base64=>{
+        const v=document.createElement('video');
+        v.muted=true;
+        v.src=URL.createObjectURL(new Blob([Uint8Array.from(atob(base64),s=>s.charCodeAt(0))]));
+        await v.play();
+        const tracks=v.captureStream().getTracks().map(t=>t.kind);
+        URL.revokeObjectURL(v.src);
+        v.pause();
+        return [v.videoWidth,v.videoHeight,tracks.sort()];
+      },bytes.toString('base64'));
+      assert.deepEqual(tracks,[1280,720,['audio','video']]);
+      await expectEvent('set_recording_state',m=>!m.recording);
+    };
+    await record();
+    await save('record');
+    await check('rec',false);
+    // Simulate the other presenter and user activation expiring while they decide.
+    const presenter=screen_sharing=>event({type:'peer_media_updated',peer_id:'host',screen_sharing});
+    presenter(true);
+    await page.waitForSelector('.focus.screen');
+    await click('share');
+    await expectEvent('request_screen_share');
+    event({type:'screen_share_request_result',approved:false,request_id:'x'});
+    await page.waitForFunction(()=>/declined|拒绝/.test(document.querySelector('#toast').textContent));
+    if (!mobile) await page.evaluate(()=>{
+      const md=navigator.mediaDevices;
+      const real=md.getDisplayMedia.bind(md);
+      md.getDisplayMedia=async options=>{
+        md.getDisplayMedia=real;
+        throw new DOMException('expired','InvalidStateError');
+      };
+    });
+    await click('share');
+    await page.waitForFunction(()=>/approval|等待/.test(document.querySelector('#toast').textContent));
+    event({type:'screen_share_request_result',approved:true,request_id:'y'});
+    if(!mobile) await click('approve');
+    await check('sharing');
+    await page.waitForSelector('.focus.screen video');
+    assert.match(await page.textContent('.focus.screen small'),/Guest/);
+    presenter(false);
+    for(const approved of [false,true]){
+      const request_id=String(approved);
+      event({type:'screen_share_requested',request_id,requester_name:'Rae',requester_peer_id:'host'});
+      await check('takeover');
+      assert.match(await page.textContent('#question'),/Rae/);
+      await click(approved?'approve':'decline');
+      await expectEvent('respond_screen_share_request',m=>m.request_id===request_id && m.approved===approved);
+      await check('sharing',!approved);
+    }
+    await click('share');
+    await check('sharing');
+    event({type:'peer_media_updated',peer_id:'self',screen_sharing:false});
+    await check('sharing',false);
     await click('hand');
     await expectEvent('raise_hand',m=>m.raised);
     event({type:'peer_joined',participant:{peer_id:'other',display_name:'Chris'}});
@@ -322,7 +400,8 @@ let browser;
     assert.equal(await page.locator('audio').count(),0);
     await click('back');
     await check('lobby');
-    await page.goto(origin+'/j/839204518?simcam=1');
+    await page.goto(origin+'/j/839204518?pwd=unused&simcam=1&simscreen=1');
+    assert.equal(page.url(),origin+'/j/839204518?simcam=1&simscreen=1');
     await check('lobby');
     await page.waitForFunction(()=>document.querySelector('#preview video').videoWidth===320);
     await size('demo');
@@ -339,9 +418,13 @@ let browser;
         participants=[{...person,role:'host'}];
         if(!solo) participants.push({peer_id:'other',display_name:'Ana',role:'member'});
         events.length=0;
+        await click('sim');
         await fill('pin','023456');
         await click('enter');
         await expectEvent('update_media_state');
+        await click('share');
+        await page.waitForFunction(()=>document.querySelector('.screen video')?.videoWidth===640);
+        if (!solo) await record();
         await click('leave');
         if (!solo) {
           await check('exit');
@@ -349,11 +432,56 @@ let browser;
           assert(!events.some(m=>m.command?.action==='end_meeting_for_all'));
           await click('end');
           await expectCommand('end_meeting_for_all');
+          const saved=page.waitForEvent('download');
           event({type:'meeting_ended'});
+          await saved;
+          await expectEvent('set_recording_state',m=>!m.recording);
         } else await expectCommand('end_meeting_for_all');
         await check('notice');
         await click('back');
       }
+      // Emulate engines that omit the stream ID on an empty video sender.
+      await page.addInitScript(()=>{
+        const proto=RTCPeerConnection.prototype;
+        const get=Object.getOwnPropertyDescriptor(proto,'localDescription').get;
+        Object.defineProperty(proto,'localDescription',{get(){
+          const d=get.call(this);
+          if(!d)return d;
+          const parts=d.sdp.split('\nm=');
+          parts[3]=parts[3].replace(/^a=msid:.*\r\n/m,'');
+          return {type:d.type,sdp:parts.join('\nm=')};
+        }});
+        const md=navigator.mediaDevices;
+        const real=md.getDisplayMedia.bind(md);
+        md.getDisplayMedia=options=>{
+          window.displayOptions=options;
+          return real(options);
+        };
+      });
+      meeting.has_passcode=false;
+      events.length=0;
+      await page.goto(origin+'/j/839204518?simcam=1');
+      await check('lobby');
+      await check('pin',false);
+      await click('enter');
+      assert.deepEqual(requests.at(-1),{display_name:'Guest'});
+      const first=await expectEvent('sdp_offer');
+      assert(!first.sdp.includes('a=msid:self-screen'));
+      const answer=await page.evaluate(async sdp=>{
+        window.rtc=new RTCPeerConnection();
+        await rtc.setRemoteDescription({type:'offer',sdp});
+        await rtc.setLocalDescription(await rtc.createAnswer());
+        return rtc.localDescription.sdp;
+      },first.sdp);
+      event({type:'sdp_answer',sdp:answer});
+      await click('share');
+      await check('sharing');
+      assert.deepEqual(await page.evaluate(()=>window.displayOptions),{video:{frameRate:15},audio:false});
+      const next=await expectEvent('sdp_offer',m=>m.sdp.includes('a=msid:self-screen '));
+      assert(next.sdp.split('\nm=')[3].includes('a=content:slides'));
+      await click('stopShare');
+      await click('leave');
+      meeting.has_passcode=true;
     }
     assert.deepEqual(errors,[]);
     await page.close();

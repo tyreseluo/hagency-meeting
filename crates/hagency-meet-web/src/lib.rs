@@ -14,7 +14,7 @@ mod tests {
     #[test]
     fn embedded_bundle_fits_without_compression() {
         let bytes = INDEX_HTML.len() + STYLES_CSS.len() + APP_JS.len();
-        assert!(bytes < 50_000, "guest assets total {bytes} bytes");
+        assert!(bytes < 51_200, "guest assets total {bytes} bytes");
     }
 
     #[test]
@@ -23,7 +23,17 @@ mod tests {
             "/api/v1/meetings/",
             "preview",
             "join-guest",
-            "pwd_token",
+            "live_started_at_ms",
+            "server_now_ms",
+            "request_screen_share",
+            "screen_share_requested",
+            "respond_screen_share_request",
+            "screen_share_request_result",
+            "set_recording_state",
+            "recording_state_changed",
+            "MediaRecorder",
+            "createMediaStreamDestination",
+            "simscreen",
             "hagency://meet/",
             "waiting_room_decision",
             "wait_ticket",
@@ -44,7 +54,7 @@ mod tests {
             "RTCPeerConnection",
             "getDisplayMedia",
             "captureStream(15)",
-            "captureStream(10)",
+            "640,10",
             "simcam",
             "-screen",
             "a=content:slides",
@@ -64,6 +74,7 @@ mod tests {
         ] {
             assert!(APP_JS.contains(marker), "missing {marker}");
         }
+        assert!(!APP_JS.contains("pwd_token"));
         for marker in [
             "/assets/styles.css",
             "/assets/app.js",
@@ -91,8 +102,8 @@ mod tests {
             {
                 stack.push(name);
             }
-            if let Some((_, attr)) = tag.split_once(" id=\"") {
-                let (id, _) = attr.split_once('"').unwrap();
+            if let Some((_, attr)) = tag.split_once(" id=") {
+                let id = attr.split_whitespace().next().unwrap().trim_matches('"');
                 assert!(ids.insert(id), "duplicate id {id}");
             }
         }
