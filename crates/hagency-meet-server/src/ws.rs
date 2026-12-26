@@ -2,7 +2,9 @@ use crate::{
     auth::resolve_ticket,
     hub::{Hub, Room},
     media::Transport,
-    now_ms, ApiError, App, Config, Result,
+    now_ms,
+    store::Store,
+    ApiError, App, Config, Result,
 };
 use axum::{
     extract::{
@@ -11,7 +13,9 @@ use axum::{
     },
     response::Response,
 };
-use hagency_meet_proto::{ClientSignalMsg as Client, ParticipantRole, ServerSignalMsg as Event};
+use hagency_meet_proto::{
+    ClientSignalMsg as Client, MeetingStatus, ParticipantRole, ServerSignalMsg as Event,
+};
 use serde::Deserialize;
 use std::time::Duration;
 use tokio::{
@@ -63,7 +67,7 @@ enum Socket {
 }
 
 impl Room {
-    fn connect(&mut self, ticket: &str, cfg: &Config) -> Result<Socket> {
+    fn connect(&mut self, ticket: &str, cfg: &Config, db: &Store) -> Result<Socket> {
         if let Some(wait) = self.waiting.get(ticket).filter(|w| w.valid()) {
             return Ok(Socket::Waiting(wait.decision.subscribe()));
         }
@@ -75,11 +79,23 @@ impl Room {
         let summary = p.summary.clone();
         let moderator = p.moderator();
         let peer_id = summary.peer_id.clone();
+        if self
+            .record
+            .info
+            .scheduled_end_ms
+            .is_some_and(|end| end <= now_ms())
+        {
+            return Err(ApiError::conflict("meeting_ended"));
+        }
+        if self.record.info.status == MeetingStatus::Scheduled {
+            self.change(db, |info| info.status = MeetingStatus::Live)?;
+        }
         let (tx, events) = mpsc::channel(256);
         self.broadcast(Event::PeerJoined {
             participant: summary,
         });
         self.sessions.get_mut(ticket).expect("checked above").tx = Some(tx.clone());
+        self.had_active_participant = true;
         let participants = self
             .sessions
             .values()
@@ -200,7 +216,7 @@ async fn serve(app: &App, socket: &mut WebSocket, ticket: Option<String>) -> Res
             hub.rooms
                 .get_mut(&room)
                 .ok_or(ApiError::TICKET)?
-                .connect(&key, cfg)
+                .connect(&key, cfg, &hub.db)
         })
         .await?;
     match conn {
@@ -216,13 +232,8 @@ async fn serve(app: &App, socket: &mut WebSocket, ticket: Option<String>) -> Res
                 result
             }
             .await;
-            app.run(move |hub, _| {
-                if let Some(room) = hub.rooms.get_mut(&code) {
-                    room.disconnect(&ticket, "left");
-                }
-                Ok(())
-            })
-            .await?;
+            app.run(move |hub, _| hub.disconnect(&code, &ticket, "left"))
+                .await?;
             result
         }
     }

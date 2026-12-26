@@ -74,13 +74,7 @@ fn normalize(raw: &str) -> Result<String> {
 
 async fn health(State(app): State<App>) -> Result<Json<Value>> {
     let active = app
-        .run(|hub, _| {
-            Ok(hub
-                .rooms
-                .values()
-                .filter(|r| r.record.info.status == MeetingStatus::Live)
-                .count())
-        })
+        .run(|hub, _| Ok(hub.rooms.values().filter(|r| r.active_count() > 0).count()))
         .await?;
     Ok(Json(
         json!({"ok":true,"service":"hagency-meet-server","active_meetings":active}),
@@ -103,10 +97,15 @@ async fn create(
 }
 async fn list(State(app): State<App>) -> Result<Json<Vec<MeetingInfo>>> {
     app.run(|hub, _| {
+        hub.sweep()?;
         let mut rooms: Vec<_> = hub
             .rooms
             .values()
-            .filter(|r| !r.record.rtc)
+            .filter(|r| {
+                !r.record.rtc
+                    && r.record.info.status != MeetingStatus::Ended
+                    && (!r.is_pmi() || r.active_count() > 0)
+            })
             .map(|r| {
                 let mut info = r.info();
                 info.host_user_id = None;

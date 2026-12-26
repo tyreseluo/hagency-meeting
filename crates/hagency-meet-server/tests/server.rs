@@ -220,7 +220,12 @@ async fn discovery_quick_scheduled_pmi_and_cooldown() {
     assert!(MeetingCode::parse(id).unwrap().is_pmi());
     s.status(MEET, pmi.clone(), 409).await;
     let list = s.get(MEET).await;
-    assert_eq!(list.as_array().unwrap().len(), 3);
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    assert!(list
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|v| v["meeting_code"] != id));
     let preview = s.get(&format!("{path}/preview")).await;
     assert_eq!(preview["has_passcode"], true);
     for v in [list, preview] {
@@ -414,8 +419,8 @@ async fn roles_lock_reject_and_late_subscriber() {
         200,
     )
     .await;
-    s.control(&path, &member, json!({"action":"end_meeting_for_all"}), 403)
-        .await;
+    let mut owner = s.ws(&host["session_ticket"], false).await;
+    event(&mut owner, "welcome").await;
     s.control(
         &path,
         &member,
@@ -436,8 +441,10 @@ async fn roles_lock_reject_and_late_subscriber() {
         assert_eq!(decision["admitted"], admit);
         assert_eq!(decision["session_ticket"].is_string(), admit);
     }
-    s.control(&path, &host, json!({"action":"end_meeting_for_all"}), 200)
+    // Co-host authority applies even with a second participant present.
+    s.control(&path, &member, json!({"action":"end_meeting_for_all"}), 200)
         .await;
+    event(&mut owner, "meeting_ended").await;
     event(&mut ws, "meeting_ended").await;
     assert_eq!(s.get("/healthz").await["active_meetings"], 0);
 }
@@ -490,6 +497,8 @@ async fn pinned_matrix_openid_and_matrix_rtc_mapping() {
     )
     .await;
     let mut code = Value::Null;
+    // A MatrixRTC call exists only while its participants overlap.
+    let mut sockets = Vec::new();
     for user in ["a&b", "bob"] {
         let result=s.post(rtc,json!({"room":"!test:hagency.org","openid_token":{"access_token":user,"matrix_server_name":"ignored.invalid"},"device_id":"D"})).await;
         let next = result["meeting"]["meeting_code"].clone();
@@ -501,6 +510,7 @@ async fn pinned_matrix_openid_and_matrix_rtc_mapping() {
         assert_eq!(result["url"], result["ws_url"]);
         let mut ws = s.ws(&result["jwt"], true).await;
         event(&mut ws, "welcome").await;
+        sockets.push(ws);
     }
     let rtc_join = format!("{MEET}/{}/join", code.as_str().unwrap());
     s.status(
@@ -620,8 +630,221 @@ async fn native_bearer_control_and_guest_media_permissions() {
     assert_eq!(state["hand_raised"], true);
     send(
         &mut ws,
-        json!({"type":"host_control","command":{"action":"end_meeting_for_all"}}),
+        json!({"type":"host_control","command":{"action":"mute_all","allow_self_unmute":false}}),
     )
     .await;
     assert_eq!(event(&mut ws, "error").await["code"], "moderator_required");
+    let pending = s
+        .post(
+            &format!("{path}/join-guest"),
+            json!({"display_name":"Pending","passcode":"003210"}),
+        )
+        .await;
+    s.control(
+        &path,
+        &pending,
+        json!({"action":"end_meeting_for_all"}),
+        403,
+    )
+    .await;
+    send(
+        &mut ws,
+        json!({"type":"host_control","command":{"action":"end_meeting_for_all"}}),
+    )
+    .await;
+    event(&mut ws, "meeting_ended").await;
+    assert!(s.get(MEET).await.as_array().unwrap().is_empty());
+}
+
+impl TestServer {
+    // A client close frame and the server's disconnect handler run on different tasks.
+    // Observe only preview here, so an agenda sweep cannot mask a missed disconnect.
+    async fn wait_for_preview(&self, path: &str, status: Option<&str>) {
+        timeout(Duration::from_secs(3), async {
+            loop {
+                let resp = self
+                    .http
+                    .get(format!("{}{path}/preview", self.base))
+                    .send()
+                    .await
+                    .unwrap();
+                if resp.status() == StatusCode::NOT_FOUND && status.is_none() {
+                    return;
+                }
+                let info: Value = resp.error_for_status().unwrap().json().await.unwrap();
+                if status.is_some()
+                    && info["status"].as_str() == status
+                    && info["participant_count"] == 0
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("room did not settle after disconnect");
+    }
+
+    fn assert_stored_status(&self, code: &str, status: &str) {
+        let db = rusqlite::Connection::open(self.dir.path().join("meet.db")).unwrap();
+        let (data, ended): (String, bool) = db
+            .query_row(
+                "SELECT data, ended_ms IS NOT NULL FROM meetings WHERE code=?",
+                [code],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let stored: Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(stored["info"]["status"], status);
+        assert_eq!(ended, status == "ended");
+    }
+}
+
+#[tokio::test]
+async fn instant_dissolves_immediately_after_second_socket_leaves() {
+    let s = TestServer::new().await;
+    let (path, meeting, host) = s.room().await;
+    let code = meeting["meeting_code"].as_str().unwrap();
+    assert_eq!(meeting["status"], "scheduled");
+    assert_eq!(s.get(MEET).await[0]["status"], "scheduled");
+    assert_eq!(s.get("/healthz").await["active_meetings"], 0);
+    let mut a = s.ws(&host["session_ticket"], false).await;
+    let welcome = event(&mut a, "welcome").await;
+    assert_eq!(welcome["meeting"]["status"], "live");
+    s.assert_stored_status(code, "live");
+    let guest = s
+        .post(
+            &format!("{path}/join-guest"),
+            json!({"display_name":"Peer","passcode":"003210"}),
+        )
+        .await;
+    let mut b = s.ws(&guest["session_ticket"], true).await;
+    assert_eq!(
+        event(&mut b, "welcome").await["meeting"]["participant_count"],
+        2
+    );
+    a.close(None).await.unwrap();
+    event(&mut b, "peer_left").await;
+    let current = s.get(MEET).await;
+    assert_eq!(current[0]["status"], "live");
+    assert_eq!(current[0]["participant_count"], 1);
+    // Even an unredeemed ticket must not keep a previously active quick room alive.
+    let pending = s
+        .post(
+            &format!("{path}/join-guest"),
+            json!({"display_name":"Late","passcode":"003210"}),
+        )
+        .await;
+    b.close(None).await.unwrap();
+    s.wait_for_preview(&path, None).await;
+    s.assert_stored_status(code, "ended");
+    assert!(s.get(MEET).await.as_array().unwrap().is_empty());
+    let mut stale = s.ws(&pending["session_ticket"], true).await;
+    assert_eq!(event(&mut stale, "error").await["code"], "invalid_ticket");
+}
+
+#[tokio::test]
+async fn scheduled_meeting_returns_to_idle_until_host_ends_it() {
+    let s = TestServer::new().await;
+    let meeting = s
+        .post(
+            MEET,
+            json!({"title":"Window","scheduled_start_ms":1,"scheduled_end_ms":4102444800000_i64}),
+        )
+        .await;
+    let code = meeting["meeting_code"].as_str().unwrap();
+    let path = format!("{MEET}/{code}");
+    let data = json!({"display_name":"Visitor","pwd_token":meeting["pwd_token"]});
+    let guest = s.post(&format!("{path}/join-guest"), data.clone()).await;
+    assert_eq!(guest["meeting"]["status"], "scheduled");
+    let mut ws = s.ws(&guest["session_ticket"], false).await;
+    let m = event(&mut ws, "welcome").await;
+    assert_eq!(m["meeting"]["status"], "live");
+    assert_eq!(m["meeting"]["participant_count"], 1);
+    s.control(&path, &guest, json!({"action":"end_meeting_for_all"}), 403)
+        .await;
+    ws.close(None).await.unwrap();
+    s.wait_for_preview(&path, Some("scheduled")).await;
+    s.assert_stored_status(code, "scheduled");
+    let agenda = s.get(MEET).await;
+    assert_eq!(agenda[0]["status"], "scheduled");
+    assert_eq!(agenda[0]["participant_count"], 0);
+    assert_eq!(s.get("/healthz").await["active_meetings"], 0);
+    let again = s.post(&format!("{path}/join-guest"), data).await;
+    let mut peer = s.ws(&again["session_ticket"], true).await;
+    assert_eq!(
+        event(&mut peer, "welcome").await["meeting"]["status"],
+        "live"
+    );
+    let host = s
+        .post(&format!("{path}/join"), json!({"display_name":"Host"}))
+        .await;
+    s.control(&path, &host, json!({"action":"end_meeting_for_all"}), 200)
+        .await;
+    event(&mut peer, "meeting_ended").await;
+    s.wait_for_preview(&path, None).await;
+    s.assert_stored_status(code, "ended");
+    assert!(s.get(MEET).await.as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn idle_pmi_is_unlocked_hidden_and_reusable() {
+    let s = TestServer::new().await;
+    let m = s.post(MEET, json!({"title":"PMI","use_pmi":true})).await;
+    let code = m["meeting_code"].as_str().unwrap();
+    let path = format!("{MEET}/{code}");
+    let host = s
+        .post(&format!("{path}/join"), json!({"display_name":"Owner"}))
+        .await;
+    let mut owner = s.ws(&host["session_ticket"], true).await;
+    event(&mut owner, "welcome").await;
+    s.control(
+        &path,
+        &host,
+        json!({"action":"set_locked","locked":true}),
+        200,
+    )
+    .await;
+    assert_eq!(s.get(MEET).await[0]["locked"], true);
+    owner.close(None).await.unwrap();
+    s.wait_for_preview(&path, Some("scheduled")).await;
+    s.assert_stored_status(code, "scheduled");
+    let s = s.restart().await;
+    assert_eq!(s.get(&format!("{path}/preview")).await["locked"], false);
+    assert!(s.get(MEET).await.as_array().unwrap().is_empty());
+    let guest = s
+        .post(
+            &format!("{path}/join-guest"),
+            json!({"display_name":"Visitor","pwd_token":m["pwd_token"]}),
+        )
+        .await;
+    let mut peer = s.ws(&guest["session_ticket"], true).await;
+    event(&mut peer, "welcome").await;
+    s.control(&path, &guest, json!({"action":"end_meeting_for_all"}), 403)
+        .await;
+    assert_eq!(s.get(MEET).await[0]["status"], "live");
+}
+
+#[tokio::test]
+async fn kicking_the_only_connected_guest_also_dissolves_quick_room() {
+    let s = TestServer::new().await;
+    let (path, meeting, host) = s.room().await;
+    let guest = s
+        .post(
+            &format!("{path}/join-guest"),
+            json!({"display_name":"Visitor","passcode":"003210"}),
+        )
+        .await;
+    let mut ws = s.ws(&guest["session_ticket"], true).await;
+    let id = event(&mut ws, "welcome").await["self_peer_id"].clone();
+    s.control(
+        &path,
+        &host,
+        json!({"action":"kick_peer","peer_id":id,"ban_rejoin":false}),
+        200,
+    )
+    .await;
+    s.assert_stored_status(meeting["meeting_code"].as_str().unwrap(), "ended");
+    assert_eq!(event(&mut ws, "peer_left").await["reason"], "kicked");
+    s.wait_for_preview(&path, None).await;
 }

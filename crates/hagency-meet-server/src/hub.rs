@@ -69,6 +69,8 @@ impl Waiter {
 
 pub(crate) struct Room {
     pub record: Stored,
+    pub had_active_participant: bool,
+    pub created_instant: Instant,
     pub sessions: HashMap<String, Peer>,
     pub waiting: HashMap<String, Waiter>,
     pub media: Media,
@@ -110,20 +112,30 @@ impl Hub {
         self.attempts.prune();
         let now = now_ms();
         for room in self.rooms.values_mut() {
-            let info = &room.record.info;
-            if info.scheduled_end_ms.is_some_and(|ts| ts <= now) {
-                room.end(&self.db, "scheduled_end")?;
-            } else if info.status == MeetingStatus::Scheduled
-                && info.scheduled_start_ms.is_some_and(|ts| ts <= now)
-            {
-                room.record.info.status = MeetingStatus::Live;
-                self.db.update(&room.record)?;
-            }
             room.waiting.retain(|_, w| w.valid());
             room.sessions.retain(|_, s| s.valid());
+            room.settle(&self.db, now)?;
         }
         self.rooms
             .retain(|_, room| room.record.info.status != MeetingStatus::Ended);
+        Ok(())
+    }
+
+    // A socket can finish after a kick, explicit end or even PMI reuse.
+    pub fn disconnect(&mut self, code: &str, ticket: &str, reason: &str) -> Result<()> {
+        let Some(room) = self.rooms.get_mut(code) else {
+            return Ok(());
+        };
+        let Some(peer) = room.sessions.remove(ticket) else {
+            return Ok(());
+        };
+        if peer.tx.is_some() {
+            room.disconnect(peer, reason);
+            room.settle(&self.db, now_ms())?;
+            if room.record.info.status == MeetingStatus::Ended {
+                self.rooms.remove(code);
+            }
+        }
         Ok(())
     }
 
@@ -186,10 +198,6 @@ impl Hub {
         }
         if room.sessions.len() + room.waiting.len() >= 1024 {
             return Err(ApiError::conflict("meeting_full"));
-        }
-        if info.status == MeetingStatus::Scheduled {
-            room.record.info.status = MeetingStatus::Live;
-            self.db.update(&room.record)?;
         }
         let summary = ParticipantSummary {
             peer_id: random_id(),
@@ -254,18 +262,90 @@ impl Room {
     fn new(record: Stored) -> Self {
         Self {
             record,
+            had_active_participant: false,
+            created_instant: Instant::now(),
             sessions: HashMap::new(),
             waiting: HashMap::new(),
             media: Media::default(),
             allow_self_unmute: true,
         }
     }
+    pub(crate) fn change(&mut self, db: &Store, f: impl FnOnce(&mut MeetingInfo)) -> Result<()> {
+        let old = self.record.info.clone();
+        f(&mut self.record.info);
+        if let Err(e) = db.update(&self.record) {
+            self.record.info = old;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.sessions.values().filter(|p| p.tx.is_some()).count()
+    }
+    pub fn is_pmi(&self) -> bool {
+        self.record.info.meeting_code.starts_with('9')
+    }
+    pub fn is_instant(&self, now: i64) -> bool {
+        !self.is_pmi()
+            && self
+                .record
+                .info
+                .scheduled_end_ms
+                .is_none_or(|end| end <= now)
+    }
+
+    // Called under the hub lock both on departures and on periodic sweeps.
+    // Persist the transition before dropping any pending state.
+    fn settle(&mut self, db: &Store, now: i64) -> Result<()> {
+        if self
+            .record
+            .info
+            .scheduled_end_ms
+            .is_some_and(|end| end <= now)
+        {
+            return self.end(db, "scheduled_end");
+        }
+        if self.active_count() > 0 {
+            return Ok(());
+        }
+        if self.is_instant(now) {
+            if self.had_active_participant {
+                return self.end(db, "last_participant_left");
+            }
+            if self.created_instant.elapsed() > SESSION_TTL
+                && !self.sessions.values().any(Peer::valid)
+                && !self.waiting.values().any(|w| w.peer.is_some() && w.valid())
+            {
+                return self.end(db, "unjoined_expired");
+            }
+        } else if self.record.info.status == MeetingStatus::Live {
+            let pmi = self.is_pmi();
+            self.change(db, |info| {
+                info.status = MeetingStatus::Scheduled;
+                if pmi {
+                    info.locked = false;
+                }
+            })?;
+            self.media = Media::default();
+            if pmi {
+                self.sessions.clear();
+                self.waiting.clear();
+                self.allow_self_unmute = true;
+            }
+        }
+        Ok(())
+    }
+
     pub fn ticket(&self) -> String {
         format!("{}.{}", self.record.info.meeting_code, random_id())
     }
     pub fn info(&self) -> MeetingInfo {
         let mut info = self.record.info.clone();
-        info.participant_count = self.sessions.values().filter(|p| p.tx.is_some()).count();
+        info.participant_count = self.active_count();
+        if info.participant_count == 0 && info.status == MeetingStatus::Live {
+            info.status = MeetingStatus::Scheduled;
+        }
         info
     }
     pub fn broadcast(&self, msg: Event) {
@@ -274,12 +354,7 @@ impl Room {
         }
     }
     pub fn end(&mut self, db: &Store, reason: &str) -> Result<()> {
-        let prev = self.record.info.status;
-        self.record.info.status = MeetingStatus::Ended;
-        if let Err(e) = db.update(&self.record) {
-            self.record.info.status = prev;
-            return Err(e);
-        }
+        self.change(db, |info| info.status = MeetingStatus::Ended)?;
         self.broadcast(Event::MeetingEnded {
             reason: reason.into(),
         });
@@ -292,17 +367,89 @@ impl Room {
         self.sessions.clear();
         Ok(())
     }
-    pub fn disconnect(&mut self, ticket: &str, reason: &str) {
-        if let Some(peer) = self.sessions.remove(ticket) {
-            self.media.leave(&peer.summary.peer_id);
-            if peer.tx.is_some() {
-                let msg = Event::PeerLeft {
-                    peer_id: peer.summary.peer_id.clone(),
-                    reason: reason.into(),
-                };
-                peer.send(msg.clone());
-                self.broadcast(msg);
-            }
-        }
+    fn disconnect(&mut self, peer: Peer, reason: &str) {
+        self.media.leave(&peer.summary.peer_id);
+        let msg = Event::PeerLeft {
+            peer_id: peer.summary.peer_id.clone(),
+            reason: reason.into(),
+        };
+        peer.send(msg.clone());
+        self.broadcast(msg);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use serde_json::json;
+
+    fn unjoined() -> (Config, Hub, MeetingInfo) {
+        let cfg = Config::parse_from([
+            "test",
+            "--database-path",
+            ":memory:",
+            "--meet-hmac-secret",
+            "test-secret-of-at-least-32-bytes-long",
+        ]);
+        let mut hub = Hub::new(&cfg).unwrap();
+        let request = serde_json::from_value(json!({
+            "title":"Lifecycle", "guest_join_policy":"waiting_room"
+        }))
+        .unwrap();
+        let info = hub
+            .create(&cfg, "@host:hagency.org".into(), request, false)
+            .unwrap();
+        (cfg, hub, info)
+    }
+
+    #[test]
+    fn unjoined_quick_room_expires_only_after_pending_admission_and_ticket_expire() {
+        let (cfg, mut hub, info) = unjoined();
+        let code = &info.meeting_code;
+        hub.sweep().unwrap();
+        assert!(hub.rooms.contains_key(code));
+
+        let waiting = hub
+            .join(
+                &cfg,
+                code,
+                Join {
+                    user: None,
+                    name: "Waiting".into(),
+                    ip: IpAddr::from([127, 0, 0, 1]),
+                    pass: info.passcode,
+                    token: None,
+                    matrix_rtc: false,
+                },
+            )
+            .unwrap();
+        let JoinMeetingOutcome::Waiting { wait_ticket, .. } = waiting else {
+            panic!("expected waiting")
+        };
+        hub.rooms.get_mut(code).unwrap().created_instant -= SESSION_TTL + Duration::from_secs(1);
+        hub.sweep().unwrap();
+
+        // Replace the waiting request with a fresh, unredeemed session.
+        let room = hub.rooms.get_mut(code).unwrap();
+        let peer = room.waiting.remove(&wait_ticket).unwrap().peer.unwrap();
+        room.sessions.insert("pending".into(), peer);
+        hub.sweep().unwrap();
+        let room = hub.rooms.get_mut(code).unwrap();
+        assert!(!room.had_active_participant);
+        room.sessions.get_mut("pending").unwrap().created -= SESSION_TTL;
+        hub.sweep().unwrap();
+        assert!(!hub.rooms.contains_key(code));
+        assert!(hub.db.load().unwrap().is_empty());
+    }
+
+    #[test]
+    fn scheduled_end_takes_precedence_over_idle_grace() {
+        let (_, mut hub, info) = unjoined();
+        let room = hub.rooms.get_mut(&info.meeting_code).unwrap();
+        room.record.info.scheduled_end_ms = Some(now_ms());
+        hub.sweep().unwrap();
+        assert!(hub.rooms.is_empty());
+        assert!(hub.db.load().unwrap().is_empty());
     }
 }

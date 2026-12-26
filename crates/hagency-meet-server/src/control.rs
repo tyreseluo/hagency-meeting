@@ -1,7 +1,6 @@
 use crate::{
     hub::{Hub, Room},
-    store::Store,
-    ApiError, Result,
+    now_ms, ApiError, Result,
 };
 use hagency_meet_proto::{
     GuestJoinPolicy, HostControlCommand as Command, ParticipantRole as Role,
@@ -17,7 +16,12 @@ impl Hub {
             .get(ticket)
             .filter(|p| p.valid())
             .ok_or(ApiError::TICKET)?;
-        if !actor.moderator() {
+        // A pending REST ticket must not be able to end another person's solo call.
+        let solo_end = matches!(cmd, Command::EndMeetingForAll)
+            && actor.tx.is_some()
+            && room.is_instant(now_ms())
+            && room.active_count() == 1;
+        if !actor.moderator() && !solo_end {
             return Err(ApiError::forbidden("moderator_required"));
         }
         let host = actor.summary.role == Role::Host;
@@ -28,10 +32,12 @@ impl Hub {
         };
         match cmd {
             Command::EndMeetingForAll => {
-                if !host {
-                    return Err(ApiError::forbidden("host_required"));
-                }
-                room.end(&self.db, "host_ended")?;
+                let reason = if actor.moderator() {
+                    "host_ended"
+                } else {
+                    "last_participant_left"
+                };
+                room.end(&self.db, reason)?;
                 self.rooms.remove(code);
                 return Ok(());
             }
@@ -128,7 +134,7 @@ impl Hub {
                             .collect();
                         room.broadcast(applied);
                         for t in tickets {
-                            room.disconnect(&t, "kicked")
+                            self.disconnect(code, &t, "kicked")?;
                         }
                         return Ok(());
                     }
@@ -142,19 +148,6 @@ impl Hub {
 }
 
 impl Room {
-    fn change(
-        &mut self,
-        db: &Store,
-        f: impl FnOnce(&mut hagency_meet_proto::MeetingInfo),
-    ) -> Result<()> {
-        let old = self.record.info.clone();
-        f(&mut self.record.info);
-        if let Err(e) = db.update(&self.record) {
-            self.record.info = old;
-            return Err(e);
-        }
-        Ok(())
-    }
     fn update_matching(&mut self, f: impl Fn(&mut crate::hub::Peer) -> bool) {
         let updates: Vec<_> = self
             .sessions

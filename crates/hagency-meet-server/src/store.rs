@@ -165,11 +165,8 @@ impl Store {
             title: req.title.trim().to_owned(),
             host_display_name: req.host_display_name.unwrap_or_else(|| user.clone()),
             host_user_id: Some(user),
-            status: if req.scheduled_start_ms.is_some_and(|start| start > now) {
-                MeetingStatus::Scheduled
-            } else {
-                MeetingStatus::Live
-            },
+            // A ticket or a start time alone does not make a room live.
+            status: MeetingStatus::Scheduled,
             guest_join_policy: req.guest_join_policy,
             locked: false,
             guest_screen_share_allowed: false,
