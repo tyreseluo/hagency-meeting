@@ -175,7 +175,8 @@ pub(super) struct Engine {
     ticks: u32,
     talkspurt: bool,
     mic: AudioCodec,
-    drift: Resampler,
+    conditioner: VoiceConditioner,
+    drift: Option<Resampler>,
     audio: HashMap<Ssrc, Listener>,
     video: HashMap<Ssrc, VideoReceiver>,
     video_deadline: Option<Instant>,
@@ -221,7 +222,8 @@ impl Engine {
             ticks: 0,
             talkspurt: true,
             mic: AudioCodec::new(opus),
-            drift: Resampler::default(),
+            conditioner: VoiceConditioner::default(),
+            drift: None,
             audio: HashMap::new(),
             video: HashMap::new(),
             video_deadline: None,
@@ -399,46 +401,81 @@ impl Engine {
         }
     }
 
-    pub fn tick(&mut self) -> Option<f32> {
-        if !self.rtc.is_connected() {
-            return None;
-        }
+    fn playback_ppm(depth: usize) -> i32 {
+        let error = depth as i32 - 2 * SAMPLES as i32;
+        let deadband = SAMPLES as i32 / 2;
+        ((error - error.clamp(-deadband, deadband)) / 2).clamp(-1000, 1000)
+    }
+
+    fn mix_playback(&mut self) {
         let mut mix = [0.; SAMPLES];
         self.audio
             .retain(|_, listener| listener.last.elapsed().as_secs() < 5);
-        self.video
-            .retain(|_, video| video.last.elapsed().as_secs() < 10);
+        let mut decoded = false;
         for peer in self.audio.values_mut() {
             let mut pcm = [0.; SAMPLES];
-            peer.buffer.render(&mut pcm, |bytes, out| {
+            let playout = peer.buffer.render(&mut pcm, |bytes, out| {
                 peer.state.decode(peer.codec, bytes, out)
             });
+            decoded |= playout == Playout::Decoded;
             // Match the browser meter's full-scale reference of 24/128.
             peer.level = (rms(&pcm) * (128. / 24.)).min(1.);
             for (dst, s) in mix.iter_mut().zip(pcm) {
                 *dst += s
             }
         }
-        if !self.audio.is_empty() {
-            // Small feedback correction for devices whose nominal 48 kHz
-            // clock runs ahead of or behind our 20 ms playout timer.
-            let ppm = (self.media.audio.playback_depth() as i32 - SAMPLES as i32) / 2;
+        if decoded || mix.iter().any(|s| s.abs() > 1e-6) {
+            let audio = &self.media.audio;
+            let depth = audio.playback_depth();
+            // Prime a cold device once to two blocks including this one.
+            // Clock drift alone would take tens of seconds to build a cushion.
+            let ppm = if self.drift.is_none() && depth == 0 {
+                audio.push_playback(&[0.; SAMPLES]);
+                0
+            } else {
+                Self::playback_ppm(depth)
+            };
             let mut adjusted = [0.; SAMPLES + 4];
-            let n = self.drift.process(&mix, &mut adjusted, 48000, 48000, ppm);
-            self.media.audio.push_playback(&adjusted[..n])
+            let n =
+                self.drift
+                    .get_or_insert_default()
+                    .process(&mix, &mut adjusted, 48000, 48000, ppm);
+            audio.push_playback(&adjusted[..n]);
+        } else {
+            self.drift = None;
         }
+    }
+
+    pub fn tick(&mut self) -> Option<f32> {
+        if !self.rtc.is_connected() {
+            return None;
+        }
+        self.video
+            .retain(|_, video| video.last.elapsed().as_secs() < 10);
+        self.mix_playback();
         self.ticks = self.ticks.wrapping_add(1);
         let mut pcm = [0.; SAMPLES];
         if !self.media.audio.read_mic(&mut pcm) || !self.enabled[0] {
             self.talkspurt = true;
+            self.conditioner = VoiceConditioner::default();
             return None;
         }
         let (mid, pt, codec) = self.selected(0)?;
+        self.conditioner
+            .process(&mut pcm, self.media.audio.speaker_rms());
         let mut payload = [0; MAX_PACKET];
         let n = self.mic.encode(codec, &pcm, &mut payload)?;
         let ts = self
             .ticks
             .wrapping_mul(if codec == Codec::Opus { 960 } else { 160 });
+        // A device callback or privacy switch may have run during encoding.
+        // Serialize just the RTP enqueue with mode changes, never the codec.
+        let media = Arc::clone(&self.media);
+        let Some(_permit) = media.audio.public_mic_permit() else {
+            self.talkspurt = true;
+            self.conditioner = VoiceConditioner::default();
+            return None;
+        };
         self.write(0, mid, pt, ts, self.talkspurt, &payload[..n]);
         self.talkspurt = false;
         Some(rms(&pcm))
@@ -605,5 +642,55 @@ impl Engine {
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playback_deadband_and_correction_direction() {
+        for depth in 1440..=2400 {
+            assert_eq!(Engine::playback_ppm(depth), 0);
+        }
+        assert!(Engine::playback_ppm(SAMPLES) < 0);
+        assert!(Engine::playback_ppm(3 * SAMPLES) > 0);
+        assert_eq!(Engine::playback_ppm(6 * SAMPLES), 1000);
+    }
+
+    #[test]
+    fn only_active_playout_primes_speaker_and_idle_resets_drift() {
+        let media = Arc::new(MediaBridge::default());
+        let mut engine =
+            Engine::new("127.0.0.1:4000".parse().unwrap(), media.clone(), None).unwrap();
+        let mut buffer = JitterBuffer::default();
+        assert!(buffer.push(1, &[0xff; 160]));
+        engine.audio.insert(
+            1.into(),
+            Listener {
+                mid: None,
+                clock: 8000,
+                peer_id: "alice".into(),
+                level: 0.,
+                codec: Codec::PCMU,
+                state: AudioCodec::default(),
+                buffer,
+                last: Instant::now(),
+            },
+        );
+        for _ in 0..2 {
+            engine.mix_playback();
+            assert_eq!(media.audio.playback_depth(), 0);
+        }
+        // Decoded silence is a valid packet. Silent PLC and priming are idle.
+        engine.mix_playback();
+        assert_eq!(media.audio.playback_depth(), 2 * SAMPLES);
+        assert!(engine.drift.is_some());
+        for _ in 0..10 {
+            engine.mix_playback();
+        }
+        assert_eq!(media.audio.playback_depth(), 2 * SAMPLES);
+        assert!(engine.drift.is_none());
     }
 }

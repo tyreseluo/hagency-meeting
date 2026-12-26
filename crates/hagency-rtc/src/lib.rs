@@ -82,6 +82,7 @@ pub fn describe_join_outcome(outcome: &JoinMeetingOutcome) -> &'static str {
 
 mod api;
 pub mod audio;
+pub use audio::encode_wav_16k_mono;
 #[cfg(any(
     target_os = "macos",
     target_os = "windows",

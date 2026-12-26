@@ -239,37 +239,6 @@ async fn waiting_room_heartbeat_admission_and_chat() {
 }
 
 #[tokio::test]
-async fn remote_desktop_packets_preserve_sender_and_bypass_chat() {
-    timeout(Duration::from_secs(5), async {
-        let (session, mut ws, _) = admitted_session().await;
-        let broadcast = |text: &str| Server::ChatBroadcast {
-            sender_peer_id: "alice".into(),
-            sender_name: "Alice".into(),
-            text: text.into(),
-            sent_at_ms: 42,
-        };
-        let packet = broadcast("\u{2063}hagency-rdp1:payload");
-        send_event(&mut ws, &packet).await;
-        send_event(&mut ws, &broadcast("Hello")).await;
-        // The pong follows both broadcasts on the same ordered socket.
-        let pong = Server::Pong { ts_ms: 43 };
-        send_event(&mut ws, &pong).await;
-        assert_eq!(next_signal(&session).await, packet);
-        assert_eq!(next_signal(&session).await, pong);
-
-        let mut chats = Vec::new();
-        while let Some(event) = session.pop_event() {
-            if let Event::ChatReceived { text, .. } = event {
-                chats.push(text);
-            }
-        }
-        assert_eq!(chats, ["Hello"]);
-    })
-    .await
-    .unwrap();
-}
-
-#[tokio::test]
 async fn screen_takeover_and_recording_signals() {
     let server = async {
         let (session, mut ws, _) = admitted_session().await;
@@ -405,6 +374,15 @@ async fn private_claim_result_and_broadcast_role_are_independent() {
 
 #[tokio::test]
 async fn local_moderation_updates_roster_and_stops_audio() {
+    verify_local_audio_gate(false).await;
+}
+
+#[tokio::test]
+async fn whisper_and_tail_suppress_srtp_then_start_new_talkspurt() {
+    verify_local_audio_gate(true).await;
+}
+
+async fn verify_local_audio_gate(whisper: bool) {
     let server = async {
         let (session, mut ws, offer) = admitted_session().await;
         let mut transport = Transport::bind("127.0.0.1".parse().unwrap()).await.unwrap();
@@ -416,6 +394,8 @@ async fn local_moderation_updates_roster_and_stops_audio() {
         // Keep supplying microphone samples through mute and unmute. Count
         // encrypted G.722 packets at the other end of the UDP connection.
         let (tx, mut audio) = mpsc::unbounded_channel();
+        let feed = std::cell::Cell::new(true);
+        let io = &session.ui.media.audio;
         let pump = async {
             let mut buf = Box::new([0; 65536]);
             let mut tick = interval(Duration::from_millis(20));
@@ -426,15 +406,51 @@ async fn local_moderation_updates_roster_and_stops_audio() {
                         let (proto, src, dst, n) = data.unwrap();
                         peer.input(proto, src, dst, &buf[..n]).unwrap();
                         if n > 172 && buf[0] >> 6 == 2 && buf[1] & 127 == 9 {
-                            tx.send(()).unwrap();
+                            tx.send(buf[1] & 0x80 != 0).unwrap();
                         }
                     }
                     _ = sleep_until(deadline.into()) => peer.rtc.handle_input(Input::Timeout(Instant::now())).unwrap(),
-                    _ = tick.tick() => session.ui.media.audio.push_mic_pcm_f32(&[0.25; 960]),
+                    _ = tick.tick() => {
+                        if feed.get() { io.push_mic_pcm_f32(&[0.25; 960]); }
+                    }
                 }
             }
         };
         let moderate = async {
+            if whisper {
+                // Explicitly enable public speech before testing the local gate.
+                let update = Server::PeerMediaUpdated {
+                    peer_id: "bob".into(),
+                    audio_muted: false,
+                    unmute_blocked: false,
+                    video_muted: false,
+                    screen_sharing: false,
+                    hand_raised: false,
+                    speaking_level: 0.,
+                };
+                send_event(&mut ws, &update).await;
+                assert_eq!(next_signal(&session).await, update);
+                audio.recv().await.unwrap();
+                io.set_whisper_mode(true);
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                while audio.try_recv().is_ok() {}
+                assert!(timeout(Duration::from_millis(100), audio.recv())
+                    .await
+                    .is_err());
+                feed.set(false);
+                io.set_whisper_mode(false);
+                assert!(!io.take_whisper_pcm_16k().is_empty());
+                io.push_mic_pcm_f32(&[0.25; 7199]);
+                assert!(timeout(Duration::from_millis(100), audio.recv())
+                    .await
+                    .is_err());
+                io.push_mic_pcm_f32(&[0.25; 961]);
+                assert!(
+                    audio.recv().await.unwrap(),
+                    "expected RTP marker after whisper"
+                );
+                return;
+            }
             for (audio_muted, unmute_blocked) in
                 [(false, false), (true, true), (true, false), (false, false)]
             {
