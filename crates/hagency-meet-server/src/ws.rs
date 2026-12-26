@@ -13,9 +13,7 @@ use axum::{
     },
     response::Response,
 };
-use hagency_meet_proto::{
-    ClientSignalMsg as Client, MeetingStatus, ParticipantRole, ServerSignalMsg as Event,
-};
+use hagency_meet_proto::{ClientSignalMsg as Client, MeetingStatus, ServerSignalMsg as Event};
 use serde::Deserialize;
 use std::time::Duration;
 use tokio::{
@@ -87,8 +85,13 @@ impl Room {
         {
             return Err(ApiError::conflict("meeting_ended"));
         }
-        if self.record.info.status == MeetingStatus::Scheduled {
-            self.change(db, |info| info.status = MeetingStatus::Live)?;
+        if self.record.info.status == MeetingStatus::Scheduled
+            || self.record.info.live_started_at_ms.is_none()
+        {
+            self.change(db, |info| {
+                info.status = MeetingStatus::Live;
+                info.live_started_at_ms = Some(now_ms());
+            })?;
         }
         let (tx, events) = mpsc::channel(256);
         self.broadcast(Event::PeerJoined {
@@ -134,19 +137,22 @@ impl Room {
                 video_muted,
                 screen_sharing,
             } => {
-                if !audio_muted && !peer.can_unmute {
-                    return Err(ApiError::forbidden("muted_by_host"));
-                }
-                if screen_sharing
-                    && p.role == ParticipantRole::Guest
-                    && !self.record.info.guest_screen_share_allowed
-                {
-                    return Err(ApiError::forbidden("guest_screen_share_disabled"));
-                }
-                p.audio_muted = audio_muted;
-                p.video_muted = video_muted;
-                p.screen_sharing = screen_sharing;
-                peer.update()
+                return self.update_media(ticket, audio_muted, video_muted, screen_sharing);
+            }
+            Client::RequestScreenShare => {
+                self.request_share(ticket);
+                return Ok(());
+            }
+            Client::RespondScreenShareRequest {
+                request_id,
+                approved,
+            } => {
+                return self.respond_share(ticket, request_id, approved);
+            }
+            Client::SetRecordingState { recording } => {
+                let (id, name) = (p.peer_id.clone(), p.display_name.clone());
+                self.set_recording(id, name, recording);
+                return Ok(());
             }
             Client::RaiseHand { raised } => {
                 p.hand_raised = raised;

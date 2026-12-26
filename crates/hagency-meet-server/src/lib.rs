@@ -6,6 +6,7 @@ mod config;
 mod control;
 mod hub;
 mod media;
+mod sharing;
 mod store;
 mod ws;
 
@@ -28,6 +29,7 @@ type Result<T> = std::result::Result<T, ApiError>;
 pub struct ApiError(StatusCode, &'static str);
 impl ApiError {
     const INTERNAL: Self = Self(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+    const OPENID: Self = Self(StatusCode::UNAUTHORIZED, "invalid_openid");
     const TICKET: Self = Self(StatusCode::UNAUTHORIZED, "invalid_ticket");
     const MISSING: Self = Self(StatusCode::NOT_FOUND, "meeting_not_found");
     fn bad(reason: &'static str) -> Self {

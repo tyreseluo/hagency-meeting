@@ -82,18 +82,22 @@ async fn health(State(app): State<App>) -> Result<Json<Value>> {
 }
 async fn create(
     State(app): State<App>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(req): Json<CreateMeetingRequest>,
 ) -> Result<Json<MeetingInfo>> {
     let user = app
-        .verify(
-            req.openid_access_token
-                .as_deref()
-                .or_else(|| bearer(&headers)),
-        )
+        .optional_user(req.openid_access_token.as_deref(), &headers)
         .await?;
-    app.run(move |hub, cfg| hub.create(cfg, user, req, false).map(Json))
-        .await
+    let ip = app.client_ip(addr.ip(), &headers);
+    app.run(move |hub, cfg| {
+        match user {
+            Some(user) => hub.create(cfg, Some(user), req, false),
+            None => hub.create_anonymous(cfg, ip, req),
+        }
+        .map(Json)
+    })
+    .await
 }
 async fn list(State(app): State<App>) -> Result<Json<Vec<MeetingInfo>>> {
     app.run(|hub, _| {
@@ -126,6 +130,8 @@ async fn preview(State(app): State<App>, Path(raw): Path<String>) -> Result<Json
             "meeting_code":m.meeting_code,"formatted_code":m.formatted_code,"title":m.title,
             "host_display_name":m.host_display_name,"status":m.status,"has_passcode":m.has_passcode,
             "guest_join_policy":m.guest_join_policy,"locked":m.locked,"participant_count":m.participant_count,
+            "live_started_at_ms":m.live_started_at_ms,"server_now_ms":m.server_now_ms,
+            "recording_active":m.recording_active,
         })))
     }).await
 }
@@ -145,14 +151,10 @@ async fn join(
 ) -> Result<Json<JoinMeetingOutcome>> {
     let code = normalize(&raw)?;
     let user = app
-        .verify(
-            req.openid_access_token
-                .as_deref()
-                .or_else(|| bearer(&headers)),
-        )
+        .optional_user(req.openid_access_token.as_deref(), &headers)
         .await?;
     let args = Join {
-        user: Some(user),
+        user,
         name: req.display_name,
         ip: app.client_ip(addr.ip(), &headers),
         pass: req.passcode,
@@ -168,7 +170,6 @@ async fn guest(
     Path(raw): Path<String>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Query(invite): Query<Invite>,
     Json(req): Json<JoinGuestRequest>,
 ) -> Result<Json<JoinMeetingOutcome>> {
     let code = normalize(&raw)?;
@@ -177,7 +178,7 @@ async fn guest(
         name: req.display_name,
         ip: app.client_ip(addr.ip(), &headers),
         pass: req.passcode,
-        token: req.pwd_token.or(invite.pwd),
+        token: None,
         matrix_rtc: false,
     };
     app.run(move |hub, cfg| hub.join(cfg, &code, args).map(Json))
@@ -267,7 +268,8 @@ async fn matrix_rtc(
                 openid_access_token: None,
                 host_display_name: Some(user.clone()),
             };
-            hub.create(cfg, user.clone(), create, true)?.meeting_code
+            hub.create(cfg, Some(user.clone()), create, true)?
+                .meeting_code
         };
         let joined = hub.join(
             cfg,

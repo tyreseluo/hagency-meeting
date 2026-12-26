@@ -2,7 +2,8 @@ use crate::{
     auth::{random_id, sign, Attempts},
     media::Media,
     now_ms,
-    store::{Store, Stored},
+    sharing::PendingTakeover,
+    store::{sanitize, Store, Stored},
     ApiError, Config, Result,
 };
 use hagency_meet_proto::{
@@ -17,6 +18,8 @@ use std::{
 use tokio::sync::{mpsc, watch};
 
 pub(crate) const SESSION_TTL: Duration = Duration::from_secs(300);
+const CREATE_WINDOW: Duration = Duration::from_secs(600);
+const CREATE_LIMIT: usize = 20;
 const WAIT_TTL: Duration = Duration::from_secs(1800);
 
 pub(crate) struct Peer {
@@ -75,12 +78,16 @@ pub(crate) struct Room {
     pub waiting: HashMap<String, Waiter>,
     pub media: Media,
     pub allow_self_unmute: bool,
+    pub pending_takeover: Option<PendingTakeover>,
+    pub takeover_grant: Option<(String, Instant)>,
+    pub recorders: Vec<(String, String)>,
 }
 
 pub(crate) struct Hub {
     pub db: Store,
     pub rooms: HashMap<String, Room>,
     attempts: Attempts,
+    creations: HashMap<IpAddr, Vec<Instant>>,
 }
 
 pub(crate) struct Join {
@@ -104,14 +111,18 @@ impl Hub {
             db,
             rooms,
             attempts: Attempts::default(),
+            creations: HashMap::new(),
         };
         hub.sweep()?;
         Ok(hub)
     }
     pub fn sweep(&mut self) -> Result<()> {
         self.attempts.prune();
+        self.creations
+            .retain(|_, times| times.last().is_some_and(|t| t.elapsed() < CREATE_WINDOW));
         let now = now_ms();
         for room in self.rooms.values_mut() {
+            room.expire_sharing();
             room.waiting.retain(|_, w| w.valid());
             room.sessions.retain(|_, s| s.valid());
             room.settle(&self.db, now)?;
@@ -139,10 +150,34 @@ impl Hub {
         Ok(())
     }
 
+    pub fn create_anonymous(
+        &mut self,
+        cfg: &Config,
+        ip: IpAddr,
+        req: CreateMeetingRequest,
+    ) -> Result<MeetingInfo> {
+        if req.use_pmi {
+            return Err(ApiError::OPENID);
+        }
+        // The hub lock serializes the check, creation and debit of this rolling window.
+        if let Some(times) = self.creations.get_mut(&ip) {
+            times.retain(|t| t.elapsed() < CREATE_WINDOW);
+            if times.len() >= CREATE_LIMIT {
+                return Err(ApiError(
+                    axum::http::StatusCode::TOO_MANY_REQUESTS,
+                    "creation_rate_limited",
+                ));
+            }
+        }
+        let info = self.create(cfg, None, req, false)?;
+        self.creations.entry(ip).or_default().push(Instant::now());
+        Ok(info)
+    }
+
     pub fn create(
         &mut self,
         cfg: &Config,
-        user: String,
+        user: Option<String>,
         req: CreateMeetingRequest,
         rtc: bool,
     ) -> Result<MeetingInfo> {
@@ -162,10 +197,15 @@ impl Hub {
         if name.is_empty() || name.len() > 256 {
             return Err(ApiError::bad("invalid_display_name"));
         }
-        let role = match &join.user {
-            Some(user) if Some(user) == info.host_user_id.as_ref() => Role::Host,
-            Some(_) => Role::Member,
-            None => Role::Guest,
+        let role = if (join.user.is_some() && join.user == info.host_user_id)
+            || (info.host_user_id.is_none()
+                && room.record.accepts_token(cfg, join.token.as_deref()))
+        {
+            Role::Host
+        } else if join.user.is_some() {
+            Role::Member
+        } else {
+            Role::Guest
         };
         if role != Role::Host {
             if info.locked {
@@ -177,9 +217,10 @@ impl Hub {
                 return Err(ApiError::conflict("meeting_not_started"));
             }
             if !join.matrix_rtc {
-                let valid = room
-                    .record
-                    .accepts(cfg, join.pass.as_deref(), join.token.as_deref());
+                // Legacy invite tokens are never sufficient for guest admission.
+                let valid = room.record.accepts_pass(cfg, join.pass.as_deref())
+                    || (role == Role::Member
+                        && room.record.accepts_token(cfg, join.token.as_deref()));
                 self.attempts.check(join.ip, code, valid)?;
             }
         }
@@ -188,6 +229,9 @@ impl Hub {
         }
         let identity = match &join.user {
             Some(user) => sign(cfg.secret(), format!("user:{user}").as_bytes()),
+            None if role == Role::Host => {
+                sign(cfg.secret(), format!("host:{}", info.meeting_id).as_bytes())
+            }
             None => sign(
                 cfg.secret(),
                 format!("guest:{}:{}", join.ip, name.to_lowercase()).as_bytes(),
@@ -268,6 +312,9 @@ impl Room {
             waiting: HashMap::new(),
             media: Media::default(),
             allow_self_unmute: true,
+            pending_takeover: None,
+            takeover_grant: None,
+            recorders: Vec::new(),
         }
     }
     pub(crate) fn change(&mut self, db: &Store, f: impl FnOnce(&mut MeetingInfo)) -> Result<()> {
@@ -323,6 +370,7 @@ impl Room {
             let pmi = self.is_pmi();
             self.change(db, |info| {
                 info.status = MeetingStatus::Scheduled;
+                info.live_started_at_ms = None;
                 if pmi {
                     info.locked = false;
                 }
@@ -342,12 +390,33 @@ impl Room {
     }
     pub fn info(&self) -> MeetingInfo {
         let mut info = self.record.info.clone();
+        sanitize(&mut info);
+        info.server_now_ms = Some(now_ms());
+        info.recording_active = !self.recorders.is_empty();
+        info.recording_by_name = self.active_recorder_name();
         info.participant_count = self.active_count();
         if info.participant_count == 0 && info.status == MeetingStatus::Live {
             info.status = MeetingStatus::Scheduled;
+            info.live_started_at_ms = None;
         }
         info
     }
+    fn active_recorder_name(&self) -> Option<String> {
+        self.recorders.last().map(|(_, name)| name.clone())
+    }
+
+    pub fn set_recording(&mut self, peer_id: String, name: String, recording: bool) {
+        self.recorders.retain(|(id, _)| *id != peer_id);
+        if recording {
+            self.recorders.push((peer_id.clone(), name.clone()));
+        }
+        self.broadcast(Event::RecordingStateChanged {
+            recording_active: !self.recorders.is_empty(),
+            by_peer_id: Some(peer_id),
+            by_name: Some(name),
+        });
+    }
+
     pub fn broadcast(&self, msg: Event) {
         for p in self.sessions.values().filter(|p| p.tx.is_some()) {
             p.send(msg.clone())
@@ -375,6 +444,17 @@ impl Room {
         };
         peer.send(msg.clone());
         self.broadcast(msg);
+        let id = &peer.summary.peer_id;
+        self.disconnect_sharing(id);
+        let count = self.recorders.len();
+        self.recorders.retain(|(peer_id, _)| peer_id != id);
+        if self.recorders.len() != count {
+            self.broadcast(Event::RecordingStateChanged {
+                recording_active: !self.recorders.is_empty(),
+                by_peer_id: self.recorders.last().map(|(id, _)| id.clone()),
+                by_name: self.active_recorder_name(),
+            });
+        }
     }
 }
 
@@ -398,7 +478,7 @@ mod tests {
         }))
         .unwrap();
         let info = hub
-            .create(&cfg, "@host:hagency.org".into(), request, false)
+            .create(&cfg, Some("@host:hagency.org".into()), request, false)
             .unwrap();
         (cfg, hub, info)
     }
@@ -441,6 +521,38 @@ mod tests {
         hub.sweep().unwrap();
         assert!(!hub.rooms.contains_key(code));
         assert!(hub.db.load().unwrap().is_empty());
+    }
+
+    #[test]
+    fn creation_limit_is_per_ip_and_rolls_forward() {
+        let (cfg, mut hub, _) = unjoined();
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        let other = IpAddr::from([127, 0, 0, 2]);
+        let request = || serde_json::from_value(json!({"title":"Quick"})).unwrap();
+        hub.creations.insert(ip, vec![Instant::now(); CREATE_LIMIT]);
+        hub.create_anonymous(&cfg, other, request()).unwrap();
+        hub.creations.get_mut(&ip).unwrap()[0] -= CREATE_WINDOW;
+        hub.create_anonymous(&cfg, ip, request()).unwrap();
+        assert_eq!(
+            hub.create_anonymous(&cfg, ip, request()).unwrap_err().1,
+            "creation_rate_limited"
+        );
+        hub.creations.get_mut(&other).unwrap()[0] -= CREATE_WINDOW;
+        hub.sweep().unwrap();
+        assert!(!hub.creations.contains_key(&other));
+        assert_eq!(hub.creations[&ip].len(), CREATE_LIMIT);
+    }
+
+    #[test]
+    fn unused_screen_grant_expires_after_45_seconds() {
+        let (_, mut hub, info) = unjoined();
+        let room = hub.rooms.get_mut(&info.meeting_code).unwrap();
+        room.takeover_grant = Some(("peer".to_owned(), Instant::now()));
+        room.expire_sharing();
+        assert!(room.takeover_grant.is_some());
+        room.takeover_grant.as_mut().unwrap().1 -= Duration::from_secs(45);
+        room.expire_sharing();
+        assert!(room.takeover_grant.is_none());
     }
 
     #[test]

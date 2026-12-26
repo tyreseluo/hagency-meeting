@@ -175,14 +175,17 @@ async fn discovery_quick_scheduled_pmi_and_cooldown() {
     let code = MeetingCode::parse(m["meeting_code"].as_str().unwrap()).unwrap();
     assert!(!code.is_pmi());
     assert_eq!(m["guest_join_policy"], "passcode_direct");
+    assert_eq!(m["join_url"], format!("{}/j/{}", s.base, code.digits()));
     assert_eq!(
         m["deep_link_url"],
-        format!(
-            "hagency://meet/{}?pwd={}",
-            code.digits(),
-            m["pwd_token"].as_str().unwrap()
-        )
+        format!("hagency://meet/{}", code.digits())
     );
+    assert!(hagency_meet_proto::verify_pwd_token(
+        KEY.as_bytes(),
+        &code,
+        "003210",
+        m["pwd_token"].as_str().unwrap()
+    ));
     for (page, mime) in [
         ("/", "text/html"),
         ("/room/", "text/html"),
@@ -214,7 +217,7 @@ async fn discovery_quick_scheduled_pmi_and_cooldown() {
     let generated = scheduled["passcode"].as_str().unwrap();
     assert_eq!(generated.len(), 6);
     assert!(generated.bytes().all(|b| b.is_ascii_digit()));
-    let pmi = json!({"title":"Personal","use_pmi":true});
+    let pmi = json!({"title":"Personal","use_pmi":true,"openid_access_token":"@owner:hagency.org"});
     let p = s.post(MEET, pmi.clone()).await;
     let id = p["meeting_code"].as_str().unwrap();
     assert!(MeetingCode::parse(id).unwrap().is_pmi());
@@ -248,7 +251,7 @@ async fn discovery_quick_scheduled_pmi_and_cooldown() {
     let host = s
         .post(
             &format!("{MEET}/{id}/join"),
-            json!({"display_name":"Owner"}),
+            json!({"display_name":"Owner","openid_access_token":"@owner:hagency.org"}),
         )
         .await;
     s.control(
@@ -264,41 +267,42 @@ async fn discovery_quick_scheduled_pmi_and_cooldown() {
 }
 
 #[tokio::test]
-async fn direct_guest_pin_token_and_shared_ip_lockout() {
+async fn direct_guest_requires_pin_and_shares_ip_lockout() {
     let s = TestServer::new().await;
     let (path, m, _) = s.room().await;
     let guest = format!("{path}/join-guest");
     let valid = json!({"display_name":"Browser","passcode":"003210"});
-    for joined in [
-        s.post(&guest, valid.clone()).await,
-        s.post(
+    for rejected in [
+        s.status(
             &guest,
             json!({"display_name":"Token","pwd_token":m["pwd_token"]}),
+            403,
         )
         .await,
-        s.post(
+        s.status(
             &format!("{guest}?pwd={}", m["pwd_token"].as_str().unwrap()),
             json!({"display_name":"Link"}),
+            403,
         )
         .await,
     ] {
-        let JoinMeetingOutcome::Joined {
-            session_ticket,
-            ws_url,
-            ice_servers,
-            meeting,
-            ..
-        } = serde_json::from_value(joined).unwrap()
-        else {
-            panic!()
-        };
-        assert!(
-            !session_ticket.is_empty() && ws_url.starts_with("ws://") && !ice_servers.is_empty()
-        );
-        assert!(meeting.passcode.is_none() && meeting.pwd_token.is_none());
-        #[cfg(feature = "sfu")]
-        assert!(ice_servers[0].credential.is_some());
+        assert_eq!(rejected["code"], "invalid_passcode");
     }
+    let joined = s.post(&guest, valid.clone()).await;
+    let JoinMeetingOutcome::Joined {
+        session_ticket,
+        ws_url,
+        ice_servers,
+        meeting,
+        ..
+    } = serde_json::from_value(joined).unwrap()
+    else {
+        panic!()
+    };
+    assert!(!session_ticket.is_empty() && ws_url.starts_with("ws://") && !ice_servers.is_empty());
+    assert!(meeting.passcode.is_none() && meeting.pwd_token.is_none());
+    #[cfg(feature = "sfu")]
+    assert!(ice_servers[0].credential.is_some());
     for i in 0..5 {
         let path = if i % 2 == 0 {
             guest.clone()
@@ -478,7 +482,27 @@ async fn pinned_matrix_openid_and_matrix_rtc_mapping() {
     let addr = listener.local_addr().unwrap();
     let mock = tokio::spawn(async move { axum::serve(listener, hs).await.unwrap() });
     let s = TestServer::start(tempfile::tempdir().unwrap(), Some(format!("http://{addr}"))).await;
-    s.status(MEET, json!({"title":"No token"}), 401).await;
+    let m = s.post(MEET, json!({"title":"No token"})).await;
+    assert!(m["host_user_id"].is_null());
+    let path = format!("{MEET}/{}/join", m["meeting_code"].as_str().unwrap());
+    s.status(
+        &path,
+        json!({"display_name":"Bad","openid_access_token":"bad","pwd_token":m["pwd_token"]}),
+        401,
+    )
+    .await;
+    let creator = s
+        .post(
+            &path,
+            json!({"display_name":"Creator","pwd_token":m["pwd_token"]}),
+        )
+        .await;
+    assert_eq!(creator["self_participant"]["role"], "host");
+    assert_eq!(
+        s.status(MEET, json!({"title":"PMI","use_pmi":true}), 401)
+            .await["code"],
+        "invalid_openid"
+    );
     s.status(
         MEET,
         json!({"title":"Foreign","openid_access_token":"foreign"}),
@@ -489,6 +513,20 @@ async fn pinned_matrix_openid_and_matrix_rtc_mapping() {
     let path = format!("{MEET}/{}/join", m["meeting_code"].as_str().unwrap());
     let host=s.post(&path,json!({"display_name":"A","openid_access_token":"a&b","matrix_server_name":"127.0.0.1:1"})).await;
     assert_eq!(host["self_participant"]["role"], "host");
+    let bearer = s
+        .http
+        .post(format!("{}{path}", s.base))
+        .bearer_auth("a&b")
+        .json(&json!({"display_name":"Alice"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(bearer["self_participant"]["role"], "host");
     let rtc = "/matrix-rtc/sfu/get";
     s.status(
         rtc,
@@ -773,7 +811,7 @@ async fn scheduled_meeting_returns_to_idle_until_host_ends_it() {
         .await;
     let code = meeting["meeting_code"].as_str().unwrap();
     let path = format!("{MEET}/{code}");
-    let data = json!({"display_name":"Visitor","pwd_token":meeting["pwd_token"]});
+    let data = json!({"display_name":"Visitor","passcode":meeting["passcode"]});
     let guest = s.post(&format!("{path}/join-guest"), data.clone()).await;
     assert_eq!(guest["meeting"]["status"], "scheduled");
     let mut ws = s.ws(&guest["session_ticket"], false).await;
@@ -787,6 +825,7 @@ async fn scheduled_meeting_returns_to_idle_until_host_ends_it() {
     s.assert_stored_status(code, "scheduled");
     let agenda = s.get(MEET).await;
     assert_eq!(agenda[0]["status"], "scheduled");
+    assert!(agenda[0]["live_started_at_ms"].is_null());
     assert_eq!(agenda[0]["participant_count"], 0);
     assert_eq!(s.get("/healthz").await["active_meetings"], 0);
     let again = s.post(&format!("{path}/join-guest"), data).await;
@@ -796,7 +835,10 @@ async fn scheduled_meeting_returns_to_idle_until_host_ends_it() {
         "live"
     );
     let host = s
-        .post(&format!("{path}/join"), json!({"display_name":"Host"}))
+        .post(
+            &format!("{path}/join"),
+            json!({"display_name":"Host","pwd_token":meeting["pwd_token"]}),
+        )
         .await;
     s.control(&path, &host, json!({"action":"end_meeting_for_all"}), 200)
         .await;
@@ -809,11 +851,19 @@ async fn scheduled_meeting_returns_to_idle_until_host_ends_it() {
 #[tokio::test]
 async fn idle_pmi_is_unlocked_hidden_and_reusable() {
     let s = TestServer::new().await;
-    let m = s.post(MEET, json!({"title":"PMI","use_pmi":true})).await;
+    let m = s
+        .post(
+            MEET,
+            json!({"title":"PMI","use_pmi":true,"openid_access_token":"@owner:hagency.org"}),
+        )
+        .await;
     let code = m["meeting_code"].as_str().unwrap();
     let path = format!("{MEET}/{code}");
     let host = s
-        .post(&format!("{path}/join"), json!({"display_name":"Owner"}))
+        .post(
+            &format!("{path}/join"),
+            json!({"display_name":"Owner","openid_access_token":"@owner:hagency.org"}),
+        )
         .await;
     let mut owner = s.ws(&host["session_ticket"], true).await;
     event(&mut owner, "welcome").await;
@@ -834,7 +884,7 @@ async fn idle_pmi_is_unlocked_hidden_and_reusable() {
     let guest = s
         .post(
             &format!("{path}/join-guest"),
-            json!({"display_name":"Visitor","pwd_token":m["pwd_token"]}),
+            json!({"display_name":"Visitor","passcode":m["passcode"]}),
         )
         .await;
     let mut peer = s.ws(&guest["session_ticket"], true).await;
@@ -866,4 +916,342 @@ async fn kicking_the_only_connected_guest_also_dissolves_quick_room() {
     s.assert_stored_status(meeting["meeting_code"].as_str().unwrap(), "ended");
     assert_eq!(event(&mut ws, "peer_left").await["reason"], "kicked");
     s.wait_for_preview(&path, None).await;
+}
+
+#[tokio::test]
+async fn anonymous_creation_limit_and_creator_privileges() {
+    let s = TestServer::new().await;
+    let quick = json!({"title":"Quick","use_pmi":false});
+    let m = s.post(MEET, quick.clone()).await;
+    assert_eq!(m["host_display_name"], "Host");
+    assert!(m["host_user_id"].is_null());
+    let path = format!("{MEET}/{}", m["meeting_code"].as_str().unwrap());
+    // Even with the same code and PIN, an old shared v1 invitation cannot claim the host role.
+    let legacy_token = hagency_meet_proto::sign_pwd_token(
+        KEY.as_bytes(),
+        &MeetingCode::parse(m["meeting_code"].as_str().unwrap()).unwrap(),
+        m["passcode"].as_str().unwrap(),
+    );
+    s.status(
+        &format!("{path}/join"),
+        json!({"display_name":"Host","pwd_token":legacy_token}),
+        403,
+    )
+    .await;
+    let credential = json!({"display_name":"Host","pwd_token":m["pwd_token"]});
+    s.status(&format!("{path}/join-guest"), credential.clone(), 403)
+        .await;
+    let guest = s
+        .post(
+            &format!("{path}/join"),
+            json!({"display_name":"Host","openid_access_token":" ", "passcode":m["passcode"]}),
+        )
+        .await;
+    assert_eq!(guest["self_participant"]["role"], "guest");
+    s.control(
+        &path,
+        &guest,
+        json!({"action":"set_locked","locked":true}),
+        403,
+    )
+    .await;
+    let host = s.post(&format!("{path}/join"), credential).await;
+    assert_eq!(host["self_participant"]["role"], "host");
+    s.control(
+        &path,
+        &host,
+        json!({"action":"set_locked","locked":true}),
+        200,
+    )
+    .await;
+    for _ in 1..20 {
+        s.post(MEET, quick.clone()).await;
+    }
+    assert_eq!(
+        s.status(MEET, quick, 429).await["code"],
+        "creation_rate_limited"
+    );
+    s.room().await;
+}
+
+#[tokio::test]
+async fn legacy_sqlite_invites_are_sanitized_on_restart() {
+    let s = TestServer::new().await;
+    let (path, m, _) = s.room().await;
+    let db = rusqlite::Connection::open(s.dir.path().join("meet.db")).unwrap();
+    db.execute(
+        "UPDATE meetings SET data=json_remove(json_set(data,
+        '$.info.join_url', ?1, '$.info.deep_link_url', ?2,
+        '$.info.passcode','003210','$.info.pwd_token','legacy'), '$.info.recording_active')",
+        [
+            format!("{}?pwd=legacy", m["join_url"].as_str().unwrap()),
+            format!("{}?pwd=legacy", m["deep_link_url"].as_str().unwrap()),
+        ],
+    )
+    .unwrap();
+    drop(db);
+    let s = s.restart().await;
+    let join = s
+        .post(
+            &format!("{path}/join-guest"),
+            json!({"display_name":"Visitor","passcode":"003210"}),
+        )
+        .await;
+    let mut ws = s.ws(&join["session_ticket"], false).await;
+    for v in [
+        &s.get(MEET).await[0],
+        &join["meeting"],
+        &event(&mut ws, "welcome").await["meeting"],
+    ] {
+        assert_eq!(v["join_url"], m["join_url"]);
+        assert_eq!(v["deep_link_url"], m["deep_link_url"]);
+        assert!(v.get("passcode").is_none() && v.get("pwd_token").is_none());
+    }
+}
+
+impl TestServer {
+    async fn guest_socket(&self, path: &str, name: &str) -> (Ws, Value) {
+        let join = self
+            .post(
+                &format!("{path}/join-guest"),
+                json!({"display_name":name,"passcode":"003210"}),
+            )
+            .await;
+        let mut ws = self.ws(&join["session_ticket"], false).await;
+        let welcome = event(&mut ws, "welcome").await;
+        (ws, welcome)
+    }
+}
+
+#[tokio::test]
+async fn late_joiner_sees_original_live_start_and_current_server_clock() {
+    let s = TestServer::new().await;
+    let (path, m, host) = s.room().await;
+    assert!(m["live_started_at_ms"].is_null());
+    let mut a = s.ws(&host["session_ticket"], false).await;
+    let first = event(&mut a, "welcome").await;
+    let start = first["meeting"]["live_started_at_ms"].as_i64().unwrap();
+    let now = first["meeting"]["server_now_ms"].as_i64().unwrap();
+    assert!(now >= start && start >= m["server_now_ms"].as_i64().unwrap());
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let (_b, second) = s.guest_socket(&path, "Late").await;
+    for snapshot in [
+        &second["meeting"],
+        &s.get(&format!("{path}/preview")).await,
+        &s.get(MEET).await[0],
+    ] {
+        assert_eq!(snapshot["live_started_at_ms"], start);
+        assert!(snapshot["server_now_ms"].as_i64().unwrap() >= now + 5000);
+        assert_eq!(snapshot["participant_count"], 2);
+        assert_eq!(snapshot["recording_active"], false);
+    }
+}
+
+async fn share(ws: &mut Ws, sharing: bool) {
+    send(ws,json!({"type":"update_media_state","audio_muted":true,"video_muted":true,"screen_sharing":sharing})).await;
+}
+
+async fn assert_screen(ws: &mut Ws, id: &Value, sharing: bool) {
+    let update = event(ws, "peer_media_updated").await;
+    assert_eq!(update["peer_id"], *id);
+    assert_eq!(update["screen_sharing"], sharing);
+}
+
+async fn request_handoff(from: &mut Ws, to: &mut Ws) -> Value {
+    send(from, json!({"type":"request_screen_share"})).await;
+    event(to, "screen_share_requested").await
+}
+
+async fn respond(ws: &mut Ws, request: &Value, approved: bool) {
+    send(ws,json!({"type":"respond_screen_share_request","request_id":request["request_id"],"approved":approved})).await;
+}
+
+async fn assert_grant(ws: &mut Ws, request: &Value) {
+    let granted = event(ws, "screen_share_request_result").await;
+    assert_eq!(granted["request_id"], request["request_id"]);
+    assert_eq!(granted["approved"], true);
+    assert!(granted["reason"].is_null());
+}
+
+#[tokio::test]
+async fn share_is_exclusive_and_only_the_sharer_can_decide() {
+    let s = TestServer::new().await;
+    let (path, _, _) = s.room().await;
+    let (mut a, alice) = s.guest_socket(&path, "Alice").await;
+    let (mut b, bob) = s.guest_socket(&path, "Bob").await;
+    let a_id = &alice["self_peer_id"];
+    let b_id = &bob["self_peer_id"];
+    send(&mut a, json!({"type":"request_screen_share"})).await;
+    assert_eq!(
+        event(&mut a, "screen_share_request_result").await["approved"],
+        true
+    );
+    share(&mut a, true).await;
+    assert_screen(&mut a, a_id, true).await;
+    assert_screen(&mut b, a_id, true).await;
+    share(&mut b, true).await;
+    assert_eq!(
+        event(&mut b, "error").await["code"],
+        "screen_share_occupied"
+    );
+    assert_screen(&mut b, b_id, false).await;
+
+    let request = request_handoff(&mut b, &mut a).await;
+    assert_eq!(request["requester_name"], "Bob");
+    assert_eq!(request["requester_peer_id"], *b_id);
+    respond(&mut b, &request, true).await;
+    assert_eq!(
+        event(&mut b, "error").await["code"],
+        "invalid_takeover_request"
+    );
+    respond(&mut a, &request, false).await;
+    let denial = event(&mut b, "screen_share_request_result").await;
+    assert_eq!(denial["request_id"], request["request_id"]);
+    assert_eq!(denial["approved"], false);
+    assert_eq!(denial["reason"], "declined");
+
+    let next = request_handoff(&mut b, &mut a).await;
+    respond(&mut a, &request, true).await;
+    assert_eq!(
+        event(&mut a, "error").await["code"],
+        "invalid_takeover_request"
+    );
+    respond(&mut a, &next, true).await;
+    assert_screen(&mut a, a_id, false).await;
+    assert_screen(&mut b, a_id, false).await;
+    assert_grant(&mut b, &next).await;
+    // Even if the old sharer sends a stale "sharing" update, Bob owns the handoff.
+    share(&mut a, true).await;
+    assert_eq!(
+        event(&mut a, "error").await["code"],
+        "screen_share_occupied"
+    );
+    assert_screen(&mut a, a_id, false).await;
+    share(&mut b, true).await;
+    assert_screen(&mut a, b_id, true).await;
+    assert_screen(&mut b, b_id, true).await;
+    let (_observer, welcome) = s.guest_socket(&path, "Observer").await;
+    let sharers: Vec<_> = welcome["participants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["screen_sharing"] == true)
+        .map(|p| &p["peer_id"])
+        .collect();
+    assert_eq!(sharers, vec![b_id]);
+}
+
+#[tokio::test]
+async fn pending_share_request_survives_sharer_stop_disconnect_or_revocation() {
+    let s = TestServer::new().await;
+    let (path, _, host) = s.room().await;
+    let mut owner = s.ws(&host["session_ticket"], true).await;
+    let id = event(&mut owner, "welcome").await["self_peer_id"].clone();
+    let (mut a, alice) = s.guest_socket(&path, "Alice").await;
+    share(&mut a, true).await;
+    assert_screen(&mut a, &alice["self_peer_id"], true).await;
+    let (mut b, _) = s.guest_socket(&path, "Bob").await;
+    let pending = request_handoff(&mut b, &mut a).await;
+    b.close(None).await.unwrap();
+    event(&mut a, "peer_left").await;
+    respond(&mut a, &pending, true).await;
+    assert_eq!(
+        event(&mut a, "error").await["code"],
+        "invalid_takeover_request"
+    );
+
+    let next = request_handoff(&mut owner, &mut a).await;
+    share(&mut a, false).await;
+    assert_grant(&mut owner, &next).await;
+    share(&mut owner, true).await;
+    assert_screen(&mut owner, &id, true).await;
+    let next = request_handoff(&mut a, &mut owner).await;
+    owner.close(None).await.unwrap();
+    assert_grant(&mut a, &next).await;
+    share(&mut a, true).await;
+    assert_screen(&mut a, &alice["self_peer_id"], true).await;
+
+    let host = s
+        .post(
+            &format!("{path}/join"),
+            json!({"display_name":"Host","openid_access_token":"@host:hagency.org"}),
+        )
+        .await;
+    let mut owner = s.ws(&host["session_ticket"], true).await;
+    event(&mut owner, "welcome").await;
+    let next = request_handoff(&mut owner, &mut a).await;
+    s.control(
+        &path,
+        &host,
+        json!({"action":"set_guest_screen_share","allowed":false}),
+        200,
+    )
+    .await;
+    assert_screen(&mut a, &alice["self_peer_id"], false).await;
+    assert_grant(&mut owner, &next).await;
+    send(&mut a, json!({"type":"request_screen_share"})).await;
+    let denied = event(&mut a, "screen_share_request_result").await;
+    assert_eq!(denied["approved"], false);
+    assert_eq!(denied["reason"], "guest_screen_share_disabled");
+}
+
+async fn record(ws: &mut Ws, recording: bool) -> Value {
+    send(
+        ws,
+        json!({"type":"set_recording_state","recording":recording}),
+    )
+    .await;
+    event(ws, "recording_state_changed").await
+}
+
+#[tokio::test]
+async fn recording_snapshots_broadcast_and_disconnect_cleanup() {
+    let s = TestServer::new().await;
+    let (path, _, host) = s.room().await;
+    let mut observer = s.ws(&host["session_ticket"], false).await;
+    event(&mut observer, "welcome").await;
+    let (mut a, alice) = s.guest_socket(&path, "Alice").await;
+    let started = record(&mut a, true).await;
+    assert_eq!(started["recording_active"], true);
+    assert_eq!(started["by_peer_id"], alice["self_peer_id"]);
+    assert_eq!(started["by_name"], "Alice");
+    assert_eq!(
+        event(&mut observer, "recording_state_changed").await,
+        started
+    );
+    assert_eq!(
+        s.get(&format!("{path}/preview")).await["recording_active"],
+        true
+    );
+    let (mut b, bob) = s.guest_socket(&path, "Bob").await;
+    assert_eq!(bob["meeting"]["recording_active"], true);
+    assert_eq!(bob["meeting"]["recording_by_name"], "Alice");
+    for state in [true, false, true, true] {
+        let updated = record(&mut b, state).await;
+        assert_eq!(updated["recording_active"], true);
+        assert_eq!(updated["by_peer_id"], bob["self_peer_id"]);
+        assert_eq!(updated["by_name"], "Bob");
+        assert_eq!(
+            event(&mut observer, "recording_state_changed").await,
+            updated
+        );
+        assert_eq!(
+            s.get(MEET).await[0]["recording_by_name"],
+            if state { "Bob" } else { "Alice" }
+        );
+    }
+    b.close(None).await.unwrap();
+    assert_eq!(
+        event(&mut observer, "recording_state_changed").await,
+        started
+    );
+    a.close(None).await.unwrap();
+    let ended = event(&mut observer, "recording_state_changed").await;
+    assert_eq!(ended["recording_active"], false);
+    assert!(ended["by_peer_id"].is_null() && ended["by_name"].is_null());
+    assert_eq!(
+        s.get(&format!("{path}/preview")).await["recording_active"],
+        false
+    );
+    assert!(s.get(MEET).await[0]["recording_by_name"].is_null());
 }
