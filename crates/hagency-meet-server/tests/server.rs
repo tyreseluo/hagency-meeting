@@ -1649,3 +1649,54 @@ async fn admission_uses_the_mute_policy_at_the_time_of_admission() {
     .await;
     assert_mic(&mut ws, &welcome["self_peer_id"], true, false).await;
 }
+
+#[tokio::test]
+async fn guest_cohost_returns_to_guest_and_room_mute_policy_on_demotion() {
+    let s = TestServer::new().await;
+    let (path, _, host) = s.room().await;
+    s.control(
+        &path,
+        &host,
+        json!({"action":"mute_all","allow_self_unmute":false}),
+        200,
+    )
+    .await;
+    let join = s
+        .post(
+            &format!("{path}/join-guest"),
+            json!({"display_name":"LAN","passcode":"003210"}),
+        )
+        .await;
+    let participant = &join["self_participant"];
+    assert!(participant["user_id"].is_null());
+    assert_eq!(participant["role"], "guest");
+    assert_eq!(participant["unmute_blocked"], true);
+    let id = &participant["peer_id"];
+    let mut guest = s.ws(&join["session_ticket"], false).await;
+    event(&mut guest, "welcome").await;
+    let (mut other, welcome) = s.guest_socket(&path, "Other").await;
+    let other_id = &welcome["self_peer_id"];
+    let cohost = |peer: &Value, enabled: bool| json!({"action":"set_co_host","peer_id":peer,"is_cohost":enabled});
+    s.control(&path, &host, cohost(id, true), 200).await;
+    for ws in [&mut guest, &mut other] {
+        assert_role(ws, id, "co_host").await;
+        assert_mic(ws, id, true, false).await;
+    }
+    s.control(&path, &join, allow_unmute(other_id, true), 200)
+        .await;
+    let denied = s
+        .status(
+            &format!("{path}/control"),
+            json!({"session_ticket":join["session_ticket"],"command":cohost(other_id,true)}),
+            403,
+        )
+        .await;
+    assert_eq!(denied["code"], "host_required");
+    s.control(&path, &host, cohost(id, false), 200).await;
+    for ws in [&mut guest, &mut other] {
+        assert_role(ws, id, "guest").await;
+        assert_mic(ws, id, true, true).await;
+    }
+    s.control(&path, &join, allow_unmute(other_id, false), 403)
+        .await;
+}

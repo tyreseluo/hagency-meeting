@@ -96,13 +96,15 @@ impl Hub {
                         p.set_unmute_allowed(allow_self_unmute);
                     }
                     Command::SetCoHost { is_cohost, .. } => {
-                        if !host || p.summary.user_id.is_none() {
-                            return Err(ApiError::forbidden("host_and_member_required"));
+                        if !host {
+                            return Err(ApiError::forbidden("host_required"));
                         }
                         let role = if is_cohost {
                             Role::CoHost
-                        } else {
+                        } else if p.summary.user_id.is_some() {
                             Role::Member
+                        } else {
+                            Role::Guest
                         };
                         role_event = Some(p.set_role(role, room.allow_self_unmute));
                     }
