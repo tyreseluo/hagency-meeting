@@ -2,17 +2,47 @@
 //! The legacy session has one audio MID. It must never send private RTP or
 //! assume a RED PT. Scoped drivers supply the authenticated MID pair and clock.
 use crate::{
-    audio::{decode_g722, encode_g722, G722Decoder, G722Encoder, Resampler, SAMPLES},
+    audio::{decode_g722, encode_g722, G722Decoder, G722Encoder, Resampler, MAX_PACKET, SAMPLES},
     NetworkQualitySnapshot,
 };
 use fluxrtc_client::{
     jitter::{AudioDecoder, Recovery},
     quality::{Counters, NetworkSample},
-    red_uplink::{Block, RedError},
+    red_uplink::{unpack_blocks, Block, RedError},
     whisper::Binding,
-    JitterBuffer, NetworkQuality, WhisperUplinkController,
+    JitterBuffer, NetworkQuality, WhisperUplinkController, MAX_PAYLOAD,
 };
 use fluxrtc_proto::{NetworkGrade, PeerNetworkSnapshot, Tick, TransportKind};
+
+const SLOTS: usize = 32;
+const MIX_TOLERANCE_US: u64 = 1_000;
+const PHASE_RUN: u8 = 3;
+
+// Mirror primary presence for the mixer's early-read decision. For an Opus
+// frame larger than FluxRTC's wire MTU, retain just its trailing bytes here.
+// The primary prefix in the jitter buffer still participates in timing/FEC.
+#[derive(Clone, Copy)]
+struct Primary {
+    timestamp: Option<u32>,
+    extra: [u8; MAX_PACKET - MAX_PAYLOAD],
+    extra_len: usize,
+}
+
+impl Primary {
+    fn store(&mut self, packet: Block<'_>) {
+        self.timestamp = Some(packet.timestamp);
+        let tail = packet.payload.get(MAX_PAYLOAD..).unwrap_or_default();
+        self.extra_len = tail.len();
+        self.extra[..tail.len()].copy_from_slice(tail);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Phase {
+    seq: u16,
+    ts: u32,
+    run: u8,
+}
 
 /// One 20 ms compressed audio stream per remote SSRC. PCM is always mixed
 /// at 48 kHz even when the negotiated RTP clock is 8 kHz (G.722, G.711).
@@ -20,6 +50,15 @@ pub struct FluxPlayout {
     buffer: JitterBuffer,
     primary_pt: u8,
     red_pt: Option<u8>,
+    step: u32,
+    next: Option<u32>,
+    head: usize,
+    slots: Box<[Primary; SLOTS]>,
+    newest: Option<u16>,
+    candidate: Option<Phase>,
+    started: bool,
+    reset_decoder: bool,
+    rejected: u64,
 }
 
 impl FluxPlayout {
@@ -28,18 +67,130 @@ impl FluxPlayout {
             buffer: JitterBuffer::new(clock, 48_000),
             primary_pt,
             red_pt,
+            step: clock / 50,
+            next: None,
+            head: 0,
+            slots: Box::new(
+                [Primary {
+                    timestamp: None,
+                    extra: [0; MAX_PACKET - MAX_PAYLOAD],
+                    extra_len: 0,
+                }; SLOTS],
+            ),
+            newest: None,
+            candidate: None,
+            started: false,
+            reset_decoder: false,
+            rejected: 0,
         }
     }
 
+    /// Consume once before decoding after a discontinuity. The platform
+    /// decoder's predictor belongs to the old RTP timeline.
+    pub fn take_decoder_reset(&mut self) -> bool {
+        std::mem::take(&mut self.reset_decoder)
+    }
+
+    pub fn rejected_packets(&self) -> u64 {
+        self.rejected
+    }
+
     pub fn push(&mut self, seq: u16, arrival: Tick, packet: Block<'_>) -> Result<bool, RedError> {
-        if packet.pt == self.primary_pt {
-            Ok(self.buffer.push(seq, arrival, packet))
-        } else if self.red_pt == Some(packet.pt) && packet.pt < 128 {
-            self.buffer
-                .push_red(seq, packet.timestamp, arrival, packet.payload)
-        } else {
-            Err(RedError::InvalidBlock)
+        let result = self.insert(seq, arrival, packet);
+        if result != Ok(true) {
+            self.rejected = self.rejected.saturating_add(1);
         }
+        result
+    }
+
+    fn insert(&mut self, seq: u16, arrival: Tick, packet: Block<'_>) -> Result<bool, RedError> {
+        let red = packet.pt != self.primary_pt;
+        if packet.pt >= 128 || (red && self.red_pt != Some(packet.pt)) {
+            return Err(RedError::InvalidBlock);
+        }
+        if packet.payload.len() > MAX_PACKET {
+            return Err(RedError::TooLarge);
+        }
+        if packet.payload.is_empty() {
+            return Err(RedError::InvalidBlock);
+        }
+        let ts = packet.timestamp;
+        let delta = ts.wrapping_sub(self.next.unwrap_or(ts)) as i32;
+        let step = self.step as i32;
+        let advances = self
+            .newest
+            .is_none_or(|last| (seq.wrapping_sub(last) as i16) > 0);
+        let off_grid = delta % step != 0;
+        if off_grid {
+            if !advances {
+                return Ok(false);
+            }
+            // Count only well-formed receipts on a consistent new phase.
+            if red {
+                let blocks = unpack_blocks(ts, packet.payload)?;
+                if blocks
+                    .as_slice()
+                    .last()
+                    .is_none_or(|b| b.pt != self.primary_pt)
+                {
+                    return Err(RedError::InvalidBlock);
+                }
+            }
+            let run = self
+                .candidate
+                .filter(|p| {
+                    (seq.wrapping_sub(p.seq) as i16) > 0 && ts.wrapping_sub(p.ts) == self.step
+                })
+                .map_or(1, |p| p.run + 1);
+            self.candidate = Some(Phase { seq, ts, run });
+            if run < PHASE_RUN {
+                return Ok(false);
+            }
+            // The pinned buffer has no public reset. Rebuild only on a
+            // confirmed phase change, never for ordinary loss or reordering.
+            self.buffer = JitterBuffer::new(self.step * 50, 48_000);
+            self.started = false;
+        }
+        let accepted = if red {
+            self.buffer.push_red(seq, ts, arrival, packet.payload)?
+        } else {
+            self.buffer.push(
+                seq,
+                arrival,
+                Block {
+                    payload: &packet.payload[..packet.payload.len().min(MAX_PAYLOAD)],
+                    ..packet
+                },
+            )
+        };
+        if !accepted {
+            return Ok(false);
+        }
+        self.candidate = None;
+        let mut offset = delta / step;
+        // Follow FluxRTC's own reanchors on large jumps and sustained late
+        // arrivals too. Before the first render it can instead prepend data.
+        if off_grid || offset >= SLOTS as i32 || (offset < 0 && self.started) {
+            for slot in self.slots.iter_mut() {
+                slot.timestamp = None;
+            }
+            self.next = Some(ts);
+            self.reset_decoder = true;
+            self.newest = None;
+            offset = 0;
+        } else if offset < 0 {
+            self.head = self.head.wrapping_add_signed(offset as isize) % SLOTS;
+            self.next = Some(ts);
+            offset = 0;
+        }
+        if advances || self.newest.is_none() {
+            self.newest = Some(seq);
+        }
+        self.next.get_or_insert(ts);
+        // Apply the signed timestamp difference before division, including
+        // across u32 wrap. An absolute timestamp / step index aliases there.
+        self.slots[(self.head + offset as usize) % SLOTS].store(packet);
+        Ok(true)
     }
 
     pub fn deadline(&self) -> Option<Tick> {
@@ -52,23 +203,89 @@ impl FluxPlayout {
         decoder: &mut impl AudioDecoder,
         pcm: &mut [f32; SAMPLES],
     ) -> Option<Recovery> {
+        let ts = self.next?;
         let mut checked = CheckedDecoder {
             pt: self.primary_pt,
             decoder,
+            primary: &self.slots[self.head],
+            following: &self.slots[(self.head + 1) % SLOTS],
         };
-        self.buffer.render(now, &mut checked, pcm)
+        let mode = self.buffer.render(now, &mut checked, pcm)?;
+        self.started = true;
+        self.slots[self.head].timestamp = None;
+        self.head = (self.head + 1) % SLOTS;
+        self.next = Some(ts.wrapping_add(self.step));
+        Some(mode)
+    }
+
+    fn mix_time(&self, now: Tick) -> Tick {
+        // Never synthesize PLC early for a missing packet.
+        if self.next.is_some() && self.slots[self.head].timestamp == self.next {
+            now.saturating_add_us(MIX_TOLERANCE_US)
+        } else {
+            now
+        }
+    }
+
+    /// Advance at most two frames through one decoder, returning exactly
+    /// one device contribution. The strict render API never borrows time.
+    pub fn render_for_mix(
+        &mut self,
+        now: Tick,
+        decoder: &mut impl AudioDecoder,
+        pcm: &mut [f32; SAMPLES],
+    ) -> Option<Recovery> {
+        let first = self.render(self.mix_time(now), decoder, pcm)?;
+        let at = self.mix_time(now);
+        if self.deadline().is_none_or(|due| due > at) {
+            return Some(first);
+        }
+        let mut later = [0.; SAMPLES];
+        let second = self.render(at, decoder, &mut later)?;
+        // Overlap-add preserves both boundary samples and avoids a gain jump.
+        for (i, (a, b)) in pcm.iter_mut().zip(later).enumerate() {
+            *a += (b - *a) * (i as f32 / (SAMPLES - 1) as f32);
+        }
+        Some(if second == Recovery::Plc {
+            first
+        } else {
+            second
+        })
     }
 }
 
-// Each RED block has its own PT. Never pass a different codec's data to a
-// stateful decoder, including when attempting next-packet FEC.
 struct CheckedDecoder<'a, D> {
     pt: u8,
     decoder: &'a mut D,
+    primary: &'a Primary,
+    following: &'a Primary,
 }
 impl<D: AudioDecoder> AudioDecoder for CheckedDecoder<'_, D> {
     fn decode(&mut self, block: Block<'_>, fec: bool, out: &mut [f32]) -> bool {
-        block.pt == self.pt && self.decoder.decode(block, fec, out)
+        if block.pt != self.pt {
+            return false;
+        }
+        let slot = if fec { self.following } else { self.primary };
+        // RFC 2198 redundant blocks are at most 1023 bytes and cannot
+        // accidentally pick up the extension after a failed primary decode.
+        if block.payload.len() == MAX_PAYLOAD
+            && slot.timestamp == Some(block.timestamp)
+            && slot.extra_len != 0
+        {
+            let mut data = [0; MAX_PACKET];
+            let n = MAX_PAYLOAD + slot.extra_len;
+            data[..MAX_PAYLOAD].copy_from_slice(block.payload);
+            data[MAX_PAYLOAD..n].copy_from_slice(&slot.extra[..slot.extra_len]);
+            return self.decoder.decode(
+                Block {
+                    payload: &data[..n],
+                    ..block
+                },
+                fec,
+                out,
+            );
+        }
+        self.decoder.decode(block, fec, out)
     }
 }
 
@@ -149,6 +366,9 @@ impl FluxAudioResilience {
 
     /// Mix a due frame into a 48 kHz block for AudioIo::push_playback.
     pub fn render_g722(&mut self, now: Tick, pcm: &mut [f32; SAMPLES]) -> Option<Recovery> {
+        if self.downlink.take_decoder_reset() {
+            self.decoder = G722Pcm::default();
+        }
         self.downlink.render(now, &mut self.decoder, pcm)
     }
 

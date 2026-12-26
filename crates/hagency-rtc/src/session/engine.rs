@@ -433,7 +433,8 @@ impl Engine {
         for peer in self.audio.values_mut() {
             let mut pcm = [0.; SAMPLES];
             let mut decoder = Decoder(&mut peer.state, peer.codec);
-            let Some(playout) = peer.buffer.render(now, &mut decoder, &mut pcm) else {
+            let Some(playout) = peer.buffer.render_for_mix(now, &mut decoder, &mut pcm) else {
+                peer.level = 0.;
                 continue;
             };
             decoded |= playout != Recovery::Plc;
@@ -520,6 +521,9 @@ impl Engine {
             if self.audio.len() >= 128 && !self.audio.contains_key(&h.ssrc) {
                 return;
             }
+            if p.payload.is_empty() || p.payload.len() > MAX_PACKET {
+                return;
+            }
             let opus = self.opus;
             let rtc = &mut self.rtc;
             let mut new = || {
@@ -543,9 +547,9 @@ impl Engine {
             if peer.codec != codec || peer.pt != h.payload_type || peer.clock != p.time.denom() {
                 *peer = new()
             }
-            peer.last = Instant::now();
-            let arrival = Tick(peer.last.saturating_duration_since(self.origin).as_micros() as u64);
-            let _ = peer.buffer.push(
+            let now = Instant::now();
+            let arrival = Tick(now.saturating_duration_since(self.origin).as_micros() as u64);
+            if peer.buffer.push(
                 h.sequence_number,
                 arrival,
                 Block {
@@ -553,7 +557,14 @@ impl Engine {
                     timestamp: h.timestamp,
                     payload: &p.payload,
                 },
-            );
+            ) == Ok(true)
+            {
+                peer.last = now;
+                if peer.buffer.take_decoder_reset() {
+                    peer.state = AudioCodec::new(opus);
+                    peer.level = 0.;
+                }
+            }
         } else if codec == Codec::H264 {
             if self.video.len() >= 64 && !self.video.contains_key(&h.ssrc) {
                 return;
@@ -689,6 +700,38 @@ mod tests {
     }
 
     #[test]
+    fn repaired_gap_releases_two_access_units_across_rtp_wrap() {
+        let media = Arc::new(MediaBridge::default());
+        let mut engine =
+            Engine::new("127.0.0.1:4000".parse().unwrap(), media.clone(), None).unwrap();
+        let now = Instant::now();
+        let before = 0xffff_fff0u32;
+        let mut rx = VideoReceiver {
+            mid: Mid::new(),
+            peer_id: "screen".into(),
+            screen: true,
+            dep: Depacketizer::default(),
+            last: now,
+            time: MediaTime::from_90khz(u64::from(before)),
+        };
+        rx.dep.push_at(now, 1, before, false, &[0x7c, 0x81, 1]);
+        rx.dep.push_at(now, 3, 0x20, true, &[0x61, 3]);
+        assert!(rx.dep.pop_ready().is_none());
+        rx.dep.push_at(now, 2, before, true, &[0x7c, 0x41, 2]);
+        rx.deliver(now, 1.into(), &mut engine.rtc, &media);
+        let first = media.pop_encoded().unwrap();
+        let second = media.pop_encoded().unwrap();
+        assert_eq!(first.pts_us, rx.time.as_micros());
+        assert_eq!(
+            second.pts_us,
+            MediaTime::from_90khz(u64::from(before) + 48).as_micros()
+        );
+        assert_eq!(first.annex_b, [0, 0, 0, 1, 0x61, 1, 2]);
+        assert_eq!(second.annex_b, [0, 0, 0, 1, 0x61, 3]);
+        assert!(media.pop_encoded().is_none());
+    }
+
+    #[test]
     fn only_active_playout_primes_speaker_and_idle_resets_drift() {
         let media = Arc::new(MediaBridge::default());
         let mut engine =
@@ -711,7 +754,7 @@ mod tests {
                 mid: None,
                 clock: 8000,
                 peer_id: "alice".into(),
-                level: 0.,
+                level: 1.,
                 codec: Codec::PCMU,
                 pt: 0.into(),
                 state: AudioCodec::default(),
@@ -722,6 +765,7 @@ mod tests {
         for i in 0..2 {
             engine.mix_playback(Tick::from_millis(i * 20));
             assert_eq!(media.audio.playback_depth(), 0);
+            assert_eq!(engine.remote_levels().next().unwrap().1, 0.);
         }
         // Decoded silence is a valid packet. Silent PLC and priming are idle.
         engine.mix_playback(Tick::from_millis(40));
