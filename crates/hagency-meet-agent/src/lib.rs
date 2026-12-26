@@ -1,8 +1,14 @@
 //! One quiet, room-scoped observer. Only explicit questions produce replies.
 //! The host owns transport, microphone, TTS, and human approval events.
+#![forbid(unsafe_code)]
+
+pub use fluxrtc_agent;
+pub use fluxrtc_proto;
+
 mod advisor;
 mod memory;
 mod tasks;
+pub mod voice_runtime;
 mod wake;
 pub use advisor::*;
 use hagency_meet_proto::{ClientSignalMsg, ServerSignalMsg};
@@ -13,6 +19,7 @@ use std::sync::{
     Arc,
 };
 pub use tasks::*;
+pub use voice_runtime::*;
 pub use wake::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
