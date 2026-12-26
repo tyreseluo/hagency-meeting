@@ -98,6 +98,69 @@ script_mod! {
                 name := Label{padding: 0 max_lines: 1 flow: Right text_overflow: TextOverflow.Ellipsis text: "我" draw_text +: {color: #fff text_style +: {font_size: 11}}}
             }
         }
+        agent_corner := View{width: Fill height: Fill align: Align{x: 1.0 y: 1.0} padding: 9
+            agent_badge := RoundedView{
+                visible: false width: Fit height: 24 spacing: 3 align: Align{y: 0.5} padding: Inset{left: 6 right: 6}
+                draw_bg +: {color: #x102A33DD border_radius: 4.0}
+                mod.widgets.Icon{icon_walk: Walk{width: 13 height: 13} draw_icon +: {svg: mod.widgets.MeetGlyph.sparkles color: #x72D3DF}}
+                agent_count := Label{padding: 0 draw_text +: {color: #x72D3DF text_style: theme.font_bold{font_size: 10}}}
+                agent_suffix := Label{padding: 0 text: "Agent" draw_text +: {color: #x72D3DF text_style +: {font_size: 10}}}
+            }
+        }
+    }
+}
+
+// Use the current layout cell, not the previous frame's area. Compact captions
+// still leave a gutter between the two badges on a three-column phone grid.
+pub(crate) fn layout_badges(cx: &mut Cx, v: &View, width: f64) {
+    let agents = v.widget(cx, ids!(agent_badge)).visible();
+    let compact = width < 180.;
+    let tiny = width < 120.;
+    let inset = if tiny { 4. } else { 9. };
+    for id in [id!(caption), id!(agent_corner)] {
+        if let Some(mut corner) = v.view(cx, &[id]).borrow_mut() {
+            corner.layout.padding = Inset {
+                left: inset,
+                right: inset,
+                bottom: inset,
+                top: 0.,
+            };
+        }
+    }
+    v.widget(cx, ids!(agent_suffix)).set_visible(cx, !compact);
+    let reserve = if !agents {
+        0.
+    } else if compact {
+        45.
+    } else {
+        86.
+    };
+    let available = (width - 2. * inset - reserve).max(0.);
+    let pad = if tiny {
+        3.
+    } else if compact {
+        4.
+    } else {
+        10.
+    };
+    let gap = if compact { 3. } else { 6. };
+    let hand = v.widget(cx, ids!(raised_hand));
+    let icon = if v.widget(cx, ids!(monitor)).visible() {
+        16.
+    } else {
+        8.
+    };
+    let extras = if hand.visible() { 16. + gap } else { 0. };
+    let room = (available - pad * 2. - gap - icon - extras).max(0.);
+    if let Some(mut identity) = v.view(cx, ids!(identity)).borrow_mut() {
+        identity.walk.max_width = Some(FitBound::Abs(available));
+        identity.layout.spacing = gap;
+        identity.layout.padding.left = pad;
+        identity.layout.padding.right = pad;
+    }
+    if let Some(mut name) = v.label(cx, ids!(name)).borrow_mut() {
+        name.walk.max_width = Some(FitBound::Abs(room));
+        name.set_visible(cx, room >= 12.);
     }
 }
 
@@ -306,6 +369,12 @@ pub(crate) fn tile(
         ],
     );
     v.widget(cx, ids!(avatar)).set_visible(cx, aspect == 0.);
+    let count = who.map_or(0, |p| p.personal_agent_count);
+    v.widget(cx, ids!(agent_badge)).set_visible(cx, count > 0);
+    if count > 0 {
+        v.widget(cx, ids!(agent_count))
+            .set_text(cx, &count.to_string());
+    }
     if let Some(p) = who {
         let role = match p.role {
             ParticipantRole::Host => " · 主持人",

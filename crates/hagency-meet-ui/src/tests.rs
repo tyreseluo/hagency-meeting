@@ -171,6 +171,8 @@ fn peer(i: usize) -> ParticipantSummary {
         video_muted: false,
         screen_sharing: false,
         hand_raised: false,
+        personal_agent_count: 0,
+        personal_agents: Vec::new(),
         speaking_level: if i == 1 { 0.9 } else { 0. },
     }
 }
@@ -1008,9 +1010,11 @@ fn stage_pills_and_dock_are_compact_and_centered() {
             assert_eq!(
                 s.rect(id!(mute)).size,
                 dvec2(
-                    if w < 760. {
+                    if w < 365. {
+                        48.
+                    } else if w < 760. {
                         52.
-                    } else if w < 840. {
+                    } else if w < 900. {
                         58.
                     } else {
                         68.
@@ -1029,10 +1033,11 @@ fn stage_pills_and_dock_are_compact_and_centered() {
                         && mode.pos.x + mode.size.x <= mini.pos.x
                 );
                 assert_eq!(dock.size.y, 64.);
-                assert!(dock.size.x <= 800.);
+                assert!(dock.size.x <= 870.);
                 let mut right = dock.pos.x;
                 for tool in [
                     id!(mute),
+                    id!(whisper_btn),
                     id!(camera),
                     id!(share),
                     id!(record_btn),
@@ -2007,7 +2012,7 @@ fn hard_mute_claim_host_and_secret_visibility_follow_role() {
                 emitted(&s.click(id!(mute))),
                 Some(MeetUiAction::SetMicrophone(true))
             ));
-            assert_eq!(s.root.widget(&s.cx, ids!(mute)).text(), "解除静音");
+            assert_eq!(s.root.widget(&s.cx, ids!(mute)).text(), "对外麦");
             assert_eq!(s.off_state(id!(mute)), 1.);
             assert_eq!(
                 s.root.widget(&s.cx, ids!(toast_text)).text(),
@@ -2581,5 +2586,322 @@ fn network_hud_updates_while_open_and_fits_narrow_header() {
             .unwrap()
             .set_network_quality(&mut s.cx, UiNetworkQuality::default());
         assert_eq!(s.root.widget(&s.cx, ids!(net_pill)).text(), "检测中");
+    });
+}
+
+fn companion_peer(i: usize) -> ParticipantSummary {
+    let mut p = peer(i);
+    p.personal_agents = vec!["Claude".into(), "WorkBuddy".into()];
+    p.personal_agent_count = 2;
+    p.display_name = "A very long participant name 测试极长的视频画面签名".into();
+    p
+}
+
+#[test]
+fn personal_badges_follow_live_cell_width_and_roster() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingStageView{}}));
+        let peers = |s: &mut Scene, peers| {
+            s.root
+                .borrow_mut::<MeetingStageView>()
+                .unwrap()
+                .set_participants(&mut s.cx, peers)
+        };
+        peers(&mut s, vec![peer(0)]);
+        s.draw(1180., 720.);
+        assert!(!s.root.widget(&s.cx, ids!(main_tile.agent_badge)).visible());
+        peers(&mut s, (0..9).map(companion_peer).collect());
+        for w in [1180., 320., 375., 740., 1180.] {
+            s.draw(w, 812.);
+            for id in [id!(main_tile), id!(tile_1), id!(tile_8)] {
+                let tile = s.root.widget(&s.cx, &[id]);
+                let cell = tile.area().rect(&s.cx);
+                let badge = tile.widget(&s.cx, ids!(agent_badge));
+                let bounds = badge.area().rect(&s.cx);
+                let identity = tile.widget(&s.cx, ids!(identity)).area().rect(&s.cx);
+                assert!(badge.visible() && bounds.size.x > 0., "{cell:?} {bounds:?}");
+                assert_eq!(tile.widget(&s.cx, ids!(agent_count)).text(), "2");
+                let suffix = tile.widget(&s.cx, ids!(agent_suffix));
+                assert_eq!(suffix.text(), "Agent");
+                assert_eq!(suffix.visible(), cell.size.x >= 180.);
+                assert!(
+                    identity.pos.x + identity.size.x <= bounds.pos.x
+                        && bounds.pos.x + bounds.size.x <= cell.pos.x + cell.size.x
+                        && bounds.pos.y > cell.center().y,
+                    "{w} {cell:?} {identity:?} {bounds:?}"
+                );
+            }
+        }
+        s.click(id!(members));
+        s.draw(1180., 720.);
+        assert_eq!(
+            s.root.widget(&s.cx, ids!(member_agents)).text(),
+            "✦ 2 Agent (Claude, WorkBuddy)"
+        );
+        let mut changed = companion_peer(0);
+        changed.personal_agents[1] = "Muse".into();
+        peers(&mut s, vec![changed]);
+        s.draw(1180., 720.);
+        assert!(s
+            .root
+            .widget(&s.cx, ids!(member_agents))
+            .text()
+            .contains("Muse"));
+        let mut same = companion_peer(0);
+        same.personal_agents = vec!["Claude".into(), "Atlas".into()];
+        peers(&mut s, vec![same.clone()]);
+        s.draw(1180., 720.);
+        assert!(s
+            .root
+            .widget(&s.cx, ids!(member_agents))
+            .text()
+            .contains("Atlas"));
+        same.personal_agents.clear();
+        same.personal_agent_count = 0;
+        peers(&mut s, vec![same]);
+        s.draw(1180., 720.);
+        assert!(!s.root.widget(&s.cx, ids!(member_agents)).visible());
+        assert!(!s.root.widget(&s.cx, ids!(main_tile.agent_badge)).visible());
+    });
+}
+
+#[test]
+fn compact_filmstrip_and_pip_show_the_agent_count() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingStageView{}}));
+        let mut peers: Vec<_> = (0..4).map(companion_peer).collect();
+        peers[0].screen_sharing = true;
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_participants(&mut s.cx, peers);
+        s.draw(320., 812.);
+        assert!(s.root.widget(&s.cx, ids!(main_tile.agent_suffix)).visible());
+        assert!(s.root.widget(&s.cx, ids!(tile_1.agent_badge)).visible());
+        assert!(!s.root.widget(&s.cx, ids!(tile_1.agent_suffix)).visible());
+        drop(s);
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingMiniPipView{}}));
+        s.root
+            .borrow_mut::<MeetingMiniPipView>()
+            .unwrap()
+            .set_speaker(&mut s.cx, companion_peer(0));
+        for w in [179., 180., 132., 320.] {
+            s.draw(w, 188.);
+            assert_eq!(
+                s.root.widget(&s.cx, ids!(agent_suffix)).visible(),
+                w >= 180.
+            );
+            let identity = s.rect(id!(identity));
+            assert!(identity.pos.x + identity.size.x <= s.rect(id!(agent_badge)).pos.x);
+        }
+    });
+}
+
+#[test]
+fn advisor_personal_chips_emit_host_ids_without_optimistic_access() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingStageView{}}));
+        let options: Vec<_> = ["Claude", "WorkBuddy", "Muse", "Grok Bot"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| UiPersonalAgentOption {
+                id: format!("agent-{i}"),
+                name: name.into(),
+                active: i % 2 == 0,
+            })
+            .collect();
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_personal_agents(&mut s.cx, options);
+        s.click(id!(advisor_btn));
+        s.draw(320., 812.);
+        assert!(s.root.widget(&s.cx, ids!(personal_card)).visible());
+        assert_eq!(
+            s.root.widget(&s.cx, ids!(personal_summary)).text(),
+            "已带 2 个个人 Agent 入会"
+        );
+        let chips = s
+            .root
+            .view(&s.cx, ids!(personal_chips))
+            .borrow()
+            .unwrap()
+            .children
+            .clone();
+        assert_eq!(chips.len(), 4);
+        let card = s.rect(id!(personal_card));
+        assert!(card.pos.y + card.size.y <= s.rect(id!(ask_advisor_btn)).pos.y);
+        for (i, (_, chip)) in chips.iter().enumerate() {
+            let rect = chip.area().rect(&s.cx);
+            assert!(
+                rect.pos.x >= card.pos.x && rect.pos.x + rect.size.x <= card.pos.x + card.size.x,
+                "{i} {rect:?} {card:?}"
+            );
+            let mut selected = [-1.];
+            chip.borrow::<Button>().unwrap().draw_bg.get_instance(
+                &mut s.cx,
+                id!(selected),
+                &mut selected,
+            );
+            assert_eq!(selected[0], if i % 2 == 0 { 1. } else { 0. });
+            let action = s.pointer_click(rect.center());
+            assert!(
+                matches!(emitted(&action),Some(MeetUiAction::TogglePersonalAgent{agent_id,active}) if *agent_id==format!("agent-{i}") && *active==(i%2==1)),
+                "{i} {:?}",
+                emitted(&action)
+            );
+        }
+        assert_eq!(
+            s.root.widget(&s.cx, ids!(personal_summary)).text(),
+            "已带 2 个个人 Agent 入会"
+        );
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_personal_agents(&mut s.cx, vec![]);
+        assert!(!s.root.widget(&s.cx, ids!(personal_card)).visible());
+    });
+}
+
+#[test]
+fn private_whisper_meter_and_dock_fit_phone_foldable_and_desktop() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingStageView{}}));
+        s.draw(1180., 720.);
+        assert!(matches!(
+            emitted(&s.click(id!(whisper_btn))),
+            Some(MeetUiAction::SetPrivateWhisper(true))
+        ));
+        assert!(!s.root.widget(&s.cx, ids!(whisper_banner)).visible());
+        let set = |s: &mut Scene, active, level, count| {
+            s.root
+                .borrow_mut::<MeetingStageView>()
+                .unwrap()
+                .set_private_whisper(&mut s.cx, active, level, count)
+        };
+        set(&mut s, true, 0.45, 2);
+        assert_eq!(s.root.widget(&s.cx, ids!(whisper_btn)).text(), "结束对内");
+        assert!(s
+            .root
+            .widget(&s.cx, ids!(whisper_text))
+            .text()
+            .contains("仅您的 2 个个人 Agent 可听"));
+        assert_eq!(s.off_state(id!(mute)), 1.);
+        for w in [320., 375., 680., 720., 740., 760., 820., 899., 900., 1180.] {
+            s.draw(w, 740.);
+            let dock = s.rect(id!(dock));
+            let banner = s.rect(id!(whisper_banner));
+            assert!(
+                dock.pos.x >= 11. && dock.pos.x + dock.size.x <= w - 11.,
+                "{w} {dock:?}"
+            );
+            let mut right = dock.pos.x;
+            for id in [
+                id!(mute),
+                id!(whisper_btn),
+                id!(camera),
+                id!(share),
+                id!(record_btn),
+                id!(hand),
+            ] {
+                let r = s.rect(id);
+                assert!(
+                    r.size.x >= 48.
+                        && r.pos.x >= right
+                        && r.pos.x + r.size.x <= dock.pos.x + dock.size.x,
+                    "{w} {id} {r:?} {dock:?}"
+                );
+                right = r.pos.x + r.size.x;
+            }
+            for id in [
+                id!(whisper_text),
+                id!(whisper_meter),
+                id!(finish_whisper_btn),
+            ] {
+                let r = s.rect(id);
+                assert!(
+                    r.pos.x >= banner.pos.x
+                        && r.pos.x + r.size.x <= banner.pos.x + banner.size.x
+                        && r.pos.y + r.size.y <= banner.pos.y + banner.size.y
+                        && r.size.x > 0.,
+                    "{w} {id} {r:?} {banner:?}"
+                );
+            }
+        }
+        for (input, expected) in [(0.45, 0.45), (-0.5, 0.), (1.4, 1.), (f32::NAN, 0.)] {
+            set(&mut s, true, input, 0);
+            let mut level = [-1.];
+            s.root
+                .view(&s.cx, ids!(whisper_meter))
+                .borrow()
+                .unwrap()
+                .draw_bg
+                .get_instance(&mut s.cx, id!(level), &mut level);
+            assert_eq!(level[0], expected);
+        }
+        assert!(matches!(
+            emitted(&s.click(id!(finish_whisper_btn))),
+            Some(MeetUiAction::SetPrivateWhisper(false))
+        ));
+        assert!(matches!(
+            emitted(&s.click(id!(whisper_btn))),
+            Some(MeetUiAction::SetPrivateWhisper(false))
+        ));
+        set(&mut s, false, 0., 0);
+        assert_eq!(s.root.widget(&s.cx, ids!(whisper_btn)).text(), "对内说");
+        assert!(!s.root.widget(&s.cx, ids!(whisper_banner)).visible());
+    });
+}
+
+#[test]
+fn option_space_is_hold_only_and_releases_on_alt_space_or_focus_loss() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingStageView{}}));
+        s.draw(1180., 720.);
+        let send = |s: &mut Scene, event: Event| {
+            s.cx.capture_actions(|cx| s.root.handle_event(cx, &event, &mut Scope::empty()))
+        };
+        let down = |alt, is_repeat| {
+            Event::KeyDown(KeyEvent {
+                key_code: KeyCode::Space,
+                modifiers: KeyModifiers {
+                    alt,
+                    ..Default::default()
+                },
+                is_repeat,
+                ..Default::default()
+            })
+        };
+        let up = |key_code| {
+            Event::KeyUp(KeyEvent {
+                key_code,
+                ..Default::default()
+            })
+        };
+        assert!(emitted(&send(&mut s, down(false, false))).is_none());
+        assert!(emitted(&send(&mut s, down(true, true))).is_none());
+        for release in [
+            up(KeyCode::Space),
+            up(KeyCode::Alt),
+            Event::WindowLostFocus(WindowId(1, 1)),
+            Event::Pause,
+        ] {
+            assert!(matches!(
+                emitted(&send(&mut s, down(true, false))),
+                Some(MeetUiAction::SetPrivateWhisper(true))
+            ));
+            assert!(emitted(&send(&mut s, down(true, true))).is_none());
+            assert!(matches!(
+                emitted(&send(&mut s, release)),
+                Some(MeetUiAction::SetPrivateWhisper(false))
+            ));
+            assert!(emitted(&send(&mut s, up(KeyCode::Space))).is_none());
+        }
+        s.click(id!(chat));
+        s.draw(1180., 720.);
+        let area = s.root.widget(&s.cx, ids!(draft)).area();
+        s.cx.show_text_ime(area, dvec2(0., 0.));
+        assert!(emitted(&send(&mut s, down(true, false))).is_none());
+        s.cx.hide_text_ime();
     });
 }

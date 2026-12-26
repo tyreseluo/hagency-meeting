@@ -86,9 +86,7 @@ impl Widget for MeetBoard {
                         let diameter = (cell.size.y - 52.).min(cell.size.x - 12.).clamp(36., 68.);
                         medal.walk = Walk::fixed(diameter, diameter);
                     }
-                    if let Some(mut badge) = v.view(cx, ids!(identity)).borrow_mut() {
-                        badge.walk.max_width = Some(FitBound::Abs((cell.size.x - 18.).max(0.)));
-                    }
+                    crate::video::layout_badges(cx, &v, cell.size.x);
                 } else {
                     v.draw_bg.empty_texture(0);
                 }

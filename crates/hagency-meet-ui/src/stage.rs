@@ -1,6 +1,7 @@
 mod advisor;
 mod members;
 mod telemetry;
+mod whisper;
 use crate::{
     board::MeetBoard, common::*, video::tile, FrameError, MeetUiAction, ScreenShareSource,
     VideoTexture,
@@ -61,6 +62,29 @@ script_mod! {
                     route := StageButton{text: "扬声器" visible: false}
                     flip := StageButton{text: "翻转镜头" visible: false}
                     mini := StageButton{text: "小窗"}
+                }
+            }
+            whisper_banner := RoundedView{
+                visible: false width: Fill height: Fit flow: Down padding: 9 spacing: 6
+                draw_bg +: {color: #x102A33 border_color: #x72D3DF border_size: 1 border_radius: 4.0}
+                whisper_text := StageNote{flow: Flow.Right{wrap: true} draw_text +: {color: #xA5F3FC}}
+                whisper_controls := View{width: Fill height: Fit align: Align{y: 0.5} spacing: 12
+                    whisper_meter := View{width: Fill height: 8 show_bg: true
+                        draw_bg +: {
+                            level: instance(0.)
+                            pixel: fn(){
+                                let g = Sdf2d.viewport(self.pos*self.rect_size)
+                                g.box(0.,0.,self.rect_size.x,8.,2.)
+                                g.fill(#x25505D)
+                                if self.level > 0. {
+                                    g.box(0.,0.,max(4.,self.rect_size.x*self.level),8.,2.)
+                                    g.fill(#x67E8F9)
+                                }
+                                return g.result
+                            }
+                        }
+                    }
+                    finish_whisper_btn := StagePrimary{width: 94 height: 34 text: "完成授意"}
                 }
             }
             share_banner := RoundedView{
@@ -156,11 +180,17 @@ script_mod! {
                             advisor_presence := StageNote{text: "静默旁听中 · 不抢话速记" draw_text +: {color: #xA7F3D0}}
                             advisor_pause := StageButton{width: 48 height: 26 padding: 0 text: "暂停"}
                         }
-                        View{width: Fill height: Fit spacing: 6
-                            ask_advisor_btn := StageButton{height: 38 width: Fill padding: 0 text: "请参谋给建议"}
-                            catch_up_btn := StageButton{height: 38 width: Fill padding: 0 text: "迟到 10 秒补课"}
-                        }
                         advisor_scroll := ScrollYView{width: Fill height: Fill flow: Down spacing: 8
+                            personal_card := RoundedView{visible: false width: Fill height: Fit flow: Down padding: 10 spacing: 8
+                                draw_bg +: {color: #x101F30 border_color: #x334257 border_size: 1 border_radius: 4.0}
+                                StageNote{text: "随行个人 Agent（静默参会）" draw_text +: {color: #xEDF2FA}}
+                                personal_chips := View{width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 6}
+                                personal_summary := StageNote{draw_text +: {color: #x72D3DF}}
+                            }
+                            View{width: Fill height: Fit spacing: 6
+                                ask_advisor_btn := StageButton{height: 38 width: Fill padding: 0 text: "请参谋给建议"}
+                                catch_up_btn := StageButton{height: 38 width: Fill padding: 0 text: "迟到 10 秒补课"}
+                            }
                             advisor_topic := StageNote{visible: false flow: Flow.Right{wrap: true}}
                             advisor_feed := View{height: Fit width: Fill flow: Down spacing: 8}
                             task_heading := StageNote{visible: false text: "待确认派单" draw_text +: {color: #xFBBF24}}
@@ -202,7 +232,8 @@ script_mod! {
                     width: Fit height: 64 align: Center padding: Inset{left: 14 right: 14 top: 6 bottom: 6} spacing: 6
                     draw_bg +: {color: #x1B2636F2 border_color: #x334257 border_size: 1 border_radius: 5.0}
                     media := View{width: Fit height: 50 spacing: 6 align: Center
-                        mute := StageToolBtn{text: "解除静音" draw_icon +: {svg: MeetGlyph.mic_off color: #xF87171} draw_bg +: {off_state: 1.}}
+                        mute := StageToolBtn{text: "对外麦" draw_icon +: {svg: MeetGlyph.mic_off color: #xF87171} draw_bg +: {off_state: 1.}}
+                        whisper_btn := StageToolBtn{text: "对内说" draw_icon +: {svg: MeetGlyph.sparkles} draw_bg +: {highlight: 1.}}
                         camera := StageToolBtn{text: "开启视频" draw_icon +: {svg: MeetGlyph.video_off color: #xF87171} draw_bg +: {off_state: 1.}}
                         share := StageToolBtn{text: "共享屏幕" draw_icon +: {svg: MeetGlyph.monitor_up} draw_bg +: {highlight: 1.}}
                         record_btn := StageToolBtn{text: "录制" draw_icon +: {svg: MeetGlyph.disc} draw_bg +: {highlight: 1.}}
@@ -306,6 +337,9 @@ struct Stage {
     hand_raised: bool,
     search: String,
     microphone: bool,
+    whispering: bool,
+    whisper_key: bool,
+    whisper_count: usize,
     camera: bool,
     sharing: bool,
     flip: bool,
@@ -349,6 +383,9 @@ impl Default for Stage {
             hand_raised: false,
             search: String::new(),
             microphone: Default::default(),
+            whispering: false,
+            whisper_key: false,
+            whisper_count: 0,
             camera: Default::default(),
             sharing: Default::default(),
             flip: Default::default(),
@@ -457,6 +494,7 @@ impl MeetingStageView {
                 self.set_screen_share_request(cx, None);
                 self.show_toast(cx, "", false);
                 self.set_recording_state(cx, false, false, None);
+                self.set_private_whisper(cx, false, 0., 0);
                 self.state = Stage {
                     flip: self.state.flip,
                     sources: std::mem::take(&mut self.state.sources),
@@ -681,8 +719,6 @@ impl MeetingStageView {
             }
         }
         self.redraw(cx);
-        self.widget(cx, ids!(mute))
-            .set_text(cx, if microphone { "静音" } else { "解除静音" });
         self.widget(cx, ids!(camera)).set_text(
             cx,
             if camera {
@@ -887,6 +923,8 @@ impl MeetingStageView {
                         screen_sharing: true,
                         hand_raised: false,
                         speaking_level: 0.,
+                        personal_agent_count: 0,
+                        personal_agents: Vec::new(),
                     });
                 self.state.early_share = Some((peer, Instant::now()));
                 self.state.gallery = false;
@@ -1113,6 +1151,12 @@ impl MeetingStageView {
             };
             self.set_audio_route(cx, route);
             cx.action(MeetUiAction::SetAudioRoute(route));
+        } else if clicked(id!(finish_whisper_btn)) || clicked(id!(whisper_btn)) {
+            let start = !clicked(id!(finish_whisper_btn))
+                && !self.state.whispering
+                && !self.state.whisper_key;
+            self.state.whisper_key = false;
+            cx.action(MeetUiAction::SetPrivateWhisper(start));
         } else if clicked(id!(mute)) {
             if !self.state.microphone && self.state.self_unmute_blocked {
                 self.show_toast(cx, "主持人已禁止您自行开麦", true);
@@ -1312,9 +1356,21 @@ impl MeetingStageView {
             };
             label.walk.max_width = Some(FitBound::Abs((w - reserve).max(62.)));
         }
+        let two_rows = w < 720.;
+        if let Some(mut v) = self.view(cx, ids!(whisper_banner)).borrow_mut() {
+            v.layout.flow = if w < 840. { Flow::Down } else { Flow::right() };
+            v.layout.align = Align { x: 0., y: 0.5 };
+        }
+        if let Some(mut v) = self.view(cx, ids!(whisper_controls)).borrow_mut() {
+            v.walk.width = if w < 840. {
+                Size::fill()
+            } else {
+                Size::Fixed(230.)
+            };
+        }
         if let Some(mut v) = self.view(cx, ids!(dock)).borrow_mut() {
-            v.layout.flow = if narrow { Flow::Down } else { Flow::right() };
-            v.walk.height = Size::Fixed(if narrow { 120. } else { 64. });
+            v.layout.flow = if two_rows { Flow::Down } else { Flow::right() };
+            v.walk.height = Size::Fixed(if two_rows { 120. } else { 64. });
             let side = if tight { 4. } else { 14. };
             v.layout.padding = Inset {
                 left: side,
@@ -1323,13 +1379,15 @@ impl MeetingStageView {
                 bottom: 6.,
             };
         }
-        self.widget(cx, ids!(divider)).set_visible(cx, !narrow);
-        let dock_layout = (compact, w < 840., w < 365.);
+        self.widget(cx, ids!(divider)).set_visible(cx, !two_rows);
+        let dock_layout = (compact, w < 900., w < 365.);
         if self.state.dock_layout != Some(dock_layout) {
             self.state.dock_layout = Some(dock_layout);
-            let width = if compact {
+            let width = if w < 365. {
+                48.
+            } else if compact {
                 52.
-            } else if w < 840. {
+            } else if w < 900. {
                 58.
             } else {
                 68.
@@ -1340,7 +1398,13 @@ impl MeetingStageView {
             let font = if compact { 9. } else { 10. };
             for row in [id!(media), id!(session)] {
                 if let Some(mut v) = self.view(cx, &[row]).borrow_mut() {
-                    v.layout.spacing = if compact { 3. } else { 6. };
+                    v.layout.spacing = if w < 365. && row == id!(media) {
+                        0.
+                    } else if w < 900. {
+                        3.
+                    } else {
+                        6.
+                    };
                 }
             }
             for id in [id!(mode), id!(route), id!(flip), id!(mini)] {
@@ -1350,6 +1414,7 @@ impl MeetingStageView {
             }
             for id in [
                 id!(mute),
+                id!(whisper_btn),
                 id!(camera),
                 id!(share),
                 id!(record_btn),
@@ -1490,7 +1555,13 @@ impl Widget for MeetingStageView {
             self.state.timer = Timer::default();
             self.redraw(cx);
         }
+        if self.release_whisper(cx, event) {
+            return;
+        }
         if self.request.handle(cx, &mut self.view, event, scope) {
+            return;
+        }
+        if self.start_whisper(cx, event) {
             return;
         }
         if self.state.gallery && self.pages() > 1 && self.widget(cx, ids!(canvas)).visible() {

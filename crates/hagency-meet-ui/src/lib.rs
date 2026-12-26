@@ -60,6 +60,13 @@ pub struct ScreenShareSource {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiPersonalAgentOption {
+    pub id: String,
+    pub name: String,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UiAdvisorState {
     pub listening: bool,
     pub thinking: bool,
@@ -173,6 +180,11 @@ pub enum MeetUiAction {
     },
     RequestAdvisorCatchUp,
     SetAdvisorListening(bool),
+    TogglePersonalAgent {
+        agent_id: String,
+        active: bool,
+    },
+    SetPrivateWhisper(bool),
     ApproveAdvisorTask {
         proposal_id: String,
     },

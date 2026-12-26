@@ -1,0 +1,91 @@
+use super::*;
+
+impl MeetingStageView {
+    /// The host confirms isolation before this UI indicates a private channel.
+    /// Meter refreshes never change the public microphone's state.
+    pub fn set_private_whisper(
+        &mut self,
+        cx: &mut Cx,
+        active: bool,
+        level: f32,
+        agent_count: usize,
+    ) {
+        let count = agent_count.max(1);
+        self.widget(cx, ids!(whisper_banner))
+            .set_visible(cx, active);
+        if active != self.state.whispering {
+            let mut button = self.widget(cx, ids!(whisper_btn));
+            if active {
+                script_apply_eval!(cx,button,{draw_text +: {color: #x72D3DF} draw_icon +: {color: #x72D3DF}});
+            } else {
+                script_apply_eval!(cx,button,{draw_text +: {color: #xEDF2FA} draw_icon +: {color: #xEDF2FA}});
+            }
+        }
+        if active && (!self.state.whispering || self.state.whisper_count != count) {
+            self.widget(cx, ids!(whisper_text)).set_text(
+                cx,
+                &format!(
+                    "🔒 对内私密语音中 · 仅您的 {count} 个个人 Agent 可听（会中其他人完全不可闻）"
+                ),
+            );
+        }
+        self.state.whisper_count = count;
+        self.state.whispering = active;
+        self.widget(cx, ids!(whisper_btn))
+            .set_text(cx, if active { "结束对内" } else { "对内说" });
+        if let Some(mut button) = self.button(cx, ids!(whisper_btn)).borrow_mut() {
+            button
+                .draw_bg
+                .set_dyn_instance(cx, id!(off_state), &[if active { 1. } else { 0. }]);
+        }
+        let level = if active && level.is_finite() {
+            level.clamp(0., 1.)
+        } else {
+            0.
+        };
+        if let Some(mut meter) = self.view(cx, ids!(whisper_meter)).borrow_mut() {
+            meter.draw_bg.set_dyn_instance(cx, id!(level), &[level]);
+        }
+        self.redraw(cx);
+    }
+
+    pub(super) fn start_whisper(&mut self, cx: &mut Cx, event: &Event) -> bool {
+        let Event::KeyDown(key) = event else {
+            return false;
+        };
+        if key.key_code != KeyCode::Space || !key.modifiers.alt {
+            return false;
+        }
+        if self.state.whisper_key {
+            return true;
+        }
+        if cx.text_input_has_focus() || cx.hosted_ime_state().visible {
+            return false;
+        }
+        if !self.state.whispering && !key.is_repeat {
+            self.state.whisper_key = true;
+            cx.action(MeetUiAction::SetPrivateWhisper(true));
+        }
+        true
+    }
+
+    // Release before modal event routing, even if the focus has moved since
+    // key-down. Releasing a key must never close a click-started session.
+    pub(super) fn release_whisper(&mut self, cx: &mut Cx, event: &Event) -> bool {
+        if !self.state.whisper_key {
+            return false;
+        }
+        let released =
+            matches!(event,Event::KeyUp(key) if matches!(key.key_code,KeyCode::Space|KeyCode::Alt));
+        if released
+            || matches!(
+                event,
+                Event::WindowLostFocus(_) | Event::Pause | Event::Background
+            )
+        {
+            self.state.whisper_key = false;
+            cx.action(MeetUiAction::SetPrivateWhisper(false));
+        }
+        released
+    }
+}

@@ -23,6 +23,8 @@ pub(super) fn row_changed(a: &ParticipantSummary, b: &ParticipantSummary) -> boo
         || a.unmute_blocked != b.unmute_blocked
         || a.video_muted != b.video_muted
         || a.hand_raised != b.hand_raised
+        || a.personal_agent_count != b.personal_agent_count
+        || a.personal_agents != b.personal_agents
         || a.screen_sharing != b.screen_sharing
         || speaking(a) != speaking(b)
 }
@@ -45,6 +47,13 @@ fn participant_row(cx: &mut Cx, row: &WidgetRef, peer: &ParticipantSummary, loca
         .set_text(cx, &format!("{}{suffix}", peer.display_name));
     row.widget(cx, ids!(role))
         .set_text(cx, role_label(peer.role));
+    let agents = row.widget(cx, ids!(member_agents));
+    agents.set_visible(cx, peer.personal_agent_count > 0);
+    let mut tag = format!("✦ {} Agent", peer.personal_agent_count);
+    if !peer.personal_agents.is_empty() {
+        tag.push_str(&format!(" ({})", peer.personal_agents.join(", ")));
+    }
+    agents.set_text(cx, &tag);
     let status = if peer.unmute_blocked {
         "已禁麦"
     } else if peer.screen_sharing {
