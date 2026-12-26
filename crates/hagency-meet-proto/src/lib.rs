@@ -1,8 +1,19 @@
 //! Shared pure-Rust wire protocol and domain contract for Hagency Meet.
 //!
-//! Wave 0 baseline contract shared across server, Web guest frontend, 6-platform RTC engine,
+//! Contract shared across server, Web guest frontend, 6-platform RTC engine,
 //! Makepad UI widgets, and `hagency-desktop` Matrix integration.
 
+mod auth;
+mod invite;
+mod links;
+mod matrix;
+
+pub use auth::*;
+pub use invite::*;
+pub use links::*;
+pub use matrix::*;
+
+use rand::{rngs::OsRng, Rng};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -16,82 +27,153 @@ pub const MATRIX_MEETING_STATE_EVENT: &str = "org.hagency.meeting.state";
 /// 9-digit numeric meeting code (`100-000-000`..`899-999-999` one-time/scheduled,
 /// `900-000-000`..`999-999-999` Personal Meeting ID / PMI).
 #[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct MeetingCode(String);
+#[serde(try_from = "String", into = "String")]
+pub struct MeetingCode([u8; 9]);
+
+impl TryFrom<String> for MeetingCode {
+    type Error = MeetingProtoError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
+impl From<MeetingCode> for String {
+    fn from(code: MeetingCode) -> Self {
+        code.digits().to_owned()
+    }
+}
 
 impl MeetingCode {
-    /// Parse a 9-digit code (ignoring hyphens and ASCII spaces) and validate digits.
+    /// Random disposable code. The allocator must retry collisions against active meetings.
+    pub fn generate_random() -> Self {
+        Self::generate(10_000_000..90_000_000)
+    }
+
+    /// Allocate once, check uniqueness, and persist this code for the owner.
+    pub fn generate_pmi() -> Self {
+        Self::generate(90_000_000..100_000_000)
+    }
+
+    fn generate(range: std::ops::Range<u32>) -> Self {
+        let mut prefix = OsRng.gen_range(range);
+        let mut digits = [b'0'; 9];
+        for digit in digits[..8].iter_mut().rev() {
+            *digit += (prefix % 10) as u8;
+            prefix /= 10;
+        }
+        digits[8] = check_digit(&digits[..8]);
+        Self(digits)
+    }
+
+    /// Accept compact digits or three groups separated by hyphens or spaces.
     pub fn parse(raw: &str) -> Result<Self, MeetingProtoError> {
-        let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
-        if digits.len() != 9 || digits.starts_with('0') {
+        let raw = raw.trim().as_bytes();
+        let mut digits = [0; 9];
+        match raw.len() {
+            9 => digits.copy_from_slice(raw),
+            11 if matches!(raw[3], b' ' | b'-') && raw[3] == raw[7] => {
+                digits[..3].copy_from_slice(&raw[..3]);
+                digits[3..6].copy_from_slice(&raw[4..7]);
+                digits[6..].copy_from_slice(&raw[8..]);
+            }
+            _ => return Err(MeetingProtoError::InvalidMeetingCode),
+        }
+        if digits[0] == b'0' || !digits.iter().all(u8::is_ascii_digit) {
             return Err(MeetingProtoError::InvalidMeetingCode);
         }
-        if !validate_luhn9(&digits) {
+        if check_digit(&digits[..8]) != digits[8] {
             return Err(MeetingProtoError::ChecksumMismatch);
         }
         Ok(Self(digits))
     }
 
-    /// Construct from 8 prefix digits (`10000000`..=`99999999`) by appending the Luhn check digit.
+    /// Append the check digit to a prefix in `10000000..=99999999`.
     pub fn from_prefix8(prefix8: &str) -> Result<Self, MeetingProtoError> {
-        if prefix8.len() != 8 || prefix8.starts_with('0') || !prefix8.chars().all(|c| c.is_ascii_digit()) {
+        if prefix8.len() != 8
+            || prefix8.starts_with('0')
+            || !prefix8.bytes().all(|b| b.is_ascii_digit())
+        {
             return Err(MeetingProtoError::InvalidMeetingCode);
         }
-        let check = compute_luhn_check_digit(prefix8);
-        Ok(Self(format!("{prefix8}{check}")))
+        let mut digits = [0; 9];
+        digits[..8].copy_from_slice(prefix8.as_bytes());
+        digits[8] = check_digit(&digits[..8]);
+        Ok(Self(digits))
     }
 
-    /// Compact 9-digit string without hyphens (e.g. `"839204517"`).
+    /// Compact 9-digit string without hyphens (e.g. `"839204518"`).
     pub fn digits(&self) -> &str {
-        &self.0
+        std::str::from_utf8(&self.0).expect("MeetingCode contains only ASCII digits")
     }
 
-    /// Formatted `XXX-XXX-XXX` display string (e.g. `"839-204-517"`).
+    /// Formatted `XXX-XXX-XXX` display string (e.g. `"839-204-518"`).
     pub fn formatted(&self) -> String {
-        format!("{}-{}-{}", &self.0[0..3], &self.0[3..6], &self.0[6..9])
+        self.to_string()
     }
 
     /// True if this code is in the `9XX-XXX-XXX` Personal Meeting ID (PMI) range.
     pub fn is_pmi(&self) -> bool {
-        self.0.starts_with('9')
+        self.0[0] == b'9'
     }
 }
 
 impl fmt::Debug for MeetingCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "MeetingCode({})", self.formatted())
+        write!(f, "MeetingCode({self})")
     }
 }
 
 impl fmt::Display for MeetingCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.formatted())
+        let digits = self.digits();
+        write!(f, "{}-{}-{}", &digits[..3], &digits[3..6], &digits[6..])
     }
 }
 
 /// Compute Luhn mod-10 check digit for an 8-digit ASCII string.
 pub fn compute_luhn_check_digit(prefix8: &str) -> char {
+    check_digit(prefix8.as_bytes()) as char
+}
+
+fn check_digit(prefix: &[u8]) -> u8 {
     let mut sum = 0u32;
-    for (idx, ch) in prefix8.chars().rev().enumerate() {
-        let mut d = ch.to_digit(10).unwrap_or(0);
-        if idx % 2 == 0 {
+    for (index, &byte) in prefix.iter().rev().enumerate() {
+        let mut d = if byte.is_ascii_digit() {
+            byte - b'0'
+        } else {
+            0
+        };
+        if index % 2 == 0 {
             d *= 2;
             if d > 9 {
                 d -= 9;
             }
         }
-        sum += d;
+        sum += u32::from(d);
     }
-    let check = (10 - (sum % 10)) % 10;
-    char::from_digit(check, 10).unwrap_or('0')
+    b'0' + ((10 - sum % 10) % 10) as u8
 }
 
-/// Validate a 9-digit ASCII string against the Luhn mod-10 check digit.
+/// Test the checksum only. Meeting codes additionally prohibit a leading zero.
 pub fn validate_luhn9(digits9: &str) -> bool {
-    if digits9.len() != 9 || !digits9.chars().all(|c| c.is_ascii_digit()) {
-        return false;
+    let digits = digits9.as_bytes();
+    digits.len() == 9
+        && digits.iter().all(u8::is_ascii_digit)
+        && check_digit(&digits[..8]) == digits[8]
+}
+
+/// String-valued passcodes preserve leading zeroes in the wire protocol.
+pub struct Passcode;
+
+impl Passcode {
+    pub fn generate_6digit() -> String {
+        format!("{:06}", OsRng.gen_range(0..1_000_000u32))
     }
-    let expected = compute_luhn_check_digit(&digits9[0..8]);
-    digits9.as_bytes()[8] == expected as u8
+}
+
+pub fn validate_passcode(raw: &str) -> bool {
+    raw.len() == 6 && raw.as_bytes().iter().all(u8::is_ascii_digit)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -268,6 +350,10 @@ pub struct JoinGuestRequest {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Boxing MeetingInfo would break existing callers constructing this public DTO"
+)]
 pub enum JoinMeetingOutcome {
     Joined {
         session_ticket: String,
@@ -304,9 +390,15 @@ pub enum HostControlCommand {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientSignalMsg {
-    Auth { session_ticket: String },
-    SdpOffer { sdp: String },
-    SdpAnswer { sdp: String },
+    Auth {
+        session_ticket: String,
+    },
+    SdpOffer {
+        sdp: String,
+    },
+    SdpAnswer {
+        sdp: String,
+    },
     IceCandidate {
         candidate: String,
         sdp_mid: Option<String>,
@@ -323,14 +415,26 @@ pub enum ClientSignalMsg {
         layer: VideoQualityLayer,
         enabled: bool,
     },
-    ChatMessage { text: String },
-    RaiseHand { raised: bool },
-    HostControl { command: HostControlCommand },
-    Ping { ts_ms: i64 },
+    ChatMessage {
+        text: String,
+    },
+    RaiseHand {
+        raised: bool,
+    },
+    HostControl {
+        command: HostControlCommand,
+    },
+    Ping {
+        ts_ms: i64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Boxing MeetingInfo would break existing callers constructing this public DTO"
+)]
 pub enum ServerSignalMsg {
     Welcome {
         self_peer_id: String,
@@ -338,15 +442,24 @@ pub enum ServerSignalMsg {
         participants: Vec<ParticipantSummary>,
         ice_servers: Vec<IceServerConfig>,
     },
-    SdpOffer { sdp: String },
-    SdpAnswer { sdp: String },
+    SdpOffer {
+        sdp: String,
+    },
+    SdpAnswer {
+        sdp: String,
+    },
     IceCandidate {
         candidate: String,
         sdp_mid: Option<String>,
         sdp_mline_index: Option<u16>,
     },
-    PeerJoined { participant: ParticipantSummary },
-    PeerLeft { peer_id: String, reason: String },
+    PeerJoined {
+        participant: ParticipantSummary,
+    },
+    PeerLeft {
+        peer_id: String,
+        reason: String,
+    },
     PeerMediaUpdated {
         peer_id: String,
         audio_muted: bool,
@@ -374,9 +487,16 @@ pub enum ServerSignalMsg {
         command: HostControlCommand,
         by_peer_id: String,
     },
-    MeetingEnded { reason: String },
-    Error { code: String, message: String },
-    Pong { ts_ms: i64 },
+    MeetingEnded {
+        reason: String,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
+    Pong {
+        ts_ms: i64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -420,15 +540,4 @@ pub struct ParsedInviteClipboard {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn wave0_luhn_meeting_code_round_trip() {
-        let code = MeetingCode::from_prefix8("83920451").unwrap();
-        let formatted = code.formatted();
-        let parsed = MeetingCode::parse(&formatted).unwrap();
-        assert_eq!(code, parsed);
-        assert!(!parsed.is_pmi());
-    }
-}
+mod tests;

@@ -3,8 +3,17 @@ name = "hagency-meet-proto"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Shared wire protocol, 9-digit Luhn meeting codes, HMAC invite tokens, signaling DTOs, and Matrix event schemas for Hagency Meet"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+base64 = "0.22"
+hmac = "0.12"
+rand = { version = "0.8", default-features = false, features = ["getrandom"] }
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
+sha2 = "0.10"
+subtle = "2"
+time = "0.3"
+url = "2"
