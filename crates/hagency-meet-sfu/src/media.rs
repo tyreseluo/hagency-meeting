@@ -107,6 +107,7 @@ pub(super) struct State {
     origin: Instant,
     router: Router,
     pending_leaves: VecDeque<PeerKey>,
+    leave_drain_active: bool,
     rooms: HashMap<RoomKey, Room>,
     audio: broadcast::Sender<AudioTapEvent>,
     demand: broadcast::Sender<LayerDemand>,
@@ -139,6 +140,7 @@ impl State {
         Self {
             origin: Instant::now(),
             pending_leaves: VecDeque::new(),
+            leave_drain_active: false,
             // Only live edge snapshots are needed for opaque forwarding.
             router: Router::with_cache_limits(fluxrtc_core::CacheLimits {
                 packets: 0,
@@ -154,7 +156,7 @@ impl State {
     }
     // In 5b65c33e Shard::leave fails only when reserving a route
     // update, and wraps even a full channel as InvalidInput.
-    pub fn retry_leaves(&mut self, s: &mut Shard) -> bool {
+    fn retry_leaves(&mut self, s: &mut Shard) {
         for _ in 0..8 {
             let Some(&key) = self.pending_leaves.front() else {
                 break;
@@ -166,10 +168,24 @@ impl State {
             }
             self.pending_leaves.pop_front();
         }
-        !self.pending_leaves.is_empty()
     }
     pub fn has_pending_leaves(&self) -> bool {
         !self.pending_leaves.is_empty()
+    }
+    // Both the inline retries and their background continuation share one
+    // reservation per shard. Claim and release it under the shard lock so a
+    // concurrent leave cannot get lost as the previous drain exits.
+    pub fn start_leave_drain(&mut self) -> bool {
+        if self.leave_drain_active || !self.has_pending_leaves() {
+            return false;
+        }
+        self.leave_drain_active = true;
+        true
+    }
+    pub fn continue_leave_drain(&mut self, s: &mut Shard) -> bool {
+        self.retry_leaves(s);
+        self.leave_drain_active = self.has_pending_leaves();
+        self.leave_drain_active
     }
     pub fn command(
         &mut self,
@@ -306,21 +322,23 @@ impl State {
                     .try_reserve()
                     .map_err(|_| io::ErrorKind::BrokenPipe)?;
                 let answer = s.with_peer(key, |p| p.answer(&sdp))?;
-                let info = sdp::publications(&sdp, &answer);
+                let member = &room.members[&key];
+                let downlinks = member
+                    .outputs
+                    .values()
+                    .map(|o| o.mid)
+                    .chain(member.retired.iter().copied())
+                    .collect();
+                let info = sdp::publications(&sdp, &answer, &downlinks);
+                let sending = sdp::sending_mids(&answer);
                 let bytes = answer.len();
                 permit.send(Server::SdpAnswer { sdp: answer });
                 room.members.get_mut(&key).unwrap().last_sdp_bytes = bytes;
-                room.renegotiated(r, key);
+                room.renegotiated(r, s, key, &sending);
                 room.retire_if(r, s, key, |old| !info.contains(old));
                 for info in info {
                     let src = (key, info.mid);
-                    if room.tracks.contains_key(&src)
-                        || room.members[&key]
-                            .outputs
-                            .values()
-                            .any(|o| o.mid == info.mid)
-                        || room.members[&key].retired.contains(&info.mid)
-                    {
+                    if room.tracks.contains_key(&src) {
                         continue;
                     }
                     let codec = info.codecs[0];
@@ -352,17 +370,7 @@ impl State {
                     return Err(invalid("no outstanding SFU offer"));
                 }
                 s.with_peer(key, |p| p.accept(&sdp))?;
-                room.renegotiated(r, key);
-                let receiving = sdp::receiving_mids(&sdp);
-                let member = room.members.get_mut(&key).unwrap();
-                member.outputs.retain(|src, out| {
-                    if receiving.contains(&out.mid) {
-                        return true;
-                    }
-                    member.retired.insert(out.mid);
-                    member.rejected.insert(*src);
-                    false
-                });
+                room.renegotiated(r, s, key, &sdp::receiving_mids(&sdp));
                 // The answer can also disable a previously published MID.
                 // Preserve the original send RID order and MSID for survivors.
                 let active = sdp::sending_mids(&sdp);
@@ -457,15 +465,30 @@ impl Room {
             .iter()
             .find_map(|(&key, m)| (m.id == id).then_some(key))
     }
-    fn renegotiated(&mut self, r: &mut Router, key: PeerKey) {
-        // FluxRTC invalidates all TX bindings after successful negotiation.
+    fn renegotiated(
+        &mut self,
+        r: &mut Router,
+        s: &mut Shard,
+        key: PeerKey,
+        sending: &HashSet<Mid>,
+    ) {
+        // FluxRTC invalidates TX bindings in either negotiation direction.
+        // Keep the logical subscription only if the SFU can still send.
         let member = self.members.get_mut(&key).unwrap();
         member.pending = false;
-        for o in member.outputs.values_mut() {
-            if let Some(link) = o.link.take() {
-                let _ = r.unsubscribe(link, &mut Vec::new());
+        member.outputs.retain(|src, out| {
+            if sending.contains(&out.mid) {
+                if let Some(link) = out.link.take() {
+                    let _ = r.unsubscribe(link, &mut Vec::new());
+                }
+                return true;
             }
-        }
+            out.pause();
+            out.revoke(r, s);
+            member.retired.insert(out.mid);
+            member.rejected.insert(*src);
+            false
+        });
     }
     fn retire_if(
         &mut self,
@@ -772,11 +795,12 @@ mod tests {
         }
     }
 
-    fn publish_audio(
+    fn publish(
         state: &mut State,
         shard: &mut Shard,
         room: RoomKey,
         id: &str,
+        kind: Media,
     ) -> (
         PeerKey,
         Mid,
@@ -789,9 +813,7 @@ mod tests {
             .unwrap();
         let key = state.rooms[&room].key(id).unwrap();
         let mut remote = fluxrtc_transport::Peer::new(key, false, false, Instant::now()).unwrap();
-        let (mid, sdp) = remote
-            .offer(Media::Audio, Direction::SendOnly, id.into())
-            .unwrap();
+        let (mid, sdp) = remote.offer(kind, Direction::SendOnly, id.into()).unwrap();
         state
             .command(
                 shard,
@@ -829,8 +851,9 @@ mod tests {
             .call(wire, move |s| {
                 let (audio, mut tap) = broadcast::channel(8);
                 let mut state = State::new(audio, broadcast::channel(8).0);
-                let (a, alice_mid, _, _rx) = publish_audio(&mut state, s, wire, "alice");
-                let (b, mid, mut remote, mut rx) = publish_audio(&mut state, s, wire, "bob");
+                let (a, alice_mid, _, _rx) = publish(&mut state, s, wire, "alice", Media::Audio);
+                let (b, mid, mut remote, mut rx) =
+                    publish(&mut state, s, wire, "bob", Media::Audio);
                 state.event(s, wire, b, PeerEvent::Rtc(Box::new(Event::Connected)));
                 let Server::SdpOffer { sdp } = rx.try_recv().unwrap() else {
                     panic!()
@@ -879,7 +902,7 @@ mod tests {
         // Barrier through the same FIFO, without a timer or arbitrary sleep.
         mux.arena_stats(wire).await.unwrap();
         mux.call(wire, move |s| {
-            let (new, new_mid, _, _rx) = publish_audio(&mut state, s, wire, "bob");
+            let (new, new_mid, _, _rx) = publish(&mut state, s, wire, "bob", Media::Audio);
             assert_ne!(new, old);
             assert!(!state.has_pending_leaves());
             assert!(s.with_peer(old, |_| Ok(())).is_err());
@@ -900,7 +923,7 @@ mod tests {
         let wire = RoomKey::new(0, 1);
         mux.call(wire, move |s| {
             let mut state = State::new(broadcast::channel(8).0, broadcast::channel(8).0);
-            let (key, _, _, mut rx) = publish_audio(&mut state, s, wire, "alice");
+            let (key, _, _, mut rx) = publish(&mut state, s, wire, "alice", Media::Audio);
             for (count, bytes) in [(64, 0), (0, 65536), (63, 65535)] {
                 let member = state
                     .rooms
@@ -917,6 +940,56 @@ mod tests {
                 state.event(s, wire, key, PeerEvent::Rtc(Box::new(Event::Connected)));
                 assert_eq!(rx.try_recv().is_ok(), count == 63);
             }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn audio_only_subscriber_adds_first_camera_after_receiving_video() {
+        let mux = fluxrtc_transport::Mux::bind("127.0.0.1:0".parse().unwrap(), 1, |_, _, _, _| {})
+            .await
+            .unwrap();
+        let wire = RoomKey::new(0, 1);
+        mux.call(wire, move |s| {
+            let mut state = State::new(broadcast::channel(8).0, broadcast::channel(8).0);
+            let (alice, video, _, _rx) = publish(&mut state, s, wire, "alice", Media::Video);
+            let (bob, _, mut remote, mut rx) = publish(&mut state, s, wire, "bob", Media::Audio);
+            state.event(s, wire, bob, PeerEvent::Rtc(Box::new(Event::Connected)));
+            let Server::SdpOffer { sdp } = rx.try_recv().unwrap() else {
+                panic!()
+            };
+            let sdp = remote.answer(&sdp).unwrap();
+            state
+                .command(
+                    s,
+                    wire,
+                    "bob".into(),
+                    Command::Signal(Client::SdpAnswer { sdp }),
+                )
+                .unwrap();
+            let downlink = &state.rooms[&wire].members[&bob].outputs[&(alice, video)];
+            assert!(downlink.link.is_some());
+            let (camera, sdp) = remote
+                .offer(Media::Video, Direction::SendOnly, "bob".into())
+                .unwrap();
+            assert_eq!(sdp.matches("m=video ").count(), 2);
+            state
+                .command(
+                    s,
+                    wire,
+                    "bob".into(),
+                    Command::Signal(Client::SdpOffer { sdp }),
+                )
+                .unwrap();
+            let Server::SdpAnswer { sdp } = rx.try_recv().unwrap() else {
+                panic!()
+            };
+            remote.accept(&sdp).unwrap();
+            assert_eq!(
+                state.rooms[&wire].tracks[&(bob, camera)].info.kind,
+                Kind::Camera
+            );
         })
         .await
         .unwrap();

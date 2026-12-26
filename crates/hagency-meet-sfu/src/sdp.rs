@@ -139,12 +139,18 @@ pub(super) fn sending_mids(answer: &str) -> HashSet<Mid> {
 
 // Use the remote offer for track identity and RID order, and the accepted
 // local answer for direction and payloads. Never treat an SFU downlink as input.
-pub(super) fn publications(offer: &str, answer: &str) -> Vec<TrackInfo> {
+pub(super) fn publications(offer: &str, answer: &str, downlinks: &HashSet<Mid>) -> Vec<TrackInfo> {
     let mut result = Vec::new();
     let mut has_camera = false;
     for section in offer.split("\nm=").skip(1) {
         let video = section.starts_with("video ");
         if !video && !section.starts_with("audio ") {
+            continue;
+        }
+        let Some(id) = mid(section) else { continue };
+        // SFU-owned MIDs, including previously retired ones, never
+        // occupy a slot in the publisher's camera/screen ordering.
+        if downlinks.contains(&id) {
             continue;
         }
         // An inactive camera still occupies its original m-line slot.
@@ -159,7 +165,6 @@ pub(super) fn publications(offer: &str, answer: &str) -> Vec<TrackInfo> {
         if video && !presentation {
             has_camera = true;
         }
-        let Some(id) = mid(section) else { continue };
         let Some(local) = answer.split("\nm=").skip(1).find(|s| mid(s) == Some(id)) else {
             continue;
         };
@@ -241,7 +246,7 @@ mod tests {
     #[test]
     fn opaque_rids_follow_simulcast_order_and_second_video_is_presentation() {
         let sdp = "v=0\r\nm=video 9 RTP/AVP 96\r\na=mid:0\r\na=rtpmap:96 VP8/90000\r\na=simulcast:send small;~mid;large\r\nm=video 9 RTP/AVP 97\r\na=mid:1\r\na=rtpmap:97 H264/90000\r\n";
-        let tracks = publications(sdp, sdp);
+        let tracks = publications(sdp, sdp, &HashSet::new());
         assert_eq!(tracks[0].kind, Kind::Camera);
         assert_eq!(tracks[0].rid(Layer::Low), Some("small".into()));
         assert_eq!(tracks[0].rid(Layer::Medium), Some("mid".into()));
@@ -253,7 +258,7 @@ mod tests {
     fn explicit_slides_and_screen_msid_override_m_line_position() {
         for mark in ["a=content:slides", "a=msid:guest-screen desktop"] {
             let sdp = format!("v=0\nm=video 9 RTP/AVP 96\na=mid:0\na=rtpmap:96 VP8/90000\n{mark}\nm=video 9 RTP/AVP 96\na=mid:1\na=rtpmap:96 VP8/90000\n");
-            let tracks = publications(&sdp, &sdp);
+            let tracks = publications(&sdp, &sdp, &HashSet::new());
             assert_eq!(tracks[0].kind, Kind::ScreenShare);
             assert_eq!(tracks[1].kind, Kind::Camera);
         }
@@ -270,9 +275,19 @@ mod tests {
     fn inactive_or_rejected_camera_reserves_first_video_slot() {
         for first in ["9 RTP/AVP 96\na=inactive", "0 RTP/AVP 96"] {
             let sdp = format!("v=0\nm=video {first}\na=mid:0\na=rtpmap:96 VP8/90000\nm=video 9 RTP/AVP 96\na=mid:1\na=rtpmap:96 VP8/90000\n");
-            let tracks = publications(&sdp, &sdp);
+            let tracks = publications(&sdp, &sdp, &HashSet::new());
             assert_eq!(tracks.len(), 1);
             assert_eq!(tracks[0].kind, Kind::ScreenShare);
         }
+    }
+
+    #[test]
+    fn active_and_retired_downlinks_do_not_take_the_camera_slot() {
+        let offer = "v=0\nm=video 0 RTP/AVP 96\na=mid:old\na=inactive\nm=video 9 RTP/AVP 96\na=mid:remote\na=recvonly\nm=video 9 RTP/AVP 96\na=mid:own\na=sendonly\na=rtpmap:96 VP8/90000\n";
+        let answer = "v=0\nm=video 9 RTP/AVP 96\na=mid:own\na=recvonly\na=rtpmap:96 VP8/90000\n";
+        let downlinks = HashSet::from([Mid::from("old"), Mid::from("remote")]);
+        let tracks = publications(offer, answer, &downlinks);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].kind, Kind::Camera);
     }
 }

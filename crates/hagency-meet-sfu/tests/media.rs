@@ -765,6 +765,54 @@ async fn subscriber_pli_and_fir_reach_the_original_publisher_mid() {
     }
 }
 
+fn last_mid(sdp: &str) -> Mid {
+    sdp.lines()
+        .rev()
+        .find_map(|l| l.strip_prefix("a=mid:"))
+        .unwrap()
+        .into()
+}
+
+#[tokio::test]
+async fn subscriber_stops_downlink_then_resubscribes_on_a_fresh_mid() {
+    let engine = bind().await;
+    let mut a = Endpoint::new(&engine, "alice", true).await;
+    let mut b = Endpoint::new(&engine, "bob", false).await;
+    drive(&mut a, &mut b, |a, b| a.rtc.is_connected() && b.offers == 2).await;
+    a.send(a.video, Codec::H264, 1, 3000, &[0x65, 1]);
+    drive(&mut a, &mut b, |_, b| !b.received.is_empty()).await;
+    let stopped = last_mid(&b.last_offer);
+    let mut change = b.rtc.sdp_api();
+    change.stop_media(stopped);
+    let (offer, pending) = change.apply().unwrap();
+    b.room
+        .handle_signal(
+            b.id,
+            Client::SdpOffer {
+                sdp: offer.to_sdp_string(),
+            },
+        )
+        .await
+        .unwrap();
+    let Server::SdpAnswer { sdp } = b.signals.recv().await.unwrap() else {
+        panic!()
+    };
+    b.rtc
+        .sdp_api()
+        .accept_answer(pending, SdpAnswer::from_sdp_string(&sdp).unwrap())
+        .unwrap();
+    assert!(b.signals.try_recv().is_err());
+    engine
+        .set_subscription("bob", "alice", Kind::Camera, Layer::High, true)
+        .await
+        .unwrap();
+    drive(&mut a, &mut b, |_, b| b.offers == 3).await;
+    assert_ne!(last_mid(&b.last_offer), stopped);
+    a.send(a.video, Codec::H264, 2, 6000, &[0x65, 2]);
+    drive(&mut a, &mut b, |_, b| b.received.len() == 2).await;
+    assert_eq!(b.received[1], (Codec::H264, 6000, vec![0x65, 2]));
+}
+
 #[tokio::test]
 async fn rejected_camera_waits_for_explicit_retry_then_uses_a_fresh_mid() {
     let engine = bind().await;
@@ -773,13 +821,6 @@ async fn rejected_camera_waits_for_explicit_retry_then_uses_a_fresh_mid() {
     b.reject_next_camera = true;
     drive(&mut a, &mut b, |a, b| a.rtc.is_connected() && b.offers == 2).await;
     assert!(!b.reject_next_camera);
-    let last_mid = |s: &str| {
-        s.lines()
-            .rev()
-            .find_map(|l| l.strip_prefix("a=mid:"))
-            .unwrap()
-            .to_owned()
-    };
     let rejected = last_mid(&b.last_offer);
     assert!(b.signals.try_recv().is_err());
     engine

@@ -7,6 +7,7 @@ use std::{
     collections::HashMap,
     io,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tokio::sync::{broadcast, mpsc};
 
@@ -35,6 +36,7 @@ pub(crate) async fn bind(mut cfg: SfuConfig) -> io::Result<SfuEngine> {
         },
     )
     .await?;
+    let mux = Arc::new(mux);
     let turn = mux
         .turn(cfg.stun_turn_port, cfg.turn_secret.clone())
         .await?;
@@ -70,7 +72,7 @@ struct Directory {
 impl Directory {
     async fn apply(
         &mut self,
-        mux: &Mux,
+        mux: &Arc<Mux>,
         states: &[Arc<Mutex<State>>],
         scope: Option<String>,
         id: String,
@@ -111,7 +113,7 @@ impl Directory {
             .call(wire, move |shard| {
                 let mut state = state.lock().expect("media shard");
                 let result = state.command(shard, wire, peer, command);
-                (result, state.has_pending_leaves())
+                (result, state.start_leave_drain())
             })
             .await;
         if leaving {
@@ -122,29 +124,102 @@ impl Directory {
                 self.rooms.remove(&code);
             }
         }
-        let (result, mut pending) = response?;
+        let (result, start_drain) = response?;
         if joining && result.is_ok() {
             self.peers.insert(id, code.clone());
             self.rooms.entry(code).or_insert((wire, 0)).1 += 1;
         }
-        // Give the dispatcher a chance to free route capacity even when
-        // the departing peer was the last source of events on the shard.
-        for _ in 0..8 {
-            if !pending {
-                break;
+        if start_drain {
+            // First let the dispatcher free route capacity without a timer.
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+                if !retry_batch(mux, wire, owner).await {
+                    return result;
+                }
             }
-            tokio::task::yield_now().await;
-            let state = owner.clone();
-            let Ok(more) = mux
-                .call(wire, move |s| {
-                    state.lock().expect("media shard").retry_leaves(s)
-                })
-                .await
-            else {
-                break;
-            };
-            pending = more;
+            spawn_leave_drain(mux, wire, owner.clone());
         }
         result
+    }
+}
+
+async fn retry_batch(mux: &Mux, wire: RoomKey, owner: &Arc<Mutex<State>>) -> bool {
+    let state = owner.clone();
+    mux.call(wire, move |s| {
+        state.lock().expect("media shard").continue_leave_drain(s)
+    })
+    .await
+    .unwrap_or(false)
+}
+
+fn spawn_leave_drain(
+    mux: &Arc<Mux>,
+    wire: RoomKey,
+    owner: Arc<Mutex<State>>,
+) -> tokio::task::JoinHandle<()> {
+    // A sleeping retry must not keep the sockets open after engine shutdown.
+    let mux = Arc::downgrade(mux);
+    tokio::spawn(async move {
+        let mut delay = Duration::from_millis(1);
+        loop {
+            tokio::time::sleep(delay).await;
+            let Some(mux) = mux.upgrade() else { return };
+            if !retry_batch(&mux, wire, &owner).await {
+                return;
+            }
+            delay = (delay * 2).min(Duration::from_millis(64));
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fluxrtc_proto::PeerKey;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn idle_shard_retries_after_the_inline_budget_is_exhausted() {
+        let mux = Arc::new(
+            Mux::bind("127.0.0.1:0".parse().unwrap(), 1, |_, _, _, _| {})
+                .await
+                .unwrap(),
+        );
+        let wire = RoomKey::new(0, 1);
+        let owner = Arc::new(Mutex::new(State::new(
+            broadcast::channel(8).0,
+            broadcast::channel(8).0,
+        )));
+        let shared = owner.clone();
+        // Keep the real 4096-entry route queue full throughout all nine
+        // attempts by staying inside a single synchronous shard callback.
+        mux.call(wire, move |shard| {
+            let mut state = shared.lock().unwrap();
+            let (tx, _rx) = mpsc::channel(4);
+            state
+                .command(shard, wire, "bob".into(), Command::Join("room".into(), tx))
+                .unwrap();
+            for _ in 0..4096 {
+                if shard.leave(PeerKey::new(999, 1)).is_err() {
+                    break;
+                }
+            }
+            state
+                .command(shard, wire, "bob".into(), Command::Leave)
+                .unwrap();
+            assert!(state.start_leave_drain());
+            for _ in 0..8 {
+                assert!(state.continue_leave_drain(shard));
+            }
+            assert!(!state.start_leave_drain());
+        })
+        .await
+        .unwrap();
+        // The dispatcher can now run. No signaling or media events follow.
+        let task = spawn_leave_drain(&mux, wire, owner.clone());
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!owner.lock().unwrap().has_pending_leaves());
     }
 }
