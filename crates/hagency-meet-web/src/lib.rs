@@ -49,7 +49,17 @@ mod tests {
             "-screen",
             "a=content:slides",
             "host_control",
+            "waiting_guest_arrived",
+            "admit_waiting",
+            "reject_waiting",
+            "admit_all_waiting",
+            "mute_all",
+            "mute_peer",
             "request_unmute",
+            "kick_peer",
+            "set_locked",
+            "set_guest_screen_share",
+            "end_meeting_for_all",
             "facingMode",
         ] {
             assert!(APP_JS.contains(marker), "missing {marker}");

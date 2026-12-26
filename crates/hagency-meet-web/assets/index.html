@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#0b1120">
+<meta name="theme-color" content="#101722">
 <meta name="referrer" content="no-referrer">
 <title>Hagency Meet</title>
 <link rel="stylesheet" href="/assets/styles.css">
@@ -16,6 +16,7 @@
   <button id="invite"><span id="room"></span><i data-icon="copy"></i></button>
   <time id="clock">00:00</time>
   <button id="view"></button>
+  <button id="flip" data-icon="flip" data-t="Flip|翻转"></button>
 </header>
 <div id="sharing" hidden>
  <span data-t="You are sharing your screen|您正在共享屏幕"></span>
@@ -24,7 +25,7 @@
 </div>
 <div id="brand">
   <a href="/">
-    <svg viewBox="0 0 36 36" fill="#14b8a6"><rect width="36" height="36" rx="11"/><path fill="#071c28" d="M8 9h6v7l8-4v-3h6v18h-6v-9l-8 4v5H8z"/></svg>
+    <svg viewBox="0 0 36 36" fill="#72d3df"><rect width="36" height="36" rx="6"/><path fill="#101722" d="M8 9h6v7l8-4v-3h6v18h-6v-9l-8 4v5H8z"/></svg>
     Hagency <b>Meet</b>
   </a>
   <button id="lang" type="button"></button>
@@ -84,8 +85,13 @@
     <div id="tiles"><div id="hero"></div><div id="grid"></div></div>
     <aside hidden>
       <div><strong id="heading"></strong><button id="close" data-icon="close" data-t="Close|关闭"></button></div>
-      <button id="hostShare" hidden></button>
-      <div id="roster"></div>
+      <input id="search" type="search">
+      <div id="list"><div id="waiting"></div><div id="roster"></div></div>
+      <div id="bar"></div>
+      <div id="exit">
+        <button id="end" data-t="End for everyone|结束全员会议"></button>
+        <button id="only" data-t="Leave only|仅自己离开"></button>
+      </div>
       <div id="messages" role="log"></div>
       <form id="compose">
         <input id="message" maxlength="1000" autocomplete="off" required>
@@ -99,12 +105,12 @@
 <nav hidden>
   <button id="mic"></button>
   <button id="cam"></button>
-  <button id="flip" data-icon="flip" data-t="Flip|翻转"></button>
   <button id="share"></button>
   <button id="hand"></button>
+  <button id="copy" data-icon="copy" data-t="Invite|邀请"></button>
   <button id="people"></button>
   <button id="chat" data-icon="chat" data-t="Chat|聊天"></button>
-  <button id="leave" data-icon="leave" data-t="Leave|离开"></button>
+  <button id="leave"></button>
 </nav>
 </body>
 </html>
