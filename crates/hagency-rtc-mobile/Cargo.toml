@@ -3,11 +3,30 @@ name = "hagency-rtc-mobile"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "iOS, Android, and OpenHarmony (HarmonyOS NEXT) hardware camera, codec, screen share, audio 3A, and webpki TLS backends for Hagency Meet"
 
 [dependencies]
 hagency-meet-proto = { path = "../hagency-meet-proto" }
 hagency-rtc = { path = "../hagency-rtc" }
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tracing = "0.1"
+arc-swap = "1.8"
+bytes = "1.10"
+crossbeam-queue = "0.3"
+paste = "1"
+rustls-pki-types = "1"
+webpki-root-certs = "1"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = { version = "0.21.1", default-features = false }
+
+[target.'cfg(target_env = "ohos")'.dependencies]
+napi-derive-ohos = "0.0.9"
+napi-ohos = "0.1.3"
+
+[dev-dependencies]
+rustls = { version = "0.23", default-features = false, features = ["std"] }
+
+[lints.rust]
+# napi-derive-ohos emits an internal test for a "noop" feature.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("noop"))'] }
