@@ -1,6 +1,8 @@
-# Hagency Meet (`hagency-meet`)
+# Hagency Meeting (`hagency-meeting`)
 
 100% Pure-Rust cross-platform video conferencing, WebRTC SFU server, lightweight `<50 KB` Web guest app, and 6-platform native Makepad client stack (`macOS`, `Windows`, `Linux`, `iOS`, `Android`, `OpenHarmony / HarmonyOS NEXT`).
+
+[GitHub repository](https://github.com/tyreseluo/hagency-meeting) · [Deployment guide](deploy/README.md)
 
 ## Workspace Crates
 

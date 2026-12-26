@@ -1,8 +1,11 @@
-# Hagency Meet on a single host
+# Hagency Meeting on a single host
 
-Build from the workspace with the SFU engine and guest assets present.
+For a fresh deployment, clone the [Hagency Meeting repository](https://github.com/tyreseluo/hagency-meeting)
+and build the server with the SFU engine and guest assets.
 
 ```sh
+git clone https://github.com/tyreseluo/hagency-meeting.git
+cd hagency-meeting
 cargo test -p hagency-meet-server --features sfu
 cargo build --release -p hagency-meet-server --features sfu
 ```
@@ -26,8 +29,16 @@ deploy/hagency-mini/install-mini.sh target/release/hagency-meet-server
 The installer creates a private data directory, generates the key once, installs
 the binary and LaunchAgent, and checks local health. Repeating it with identical
 files leaves an already loaded agent running. The agent follows that user's login
-session. Logs are in `/Volumes/HagencyData/hagency-meet`. Exclude this directory
-from CI access and configure log rotation on the host.
+session.
+
+The repository rename leaves the `org.hagency.meet-server` LaunchAgent and its
+installed paths unchanged.
+
+- LaunchAgent file — `~/Library/LaunchAgents/org.hagency.meet-server.plist`
+- Server binary — `/Users/hagency-server/Services/hagency-meet/bin/hagency-meet-server`
+- Database, HMAC key and logs — `/Volumes/HagencyData/hagency-meet`
+
+Exclude the data directory from CI access and configure log rotation on the host.
 
 Set `ENABLE_TAILSCALE_SERVE=1` on the install command to opt into a private
 [Tailscale Serve](https://tailscale.com/kb/1312/serve) HTTPS proxy on port
