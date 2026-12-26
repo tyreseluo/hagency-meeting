@@ -373,6 +373,31 @@ async fn private_claim_result_and_broadcast_role_are_independent() {
 }
 
 #[tokio::test]
+async fn personal_agent_updates_and_clears_reach_roster_and_signals() {
+    timeout(Duration::from_secs(5), async {
+        let (session, mut ws, _) = admitted_session().await;
+        while session.pop_event().is_some() {}
+        for agents in [vec!["Notes".to_owned(), "翻译".to_owned()], vec![]] {
+            let update = Server::PeerAgentsUpdated {
+                peer_id: "bob".into(),
+                personal_agent_count: agents.len() as u8,
+                personal_agents: agents.clone(),
+            };
+            send_event(&mut ws, &update).await;
+            assert_eq!(next_signal(&session).await, update);
+            let Some(Event::ParticipantsChanged(peers)) = session.pop_event() else {
+                panic!("expected updated roster");
+            };
+            assert_eq!(peers[0].peer_id, "bob");
+            assert_eq!(peers[0].personal_agent_count as usize, agents.len());
+            assert_eq!(peers[0].personal_agents, agents);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn local_moderation_updates_roster_and_stops_audio() {
     verify_local_audio_gate(false).await;
 }

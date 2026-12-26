@@ -184,6 +184,7 @@ impl Guest {
                     display_name: PEOPLE[index].name.into(),
                     passcode: opts.pin.clone(),
                     pwd_token: opts.pwd.clone(),
+                    resume_ticket: None,
                 },
             )
             .await?;

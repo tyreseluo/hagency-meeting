@@ -404,6 +404,18 @@ impl Roster {
                 }
                 ui.signals.force_push(msg);
             }
+            Server::PeerAgentsUpdated {
+                ref peer_id,
+                personal_agent_count,
+                ref personal_agents,
+            } => {
+                if let Some(p) = peers.iter_mut().find(|p| &p.peer_id == peer_id) {
+                    p.personal_agent_count = personal_agent_count;
+                    p.personal_agents = personal_agents.clone();
+                    ui.emit(Event::ParticipantsChanged(peers.clone()));
+                }
+                ui.signals.force_push(msg);
+            }
             Server::PeerMediaUpdated {
                 ref peer_id,
                 audio_muted,
