@@ -128,12 +128,13 @@ impl Room {
     ) -> Result<()> {
         self.expire_sharing();
         let peer = &self.sessions[ticket];
-        if !audio_muted && !peer.can_unmute {
-            return Err(ApiError::forbidden("muted_by_host"));
-        }
+        let blocked = !audio_muted && !peer.can_unmute;
         let p = &peer.summary;
         if screen_sharing {
             if p.role == Role::Guest && !self.record.info.guest_screen_share_allowed {
+                if blocked {
+                    peer.send(peer.update());
+                }
                 return Err(ApiError::forbidden(DISABLED));
             }
             if self.reserved_for_other(&p.peer_id)
@@ -146,9 +147,14 @@ impl Room {
             }
             self.takeover_grant = None;
         }
+        // A denied microphone change must not discard a camera or sharing update.
+        if blocked && p.video_muted == video_muted && p.screen_sharing == screen_sharing {
+            peer.send(peer.update());
+            return Ok(());
+        }
         let stopped = (p.screen_sharing && !screen_sharing).then(|| p.peer_id.clone());
         let peer = self.sessions.get_mut(ticket).ok_or(ApiError::TICKET)?;
-        peer.summary.audio_muted = audio_muted;
+        peer.summary.audio_muted = audio_muted || blocked;
         peer.summary.video_muted = video_muted;
         peer.summary.screen_sharing = screen_sharing;
         let event = peer.update();

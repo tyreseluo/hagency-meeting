@@ -4,7 +4,9 @@ use crate::{
     auth::{matches_digest, random_id, sign},
     now_ms, ApiError, Config, Result,
 };
-use hagency_meet_proto::{CreateMeetingRequest, MeetingCode, MeetingInfo, MeetingStatus};
+use hagency_meet_proto::{
+    validate_passcode, CreateMeetingRequest, MeetingCode, MeetingInfo, MeetingStatus, Passcode,
+};
 use rand::Rng;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -17,11 +19,14 @@ pub(crate) struct Stored {
     pub info: MeetingInfo,
     pub rtc: bool,
     pass_digest: String,
+    #[serde(default)]
+    pub(crate) host_pass_digest: String,
     token_digest: String,
 }
 
 pub(crate) fn sanitize(info: &mut MeetingInfo) {
     info.passcode = None;
+    info.host_passcode = None;
     info.pwd_token = None;
     info.join_url = hagency_meet_proto::strip_pwd_from_join_url(&info.join_url);
     info.deep_link_url = format!("hagency://meet/{}", info.meeting_code);
@@ -36,6 +41,18 @@ impl Stored {
                 &self.pass_digest,
             )
         })
+    }
+
+    pub fn accepts_host_pass(&self, cfg: &Config, pass: Option<&str>) -> bool {
+        let id = &self.info.meeting_id;
+        !self.host_pass_digest.is_empty()
+            && pass.is_some_and(|p| {
+                validate_passcode(p)
+                    && matches_digest(
+                        &sign(cfg.secret(), format!("host_pass:{id}:{p}").as_bytes()),
+                        &self.host_pass_digest,
+                    )
+            })
     }
 
     pub fn accepts_token(&self, cfg: &Config, token: Option<&str>) -> bool {
@@ -80,6 +97,7 @@ impl Store {
         let mut out = Vec::new();
         for row in stmt.query_map([], |row| row.get::<_, String>(0))? {
             let mut record: Stored = serde_json::from_str(&row?)?;
+            record.info.has_host_passcode = !record.host_pass_digest.is_empty();
             sanitize(&mut record.info);
             out.push(record);
         }
@@ -157,12 +175,15 @@ impl Store {
         {
             return Err(ApiError::bad("invalid_meeting"));
         }
-        let pass = req
-            .passcode
-            .unwrap_or_else(|| format!("{:06}", rand::rngs::OsRng.gen_range(0..1_000_000)));
-        if pass.len() != 6 || !pass.bytes().all(|b| b.is_ascii_digit()) {
+        let pass = req.passcode.unwrap_or_else(Passcode::generate_6digit);
+        if !validate_passcode(&pass) {
             return Err(ApiError::bad("invalid_passcode"));
         }
+        let host_pass = match req.host_passcode {
+            Some(raw) if validate_passcode(raw.trim()) => raw.trim().to_owned(),
+            Some(_) => return Err(ApiError::bad("invalid_host_passcode")),
+            None => Passcode::generate_6digit(),
+        };
         let tx = self.0.transaction()?;
         let pmi_owner = if req.use_pmi {
             Some(user.as_deref().ok_or(ApiError::OPENID)?)
@@ -184,6 +205,10 @@ impl Store {
         );
 
         let pass_digest = sign(cfg.secret(), format!("pass:{id}:{pass}").as_bytes());
+        let host_pass_digest = sign(
+            cfg.secret(),
+            format!("host_pass:{id}:{host_pass}").as_bytes(),
+        );
         let token_digest = sign(cfg.secret(), format!("token:{id}:{token}").as_bytes());
         let mut info = MeetingInfo {
             meeting_id: id,
@@ -206,6 +231,8 @@ impl Store {
             locked: false,
             guest_screen_share_allowed: true,
             has_passcode: true,
+            has_host_passcode: true,
+            host_passcode: None,
             passcode: None,
             pwd_token: None,
             join_url: format!(
@@ -222,6 +249,7 @@ impl Store {
             info: info.clone(),
             rtc,
             pass_digest,
+            host_pass_digest,
             token_digest,
         };
         tx.execute(
@@ -231,6 +259,7 @@ impl Store {
         tx.commit()?;
         info.server_now_ms = Some(now_ms());
         info.passcode = Some(pass);
+        info.host_passcode = Some(host_pass);
         info.pwd_token = Some(token);
         Ok((record, info))
     }

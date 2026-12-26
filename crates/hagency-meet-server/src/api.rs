@@ -131,7 +131,7 @@ async fn preview(State(app): State<App>, Path(raw): Path<String>) -> Result<Json
             "host_display_name":m.host_display_name,"status":m.status,"has_passcode":m.has_passcode,
             "guest_join_policy":m.guest_join_policy,"locked":m.locked,"participant_count":m.participant_count,
             "live_started_at_ms":m.live_started_at_ms,"server_now_ms":m.server_now_ms,
-            "recording_active":m.recording_active,
+            "recording_active":m.recording_active,"has_host_passcode":m.has_host_passcode,
         })))
     }).await
 }
@@ -261,6 +261,7 @@ async fn matrix_rtc(
                 title: "Matrix call".into(),
                 use_pmi: false,
                 passcode: None,
+                host_passcode: None,
                 guest_join_policy: Default::default(),
                 scheduled_start_ms: None,
                 scheduled_end_ms: None,

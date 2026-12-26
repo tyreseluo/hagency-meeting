@@ -1,5 +1,5 @@
 use crate::{
-    auth::{random_id, sign, Attempts},
+    auth::{random_id, sign, AttemptKey, Attempts},
     media::Media,
     now_ms,
     sharing::PendingTakeover,
@@ -36,11 +36,29 @@ impl Peer {
     pub fn valid(&self) -> bool {
         self.tx.is_some() || self.created.elapsed() < SESSION_TTL
     }
+    pub fn set_unmute_allowed(&mut self, allowed: bool) {
+        self.can_unmute = allowed;
+        self.summary.unmute_blocked = !allowed;
+        if !allowed {
+            self.summary.audio_muted = true;
+        }
+    }
+
+    pub fn set_role(&mut self, role: Role, allow_self_unmute: bool) -> Event {
+        self.summary.role = role;
+        self.set_unmute_allowed(self.moderator() || allow_self_unmute);
+        Event::PeerRoleUpdated {
+            peer_id: self.summary.peer_id.clone(),
+            role,
+        }
+    }
+
     pub fn update(&self) -> Event {
         let s = &self.summary;
         Event::PeerMediaUpdated {
             peer_id: s.peer_id.clone(),
             audio_muted: s.audio_muted,
+            unmute_blocked: !self.can_unmute,
             video_muted: s.video_muted,
             screen_sharing: s.screen_sharing,
             hand_raised: s.hand_raised,
@@ -187,6 +205,64 @@ impl Hub {
         Ok(info)
     }
 
+    pub fn claim_host(&mut self, cfg: &Config, code: &str, ticket: &str, pass: &str) -> Result<()> {
+        let room = self.rooms.get_mut(code).ok_or(ApiError::MISSING)?;
+        let caller = room
+            .sessions
+            .get(ticket)
+            .filter(|p| p.tx.is_some())
+            .ok_or(ApiError::TICKET)?;
+        let pass = pass.trim();
+        let rejection = if !room.record.info.has_host_passcode {
+            Some("host_passcode_not_configured")
+        } else {
+            let key = AttemptKey::HostClaim {
+                identity: caller.identity.clone(),
+                meeting_id: room.record.info.meeting_id.clone(),
+            };
+            let valid = room.record.accepts_host_pass(cfg, Some(pass));
+            match self.attempts.check(key, valid) {
+                Ok(()) => None,
+                Err(e) if e.0 == axum::http::StatusCode::TOO_MANY_REQUESTS => {
+                    Some("too_many_attempts")
+                }
+                Err(_) => Some("invalid_host_passcode"),
+            }
+        };
+        if let Some(reason) = rejection {
+            caller.send(Event::HostClaimResult {
+                approved: false,
+                host_passcode: None,
+                reason: Some(reason.into()),
+            });
+            return Ok(());
+        }
+
+        // Persist first so a failed write cannot leave a partially transferred room.
+        let name = caller.summary.display_name.clone();
+        room.change(&self.db, |info| info.host_display_name = name)?;
+        let demotions: Vec<_> = room
+            .sessions
+            .iter_mut()
+            .filter(|(key, peer)| *key != ticket && peer.summary.role == Role::Host)
+            .map(|(_, peer)| peer.set_role(Role::CoHost, room.allow_self_unmute))
+            .collect();
+        for event in demotions {
+            room.broadcast(event);
+        }
+        let caller = room.sessions.get_mut(ticket).expect("validated above");
+        let promotion = caller.set_role(Role::Host, room.allow_self_unmute);
+        caller.send(Event::HostClaimResult {
+            approved: true,
+            host_passcode: Some(pass.to_owned()),
+            reason: None,
+        });
+        let media = caller.update();
+        room.broadcast(promotion);
+        room.broadcast(media);
+        Ok(())
+    }
+
     pub fn join(&mut self, cfg: &Config, code: &str, join: Join) -> Result<JoinMeetingOutcome> {
         let room = self.rooms.get_mut(code).ok_or(ApiError::MISSING)?;
         if room.record.rtc != join.matrix_rtc {
@@ -221,7 +297,8 @@ impl Hub {
                 let valid = room.record.accepts_pass(cfg, join.pass.as_deref())
                     || (role == Role::Member
                         && room.record.accepts_token(cfg, join.token.as_deref()));
-                self.attempts.check(join.ip, code, valid)?;
+                self.attempts
+                    .check(AttemptKey::Join(join.ip, code.to_owned()), valid)?;
             }
         }
         if info.scheduled_end_ms.is_some_and(|t| t <= now_ms()) {
@@ -243,6 +320,7 @@ impl Hub {
         if room.sessions.len() + room.waiting.len() >= 1024 {
             return Err(ApiError::conflict("meeting_full"));
         }
+        let can_unmute = room.allow_self_unmute || matches!(role, Role::Host | Role::CoHost);
         let summary = ParticipantSummary {
             peer_id: random_id(),
             user_id: join.user,
@@ -250,6 +328,7 @@ impl Hub {
             avatar_url: None,
             role,
             audio_muted: true,
+            unmute_blocked: !can_unmute,
             video_muted: true,
             screen_sharing: false,
             hand_raised: false,
@@ -260,7 +339,7 @@ impl Hub {
             identity,
             tx: None,
             created: Instant::now(),
-            can_unmute: room.allow_self_unmute || role == Role::Host,
+            can_unmute,
         };
         if role == Role::Guest && room.record.info.guest_join_policy == GuestJoinPolicy::WaitingRoom
         {
@@ -481,6 +560,30 @@ mod tests {
             .create(&cfg, Some("@host:hagency.org".into()), request, false)
             .unwrap();
         (cfg, hub, info)
+    }
+
+    #[test]
+    fn host_verifier_is_bound_to_the_meeting_and_rejects_missing_or_malformed_pins() {
+        let (cfg, mut hub, info) = unjoined();
+        let record = &mut hub.rooms.get_mut(&info.meeting_code).unwrap().record;
+        let pass = info.host_passcode.as_deref().unwrap();
+        let id = &info.meeting_id;
+        assert_eq!(
+            record.host_pass_digest,
+            sign(cfg.secret(), format!("host_pass:{id}:{pass}").as_bytes())
+        );
+        assert!(record.accepts_host_pass(&cfg, Some(pass)));
+        assert!(!record.accepts_host_pass(&cfg, None));
+        record.info.meeting_id = random_id();
+        assert!(!record.accepts_host_pass(&cfg, Some(pass)));
+        let invalid = "00000";
+        record.host_pass_digest = sign(
+            cfg.secret(),
+            format!("host_pass:{}:{invalid}", record.info.meeting_id).as_bytes(),
+        );
+        assert!(!record.accepts_host_pass(&cfg, Some(invalid)));
+        record.host_pass_digest.clear();
+        assert!(!record.accepts_host_pass(&cfg, Some(pass)));
     }
 
     #[test]
