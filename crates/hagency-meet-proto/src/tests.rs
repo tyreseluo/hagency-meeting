@@ -1,0 +1,595 @@
+use super::*;
+
+#[test]
+fn wave0_luhn_meeting_code_round_trip() {
+    let code = MeetingCode::from_prefix8("83920451").unwrap();
+    let formatted = code.formatted();
+    let parsed = MeetingCode::parse(&formatted).unwrap();
+    assert_eq!(code, parsed);
+    assert!(!parsed.is_pmi());
+}
+
+use serde_json::json;
+
+const CODE: &str = "839204518";
+const SECRET: &[u8] = b"example test key";
+const TOKEN: &str = "AbCd-EfG_0123456";
+
+fn code() -> MeetingCode {
+    MeetingCode::parse(CODE).unwrap()
+}
+
+#[test]
+fn supported_number_formats() {
+    for raw in [CODE, "839-204-518", "839 204 518", " 839204518\n"] {
+        assert_eq!(MeetingCode::parse(raw).unwrap().digits(), CODE);
+    }
+    assert_eq!(code().to_string(), "839-204-518");
+    assert_eq!(compute_luhn_check_digit("83920451"), '8');
+    assert_eq!(
+        MeetingCode::parse("839-204-517"),
+        Err(MeetingProtoError::ChecksumMismatch)
+    );
+}
+
+#[test]
+fn rejects_letters_unicode_digits_and_malformed_grouping() {
+    for raw in [
+        "83920a4518",
+        "839-204 518",
+        "8392-04-518",
+        "839.204.518",
+        "８３９２０４５１８",
+        "839\t204\t518",
+        "000000000",
+        "",
+        "☎839204518",
+    ] {
+        assert!(MeetingCode::parse(raw).is_err(), "{raw}");
+    }
+    for raw in ["01234567", "九12345", "123", "123456789"] {
+        assert!(MeetingCode::from_prefix8(raw).is_err());
+    }
+}
+
+#[test]
+fn luhn_prefix_boundaries() {
+    for (prefix, expected, pmi) in [
+        ("10000000", "100000009", false),
+        ("89999999", "899999999", false),
+        ("90000000", "900000001", true),
+        ("99999999", "999999998", true),
+    ] {
+        let code = MeetingCode::from_prefix8(prefix).unwrap();
+        assert_eq!(code.digits(), expected);
+        assert_eq!(code.is_pmi(), pmi);
+        assert!(validate_luhn9(expected));
+    }
+}
+
+#[test]
+fn rejects_every_single_digit_typo() {
+    for i in 0..9 {
+        for digit in b'0'..=b'9' {
+            let mut changed = *b"839204518";
+            if changed[i] != digit {
+                changed[i] = digit;
+                assert!(!validate_luhn9(std::str::from_utf8(&changed).unwrap()));
+            }
+        }
+    }
+}
+
+#[test]
+fn detects_adjacent_transpositions() {
+    for i in 0..8 {
+        let mut changed = *b"839204518";
+        changed.swap(i, i + 1);
+        assert!(!validate_luhn9(std::str::from_utf8(&changed).unwrap()));
+    }
+}
+
+#[test]
+fn standard_luhn_cannot_detect_09_to_90() {
+    assert!(validate_luhn9("109876540"));
+    assert!(validate_luhn9("190876540"));
+}
+
+#[test]
+fn deserialize_requires_a_valid_meeting_code() {
+    assert_eq!(serde_json::to_value(code()).unwrap(), CODE);
+    assert_eq!(
+        serde_json::from_value::<MeetingCode>(json!("839-204-518")).unwrap(),
+        code()
+    );
+    assert!(serde_json::from_value::<MeetingCode>(json!("839204517")).is_err());
+    assert!(serde_json::from_value::<MeetingCode>(json!("")).is_err());
+}
+
+#[test]
+fn generated_codes_stay_in_their_own_ranges() {
+    for _ in 0..256 {
+        let normal = MeetingCode::generate_random();
+        let pmi = MeetingCode::generate_pmi();
+        assert!(!normal.is_pmi());
+        assert!(pmi.is_pmi());
+        for id in [normal, pmi] {
+            assert_eq!(MeetingCode::parse(id.digits()).unwrap(), id);
+        }
+    }
+}
+
+#[test]
+fn passcodes_are_six_ascii_digits_including_leading_zeros() {
+    for _ in 0..256 {
+        assert!(validate_passcode(&Passcode::generate_6digit()));
+    }
+    assert!(validate_passcode("000000"));
+    for value in [
+        "",
+        "12345",
+        "1234567",
+        "１２３４５６",
+        "1234 5",
+        " 123456",
+        "12345x",
+    ] {
+        assert!(!validate_passcode(value));
+    }
+}
+
+#[test]
+fn guest_default_remains_direct() {
+    let request: CreateMeetingRequest = serde_json::from_value(json!({"title":"Sync"})).unwrap();
+    assert_eq!(request.guest_join_policy, GuestJoinPolicy::PasscodeDirect);
+}
+
+#[test]
+fn pwd_token_is_url_safe_and_bound_to_passcode() {
+    let token = sign_pwd_token(SECRET, &code(), "012345");
+    assert_eq!(token.len(), 16);
+    assert!(token
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+    assert!(verify_pwd_token(SECRET, &code(), "012345", &token));
+    assert!(!verify_pwd_token(SECRET, &code(), "012346", &token));
+    assert!(!verify_pwd_token(SECRET, &code(), "012345", &token[..15]));
+    assert!(!verify_pwd_token(
+        SECRET,
+        &code(),
+        "012345",
+        &format!("{token}=")
+    ));
+}
+
+#[test]
+fn pwd_token_is_bound_to_meeting_and_secret() {
+    let token = sign_pwd_token(SECRET, &code(), "012345");
+    assert!(!verify_pwd_token(b"another key", &code(), "012345", &token));
+    assert!(!verify_pwd_token(
+        SECRET,
+        &MeetingCode::parse("123456782").unwrap(),
+        "012345",
+        &token
+    ));
+}
+
+#[test]
+fn no_authentication_with_empty_secret_or_invalid_passcode() {
+    for (key, pass) in [(SECRET, ""), (SECRET, "123abc"), (b"".as_slice(), "123456")] {
+        assert!(!verify_pwd_token(
+            key,
+            &code(),
+            pass,
+            &sign_pwd_token(key, &code(), pass)
+        ));
+    }
+}
+
+fn claims() -> SessionTicketClaims {
+    SessionTicketClaims {
+        meeting_code: CODE.to_owned(),
+        peer_id: "peer1".into(),
+        user_id: Some("@alice:example.org".into()),
+        display_name: "Alice 李".into(),
+        role: ParticipantRole::CoHost,
+        exp_ms: 10_000,
+    }
+}
+
+#[test]
+fn session_round_trip_and_expiry() {
+    let ticket = sign_session_ticket(SECRET, &claims());
+    assert_eq!(
+        verify_session_ticket(SECRET, &ticket, 9999).unwrap(),
+        claims()
+    );
+    for now in [10_000, 10_001] {
+        assert!(verify_session_ticket(SECRET, &ticket, now).is_err());
+    }
+}
+
+#[test]
+fn session_rejects_another_key_or_signature() {
+    let ticket = sign_session_ticket(SECRET, &claims());
+    let mut changed = claims();
+    changed.role = ParticipantRole::Host;
+    let elevated = sign_session_ticket(SECRET, &changed);
+    let forged = format!(
+        "{}.{}",
+        elevated.split_once('.').unwrap().0,
+        ticket.split_once('.').unwrap().1
+    );
+    assert!(verify_session_ticket(SECRET, &forged, 0).is_err());
+    assert!(verify_session_ticket(b"other", &ticket, 0).is_err());
+}
+
+#[test]
+fn malformed_tickets_fail_closed() {
+    let ticket = sign_session_ticket(SECRET, &claims());
+    for input in [
+        "",
+        "bad.payload",
+        ".",
+        &format!("{ticket}.x"),
+        &ticket[..ticket.len() - 1],
+        &format!("{ticket}="),
+    ] {
+        assert!(verify_session_ticket(SECRET, input, 0).is_err());
+    }
+    assert!(verify_session_ticket(b"", &sign_session_ticket(b"", &claims()), 0).is_err());
+}
+
+#[test]
+fn signed_invalid_claims_rejected() {
+    let mut identity = claims();
+    identity.meeting_code = "839204517".into();
+    assert!(verify_session_ticket(SECRET, &sign_session_ticket(SECRET, &identity), 0).is_err());
+    identity.meeting_code = CODE.into();
+    identity.peer_id.clear();
+    assert!(verify_session_ticket(SECRET, &sign_session_ticket(SECRET, &identity), 0).is_err());
+}
+
+#[test]
+fn waiting_room_cannot_grant_session_access() {
+    let guest = SessionTicketClaims {
+        role: ParticipantRole::Guest,
+        user_id: None,
+        ..claims()
+    };
+    let wait = sign_wait_ticket(SECRET, &guest);
+    let session = sign_session_ticket(SECRET, &guest);
+    assert!(verify_session_ticket(SECRET, &wait, 0).is_err());
+    assert!(verify_wait_ticket(SECRET, &session, 0).is_err());
+    assert_eq!(verify_wait_ticket(SECRET, &wait, 0).unwrap(), guest);
+    assert!(verify_wait_ticket(SECRET, &wait, guest.exp_ms).is_err());
+}
+
+fn meeting() -> MeetingInfo {
+    serde_json::from_value(json!({
+        "meeting_id":"meet-1", "meeting_code":CODE, "formatted_code":"839-204-518",
+        "title":"Falcon 产品例会", "host_user_id":"@alice:example.org", "host_display_name":"Alice",
+        "status":"scheduled", "guest_join_policy":"passcode_direct", "locked":false,
+        "guest_screen_share_allowed":false, "has_passcode":true, "passcode":"001234",
+        "pwd_token":TOKEN, "join_url":"", "deep_link_url":"", "participant_count":2,
+        "scheduled_start_ms":0, "scheduled_end_ms":3600000
+    }))
+    .unwrap()
+}
+
+#[test]
+fn english_and_chinese_invitations_round_trip() {
+    let info = meeting();
+    for locale in [InviteLocale::ZhCn, InviteLocale::EnUs] {
+        let text = format_invite_text(&info, locale);
+        assert!(text.contains("Alice"));
+        assert!(text.contains("1970-01-01 00:00 UTC – 1970-01-01 01:00 UTC"));
+        assert!(text.contains("839-204-518"));
+        assert!(text.contains(&format!("hagency://meet/{CODE}?pwd={TOKEN}")));
+        assert_eq!(
+            parse_invite_from_text(&text),
+            ParsedInviteClipboard {
+                meeting_code: Some(code()),
+                title: Some(info.title.clone()),
+                passcode: info.passcode.clone(),
+                pwd_token: info.pwd_token.clone(),
+                join_url: Some(format!("https://meet.hagency.org/j/{CODE}?pwd={TOKEN}")),
+            }
+        );
+    }
+}
+
+#[test]
+fn custom_base_and_updated_token_are_used_once_per_link() {
+    let mut info = meeting();
+    info.join_url = format!("https://example.org/team/j/{CODE}?pwd=stale");
+    let text = format_invite_text(&info, InviteLocale::EnUs);
+    assert_eq!(text.matches(TOKEN).count(), 2);
+    assert!(!text.contains("stale"));
+    assert!(text.contains(&format!("https://example.org/team/j/{CODE}?pwd={TOKEN}")));
+}
+
+#[test]
+fn redacted_live_invitation_omits_credentials() {
+    let mut info = meeting();
+    info.passcode = None;
+    info.pwd_token = None;
+    info.scheduled_start_ms = None;
+    info.scheduled_end_ms = None;
+    info.status = MeetingStatus::Live;
+    let text = format_invite_text(&info, InviteLocale::ZhCn);
+    assert!(text.contains("进行中"));
+    assert!(!text.contains("密码"));
+    assert!(!text.contains("?pwd="));
+}
+
+#[test]
+fn parses_wechat_and_feishu_text() {
+    let raw = "转发【会议主题：设计评审\r\n时间：2026-01-02 16:00\n点击入会：https://meet.hagency.org/j/839204518?pwd=abc_123-DEF456。\n#会议号：839 204 518，密码：003421】";
+    let parsed = parse_invite_from_text(raw);
+    assert_eq!(parsed.title.as_deref(), Some("设计评审"));
+    assert_eq!(parsed.meeting_code, Some(code()));
+    assert_eq!(parsed.pwd_token.as_deref(), Some("abc_123-DEF456"));
+    assert_eq!(parsed.passcode.as_deref(), Some("003421"));
+}
+
+#[test]
+fn email_invite_with_mixed_case_and_punctuation() {
+    let raw = "Subject: Weekly Review\nJoin <https://example.org/j/839204518?ref=mail&pwd=abc_DEF-123456>.\nPASSWORD: 012345.";
+    let parsed = parse_invite_from_text(raw);
+    assert_eq!(parsed.title.as_deref(), Some("Weekly Review"));
+    assert_eq!(
+        parsed.join_url.as_deref(),
+        Some("https://example.org/j/839204518?ref=mail&pwd=abc_DEF-123456")
+    );
+    assert_eq!(parsed.passcode.as_deref(), Some("012345"));
+}
+
+#[test]
+fn recognizes_plain_numbers_and_labeled_passwords() {
+    for raw in [
+        "839204518",
+        "会议号：839 204 518",
+        "Meeting ID: 839-204-518",
+    ] {
+        for label in ["密码", "会议密码", "Password", "Passcode"] {
+            let parsed = parse_invite_from_text(&format!("{raw} {label}: 001234"));
+            assert_eq!(parsed.meeting_code, Some(code()), "{raw}");
+            assert_eq!(parsed.passcode.as_deref(), Some("001234"));
+        }
+    }
+}
+
+#[test]
+fn recognizes_relative_and_native_links() {
+    for prefix in ["/j/", "hagency://meet/"] {
+        let parsed = parse_invite_from_text(&format!("Open ({prefix}{CODE}?pwd={TOKEN})."));
+        assert_eq!(parsed.meeting_code, Some(code()));
+        assert_eq!(parsed.pwd_token.as_deref(), Some(TOKEN));
+    }
+}
+
+#[test]
+fn ignores_phone_numbers_times_and_identifiers() {
+    for text in [
+        "+86 839 204 518",
+        "18392045189",
+        "Tel: 839-204-518",
+        "手机：839204518",
+        "839-204-5189",
+        "2026-12-26 16:39:45.839204518",
+        "subject: report 17839204518",
+        "abc839204518",
+        "839204518abc",
+        "123456 Password: 123456",
+        "839204517",
+        "https://example.org/contact/839204518",
+        "https://call.element.io/j/839204518",
+    ] {
+        assert_eq!(
+            parse_invite_from_text(text),
+            ParsedInviteClipboard::default(),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn ignores_unlabeled_and_malformed_passcodes() {
+    for text in [
+        "12:34:56",
+        "123456",
+        "Password: 1234567",
+        "密码：12x456",
+        "password: 123456a",
+    ] {
+        assert_eq!(
+            parse_invite_from_text(&format!("839-204-518\n{text}")).passcode,
+            None
+        );
+    }
+}
+
+#[test]
+fn does_not_combine_credentials_from_unrelated_links() {
+    let parsed = parse_invite_from_text(
+        "https://example.org/j/839204518\nhagency://meet/123456782?pwd=other\nPassword: 123456",
+    );
+    assert_eq!(parsed.meeting_code, Some(code()));
+    assert_eq!(parsed.pwd_token, None);
+    assert_eq!(parsed.passcode, None);
+}
+
+#[test]
+fn deep_link_validates_code_and_decodes_query() {
+    let link = parse_meet_deep_link("hagency://meet/839204518?foo=1&pwd=abc%5F123").unwrap();
+    assert_eq!(link.meeting_code, code());
+    assert_eq!(link.pwd_token.as_deref(), Some("abc_123"));
+    assert!(parse_meet_deep_link("hagency://meet/900000001")
+        .unwrap()
+        .meeting_code
+        .is_pmi());
+}
+
+#[test]
+fn rejects_invalid_deep_links() {
+    for raw in [
+        "https://meet/839204518",
+        "hagency://meet.evil/839204518",
+        "hagency://meet/839204517",
+        "hagency://user@meet/839204518",
+        "hagency://@meet/839204518",
+        "hagency://meet:88/839204518",
+        "hagency://meet/839204518/x",
+        "hagency://meet/a/../839204518",
+        "hagency://meet/839204518?pwd=x&pwd=y",
+        "hagency://meet/839204518?pwd=",
+        "hagency://meet/839204518?pwd=%0A",
+    ] {
+        assert!(parse_meet_deep_link(raw).is_none(), "{raw}");
+    }
+}
+
+#[test]
+fn well_known_defaults_and_explicit_fields() {
+    let config = parse_well_known_meet_config(
+        r#"{"org.hagency.meet":{"base_url":"https://meet.example.org/path/"}}"#,
+    )
+    .unwrap();
+    assert_eq!(config.base_url, "https://meet.example.org/path");
+    assert_eq!(config.api_url, "https://meet.example.org/path/api/v1");
+    assert_eq!(config.ws_url, "wss://meet.example.org/path/api/v1/ws");
+    assert_eq!(
+        config.join_url_template,
+        "https://meet.example.org/path/j/{code}"
+    );
+    let mut config = config;
+    config.ws_url = "wss://signal.example.org/socket".into();
+    assert_eq!(
+        parse_well_known_meet_config(&json!({WELL_KNOWN_MEET_KEY:config}).to_string()),
+        Some(config)
+    );
+}
+
+#[test]
+fn msc4143_fallback_skips_forbidden_focus() {
+    let raw = json!({"org.matrix.msc4143.rtc_foci":[
+        {"type":"livekit","livekit_service_url":"https://call.element.io/"},
+        {"type":"livekit","livekit_service_url":"https://meet.example.org/matrix-rtc/"}
+    ]});
+    assert_eq!(
+        parse_well_known_meet_config(&raw.to_string())
+            .unwrap()
+            .base_url,
+        "https://meet.example.org"
+    );
+}
+
+#[test]
+fn explicit_config_wins_over_fallback() {
+    let mut raw = json!({"org.hagency.meet":{"base_url":"https://org.example"},
+        "org.matrix.msc4143.rtc_foci":[{"type":"livekit","livekit_service_url":"https://fallback.example"}]});
+    assert_eq!(
+        parse_well_known_meet_config(&raw.to_string())
+            .unwrap()
+            .base_url,
+        "https://org.example"
+    );
+    raw[WELL_KNOWN_MEET_KEY]["base_url"] = json!("https://call.element.io");
+    assert!(parse_well_known_meet_config(&raw.to_string()).is_none());
+}
+
+#[test]
+fn discovery_rejects_unsafe_endpoints() {
+    for (key, value) in [
+        ("base_url", "https://CALL.ELEMENT.IO./"),
+        ("base_url", "http://meet.example.org"),
+        ("api_url", "https://sub.call.element.io/api"),
+        ("ws_url", "wss://call.element.io/ws"),
+        ("join_url_template", "https://call.element.io/j/{code}"),
+        ("api_url", "https://user@meet.example.org"),
+        ("ws_url", "ws://meet.example.org/ws"),
+        ("base_url", "javascript:alert(1)"),
+        ("base_url", "https:example.org"),
+    ] {
+        let mut raw = json!({"base_url":"https://meet.example.org"});
+        raw[key] = json!(value);
+        assert!(
+            parse_well_known_meet_config(&json!({WELL_KNOWN_MEET_KEY:raw}).to_string()).is_none(),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn malformed_discovery_is_ignored() {
+    for raw in ["", "[]", "{}", "{", r#"{"org.hagency.meet":false}"#] {
+        assert!(parse_well_known_meet_config(raw).is_none());
+    }
+}
+
+#[test]
+fn matrix_invite_round_trip_omits_plaintext_passcode() {
+    let invite = MatrixMeetingInviteContent::from_meeting(&meeting()).unwrap();
+    let raw = serde_json::to_string(&invite).unwrap();
+    assert!(!raw.contains("001234"));
+    assert!(!invite.body.contains(TOKEN));
+    assert_eq!(
+        MatrixMeetingInviteContent::parse(&raw),
+        Some(invite.clone())
+    );
+    let event = json!({"type":MATRIX_MEETING_INVITE_EVENT, "content":invite});
+    assert_eq!(
+        MatrixMeetingInviteContent::parse(&event.to_string()),
+        Some(invite)
+    );
+}
+
+#[test]
+fn matrix_invite_rejects_mismatched_links() {
+    let mut invite = MatrixMeetingInviteContent::from_meeting(&meeting()).unwrap();
+    for link in [
+        "https://example.org/j/123456782",
+        "https://example.org/j/839204518?pwd=wrong",
+        "https://call.element.io/j/839204518",
+    ] {
+        invite.join_url = link.into();
+        assert!(
+            MatrixMeetingInviteContent::parse(&serde_json::to_string(&invite).unwrap()).is_none()
+        );
+    }
+}
+
+#[test]
+fn matrix_state_round_trip_rejects_wrong_event_or_code() {
+    let mut state = MatrixMeetingStateContent::from_meeting(&meeting()).unwrap();
+    state.participant_user_ids = vec!["@bob:example.org".into()];
+    state.duration_secs = Some(42);
+    let mut event = json!({"type":MATRIX_MEETING_STATE_EVENT,"content":state});
+    assert_eq!(
+        MatrixMeetingStateContent::parse(&event.to_string()),
+        Some(state)
+    );
+    event["type"] = json!(MATRIX_MEETING_INVITE_EVENT);
+    assert!(MatrixMeetingStateContent::parse(&event.to_string()).is_none());
+    event["content"]["meeting_code"] = json!("839204517");
+    assert!(MatrixMeetingStateContent::parse(&event["content"].to_string()).is_none());
+}
+
+#[test]
+fn ignores_labeled_timestamps_and_extracts_the_real_meeting() {
+    for label in ["Timestamp:", "ts=", "时间戳：", "Phone:"] {
+        let raw = format!("{label} 839204518\nMeeting ID: 123-456-782");
+        assert_eq!(
+            parse_invite_from_text(&raw).meeting_code.unwrap().digits(),
+            "123456782"
+        );
+    }
+}
+
+#[test]
+fn conflicting_plain_codes_do_not_share_passcodes() {
+    let parsed = parse_invite_from_text("会议号：839-204-518\n会议号：123-456-782 密码：000123");
+    assert_eq!(parsed.meeting_code, Some(code()));
+    assert_eq!(parsed.passcode, None);
+}
