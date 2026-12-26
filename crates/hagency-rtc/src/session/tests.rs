@@ -115,8 +115,20 @@ async fn udp_loopback(drop_fragment: bool) {
     );
 }
 
-#[tokio::test]
-async fn waiting_room_heartbeat_admission_and_chat() {
+type TestSocket = WebSocketStream<TcpStream>;
+
+async fn read_command(ws: &mut TestSocket) -> Client {
+    let msg = ws.next().await.unwrap().unwrap();
+    serde_json::from_str(msg.to_text().unwrap()).unwrap()
+}
+
+async fn send_event(ws: &mut TestSocket, event: &Server) {
+    ws.send(Message::Text(serde_json::to_string(event).unwrap().into()))
+        .await
+        .unwrap();
+}
+
+async fn admitted_session() -> (RtcSessionController, TestSocket) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let join = JoinMeetingOutcome::Waiting {
         wait_id: "bob".into(),
@@ -126,62 +138,62 @@ async fn waiting_room_heartbeat_admission_and_chat() {
     };
     let session =
         RtcSessionController::start(join, Arc::new(MediaBridge::default()), None).unwrap();
+    let accept = |ticket: &'static str| async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        assert_eq!(
+            read_command(&mut ws).await,
+            Client::Auth {
+                session_ticket: ticket.into()
+            }
+        );
+        ws
+    };
+    let mut wait = accept("wait").await;
+    send_event(&mut wait, &Server::Pong { ts_ms: 1 }).await;
+    send_event(
+        &mut wait,
+        &Server::WaitingRoomDecision {
+            admitted: true,
+            session_ticket: Some("admitted".into()),
+        },
+    )
+    .await;
+    let mut ws = accept("admitted").await;
+    let welcome = serde_json::json!({
+        "type":"welcome","self_peer_id":"bob","ice_servers":[],
+        "meeting":{
+            "meeting_id":"1","meeting_code":"123456782","formatted_code":"123-456-782","title":"Test","host_display_name":"host",
+            "status":"live","guest_join_policy":"passcode_direct","locked":false,"guest_screen_share_allowed":true,"has_passcode":false,
+            "join_url":"https://example.test","deep_link_url":"hagency://meet/123456782","participant_count":1
+        },
+        "participants":[{"peer_id":"bob","display_name":"Bob","role":"guest","audio_muted":true,"video_muted":true,"screen_sharing":false,"hand_raised":false,"speaking_level":0.0}]
+    });
+    ws.send(Message::Text(welcome.to_string().into()))
+        .await
+        .unwrap();
+    assert!(
+        matches!(read_command(&mut ws).await, Client::SdpOffer {sdp} if sdp.contains("a=candidate:"))
+    );
+    (session, ws)
+}
+
+#[tokio::test]
+async fn waiting_room_heartbeat_admission_and_chat() {
     let server = async {
-        for ticket in ["wait", "admitted"] {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-            let msg = ws.next().await.unwrap().unwrap();
-            assert_eq!(
-                serde_json::from_str::<Client>(msg.to_text().unwrap()).unwrap(),
-                Client::Auth {
-                    session_ticket: ticket.into()
-                }
-            );
-            if ticket == "wait" {
-                for event in [
-                    Server::Pong { ts_ms: 1 },
-                    Server::WaitingRoomDecision {
-                        admitted: true,
-                        session_ticket: Some("admitted".into()),
-                    },
-                ] {
-                    ws.send(Message::Text(serde_json::to_string(&event).unwrap().into()))
-                        .await
-                        .unwrap();
-                }
-                continue;
-            }
-            let welcome = serde_json::json!({
-                "type":"welcome","self_peer_id":"bob","ice_servers":[],
-                "meeting":{
-                    "meeting_id":"1","meeting_code":"123456782","formatted_code":"123-456-782","title":"Test","host_display_name":"host",
-                    "status":"live","guest_join_policy":"passcode_direct","locked":false,"guest_screen_share_allowed":true,"has_passcode":false,
-                    "join_url":"https://example.test","deep_link_url":"hagency://meet/123456782","participant_count":1
-                },
-                "participants":[{"peer_id":"bob","display_name":"Bob","role":"guest","audio_muted":true,"video_muted":true,"screen_sharing":false,"hand_raised":false,"speaking_level":0.0}]
-            });
-            ws.send(Message::Text(welcome.to_string().into()))
-                .await
-                .unwrap();
-            let msg = ws.next().await.unwrap().unwrap();
-            assert!(
-                matches!(serde_json::from_str::<Client>(msg.to_text().unwrap()).unwrap(),Client::SdpOffer{sdp} if sdp.contains("a=candidate:"))
-            );
-            for event in [
-                Server::ChatBroadcast {
-                    sender_peer_id: "bob".into(),
-                    sender_name: "Bob".into(),
-                    text: "Hello".into(),
-                    sent_at_ms: 1,
-                },
-                Server::MeetingEnded {
-                    reason: "ended".into(),
-                },
-            ] {
-                ws.send(Message::Text(serde_json::to_string(&event).unwrap().into()))
-                    .await
-                    .unwrap();
-            }
+        let (session, mut ws) = admitted_session().await;
+        for event in [
+            Server::ChatBroadcast {
+                sender_peer_id: "bob".into(),
+                sender_name: "Bob".into(),
+                text: "Hello".into(),
+                sent_at_ms: 1,
+            },
+            Server::MeetingEnded {
+                reason: "ended".into(),
+            },
+        ] {
+            send_event(&mut ws, &event).await;
         }
         let mut received = Vec::new();
         loop {
@@ -203,6 +215,87 @@ async fn waiting_room_heartbeat_admission_and_chat() {
             matches!(&received[..],[Event::WaitingForHost{..},Event::Connected{..},Event::ParticipantsChanged(_),Event::ChatReceived{text,..},Event::Disconnected{reason}] if text=="Hello" && reason=="ended"),
             "{received:?}"
         );
+    };
+    timeout(Duration::from_secs(5), server).await.unwrap();
+}
+
+#[tokio::test]
+async fn screen_takeover_and_recording_signals() {
+    let server = async {
+        let (session, mut ws) = admitted_session().await;
+        session.request_screen_share().unwrap();
+        assert_eq!(read_command(&mut ws).await, Client::RequestScreenShare);
+        let result = Server::ScreenShareRequestResult {
+            request_id: "outgoing".into(),
+            approved: true,
+            reason: None,
+        };
+        let media = |id: &str, screen_sharing| Server::PeerMediaUpdated {
+            peer_id: id.into(),
+            audio_muted: true,
+            video_muted: false,
+            screen_sharing,
+            hand_raised: false,
+            speaking_level: 0.,
+        };
+        let request = Server::ScreenShareRequested {
+            request_id: "incoming".into(),
+            requester_peer_id: "alice".into(),
+            requester_name: "Alice".into(),
+        };
+        for msg in [
+            &result,
+            &media("alice", false),
+            &media("bob", true),
+            &request,
+        ] {
+            send_event(&mut ws, msg).await;
+        }
+        let next = || async {
+            loop {
+                if let Some(signal) = session.pop_signal() {
+                    return signal;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        assert_eq!(next().await, result);
+        assert_eq!(next().await, media("bob", true));
+        assert_eq!(next().await, request);
+        session
+            .respond_screen_share_request("incoming".into(), true)
+            .unwrap();
+        assert_eq!(
+            read_command(&mut ws).await,
+            Client::RespondScreenShareRequest {
+                request_id: "incoming".into(),
+                approved: true,
+            }
+        );
+        send_event(&mut ws, &media("bob", false)).await;
+        assert_eq!(next().await, media("bob", false));
+        let mut sharing = Vec::new();
+        while let Some(event) = session.pop_event() {
+            if let Event::ParticipantsChanged(peers) = event {
+                sharing.push(peers[0].screen_sharing);
+            }
+        }
+        assert_eq!(sharing, [false, true, false]);
+
+        for recording in [true, false] {
+            session.set_recording_state(recording).unwrap();
+            assert_eq!(
+                read_command(&mut ws).await,
+                Client::SetRecordingState { recording }
+            );
+            let update = Server::RecordingStateChanged {
+                recording_active: recording,
+                by_peer_id: recording.then(|| "bob".into()),
+                by_name: recording.then(|| "Bob".into()),
+            };
+            send_event(&mut ws, &update).await;
+            assert_eq!(next().await, update);
+        }
     };
     timeout(Duration::from_secs(5), server).await.unwrap();
 }

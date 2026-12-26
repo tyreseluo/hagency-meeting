@@ -84,10 +84,30 @@ impl RtcSessionController {
     pub fn send(&self, msg: Client) -> std::result::Result<(), String> {
         self.commands.try_send(msg).map_err(|e| e.to_string())
     }
+    /// Request the active presenter's permission. Read the result with `pop_signal`.
+    pub fn request_screen_share(&self) -> std::result::Result<(), String> {
+        self.send(Client::RequestScreenShare)
+    }
+    pub fn respond_screen_share_request(
+        &self,
+        request_id: String,
+        approved: bool,
+    ) -> std::result::Result<(), String> {
+        self.send(Client::RespondScreenShareRequest {
+            request_id,
+            approved,
+        })
+    }
+    /// Announce a change in recording state. Capture is managed by the host app.
+    pub fn set_recording_state(&self, recording: bool) -> std::result::Result<(), String> {
+        self.send(Client::SetRecordingState { recording })
+    }
     pub fn pop_event(&self) -> Option<Event> {
         self.ui.events.pop()
     }
-    /// Waiting guests, host commands, errors and other protocol notifications.
+    /// Screen share requests and results, recording changes, and host notifications.
+    /// PeerMediaUpdated is forwarded only for the local participant so capture
+    /// can stop promptly when the server revokes sharing.
     pub fn pop_signal(&self) -> Option<Server> {
         self.ui.signals.pop()
     }
@@ -335,23 +355,27 @@ impl Roster {
                 ui.emit(Event::ParticipantsChanged(peers.clone()));
             }
             Server::PeerMediaUpdated {
-                peer_id,
+                ref peer_id,
                 audio_muted,
                 video_muted,
                 screen_sharing,
                 hand_raised,
                 speaking_level,
             } => {
-                if peer_id == *own {
-                    engine.enabled = [!audio_muted, !video_muted, screen_sharing]
+                let local = peer_id == own;
+                if local {
+                    engine.enabled = [!audio_muted, !video_muted, screen_sharing];
                 }
-                if let Some(p) = peers.iter_mut().find(|p| p.peer_id == peer_id) {
+                if let Some(p) = peers.iter_mut().find(|p| &p.peer_id == peer_id) {
                     p.audio_muted = audio_muted;
                     p.video_muted = video_muted;
                     p.screen_sharing = screen_sharing;
                     p.hand_raised = hand_raised;
                     p.speaking_level = speaking_level;
                     ui.emit(Event::ParticipantsChanged(peers.clone()));
+                }
+                if local {
+                    ui.signals.force_push(msg);
                 }
             }
             Server::MeetingEnded { reason } => {
@@ -361,8 +385,15 @@ impl Roster {
                 return Err(reason.into());
             }
             Server::Error { message, .. } if own.is_empty() => return Err(message.into()),
-            other => {
-                ui.signals.force_push(other);
+            Server::ScreenShareRequested { .. }
+            | Server::ScreenShareRequestResult { .. }
+            | Server::RecordingStateChanged { .. }
+            | Server::WaitingGuestArrived { .. }
+            | Server::WaitingRoomDecision { .. }
+            | Server::HostControlApplied { .. }
+            | Server::Error { .. }
+            | Server::Pong { .. } => {
+                ui.signals.force_push(msg);
             }
         }
         Ok(())

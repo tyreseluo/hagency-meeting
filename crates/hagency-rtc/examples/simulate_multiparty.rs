@@ -15,7 +15,7 @@ use scene::PEOPLE;
 use std::{env, sync::Arc, time::Duration};
 use tokio::time::{interval, sleep, Instant, MissedTickBehavior};
 
-const USAGE: &str = "simulate_multiparty --code 123-456-782 [--url BASE_URL] [--pin 123456] [--pwd TOKEN] [--count 1..8] [--duration-secs 1800] [--share-screen | --no-share-screen]";
+const USAGE: &str = "simulate_multiparty --code 123-456-782 [--url BASE_URL] [--pin 123456] [--pwd TOKEN] [--count 1..8] [--duration-secs 1800] [--share-screen | --no-share-screen] [--decline-takeover]";
 
 struct Options {
     url: String,
@@ -25,6 +25,7 @@ struct Options {
     count: usize,
     duration: Duration,
     presenter: Option<usize>,
+    decline_takeover: bool,
 }
 impl Options {
     fn parse(mut args: impl Iterator<Item = String>) -> Result<Self, String> {
@@ -33,7 +34,12 @@ impl Options {
         let (mut code, mut pin, mut pwd) = (None, None, None);
         let (mut count, mut secs) = (3, 1800);
         let mut share = None;
+        let mut decline_takeover = false;
         while let Some(flag) = args.next() {
+            if flag == "--decline-takeover" {
+                decline_takeover = true;
+                continue;
+            }
             if matches!(flag.as_str(), "--share-screen" | "--no-share-screen") {
                 if share.replace(flag == "--share-screen").is_some() {
                     return Err("choose only one screen sharing flag".into());
@@ -76,11 +82,18 @@ impl Options {
             pwd,
             count,
             duration: Duration::from_secs(secs),
+            decline_takeover,
             presenter: share
                 .unwrap_or(count >= 2)
                 .then_some(usize::from(count >= 2)),
         })
     }
+}
+
+struct PendingTakeover {
+    request_id: String,
+    requester_name: String,
+    deadline: Instant,
 }
 
 struct Guest {
@@ -91,6 +104,9 @@ struct Guest {
     speaking: bool,
     presenter: bool,
     sharing: bool,
+    yielded: bool,
+    decline_takeover: bool,
+    pending: Option<PendingTakeover>,
 }
 fn media_state(speaking: bool, sharing: bool) -> Client {
     Client::UpdateMediaState {
@@ -123,12 +139,18 @@ impl Guest {
             speaking: false,
             presenter: opts.presenter == Some(index),
             sharing: false,
+            yielded: false,
+            decline_takeover: opts.decline_takeover,
+            pending: None,
         })
     }
 
     fn set_sharing(&mut self, allowed: bool) -> Result<(), String> {
-        self.sharing = self.presenter && allowed;
-        if self.presenter {
+        self.sharing = self.presenter && allowed && !self.yielded;
+        if !self.sharing {
+            self.pending = None;
+        }
+        if self.presenter && !self.yielded {
             let state = if allowed {
                 "sharing dashboard"
             } else {
@@ -137,6 +159,28 @@ impl Guest {
             println!("{} {state}", PEOPLE[self.index].name);
         }
         self.rtc.send(media_state(self.speaking, self.sharing))
+    }
+
+    fn respond_if_due(&mut self, now: Instant) -> Result<(), String> {
+        let Some(request) = self.pending.take_if(|r| now >= r.deadline) else {
+            return Ok(());
+        };
+        let approved = !self.decline_takeover;
+        self.rtc
+            .respond_screen_share_request(request.request_id, approved)?;
+        if approved {
+            self.yielded = true;
+            self.set_sharing(false)?;
+            let requester_name = request.requester_name;
+            self.rtc.send(Client::ChatMessage {
+                text: format!("好的，已让出屏幕共享给 {requester_name}。"),
+            })?;
+            println!(
+                "{} yielded screen share to {requester_name}",
+                PEOPLE[self.index].name
+            );
+        }
+        Ok(())
     }
 
     fn tick(&mut self, turn: Option<u64>) -> Result<bool, String> {
@@ -163,10 +207,36 @@ impl Guest {
                     println!("Meeting ended ({reason})");
                     return Ok(false);
                 }
+                Server::ScreenShareRequested {
+                    request_id,
+                    requester_name,
+                    ..
+                } if self.sharing => {
+                    // Keep the original deadline on retransmission.
+                    if let Some(current) = &self.pending {
+                        if current.request_id != request_id {
+                            self.rtc.respond_screen_share_request(request_id, false)?;
+                        }
+                    } else {
+                        self.pending = Some(PendingTakeover {
+                            request_id,
+                            requester_name,
+                            deadline: Instant::now() + Duration::from_millis(900),
+                        });
+                    }
+                }
+                // The controller forwards only our own media updates here.
+                Server::PeerMediaUpdated {
+                    screen_sharing: false,
+                    ..
+                } => {
+                    self.sharing = false;
+                    self.pending = None;
+                }
                 Server::HostControlApplied {
                     command: HostControlCommand::SetGuestScreenShare { allowed },
                     ..
-                } if self.presenter => self.set_sharing(allowed)?,
+                } if self.presenter && !self.yielded => self.set_sharing(allowed)?,
                 Server::Error { code, .. } => eprintln!("{} signaling error {code}", person.name),
                 _ => {}
             }
@@ -177,6 +247,7 @@ impl Guest {
         if !self.connected {
             return Ok(true);
         }
+        self.respond_if_due(Instant::now())?;
         if self.speaking != turn.is_some() {
             self.speaking = turn.is_some();
             self.bridge.audio.clear_mic();
@@ -329,6 +400,16 @@ mod tests {
         }
         assert!(parse("").is_err());
     }
+    #[test]
+    fn takeover_policy_is_opt_out() {
+        let parse = |s: &str| Options::parse(s.split_whitespace().map(str::to_owned)).unwrap();
+        assert!(!parse("--code 891142937 --pin 001234").decline_takeover);
+        let opts = parse("--decline-takeover --code 891142937 --pin 001234 --count 2");
+        assert!(opts.decline_takeover);
+        assert_eq!(opts.presenter, Some(1));
+        assert_eq!(opts.pin.as_deref(), Some("001234"));
+    }
+
     #[test]
     fn one_voice_at_a_time() {
         for n in 0..1600 {
