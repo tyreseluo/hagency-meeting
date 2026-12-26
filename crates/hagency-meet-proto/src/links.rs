@@ -1,5 +1,5 @@
 use crate::{MeetingCode, MeetingInfo};
-use url::Url;
+use url::{Host, Url};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MeetDeepLink {
@@ -14,8 +14,25 @@ pub(crate) fn valid_token(token: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
+pub(crate) enum Endpoint {
+    Web,
+    Signaling,
+    Native,
+}
+
+// Check the parsed host without relying on DNS or textual IP prefixes.
+fn allows_cleartext(host: Host<&str>) -> bool {
+    match host {
+        Host::Domain(name) => name == "localhost",
+        Host::Ipv4(ip) => {
+            ip.is_loopback() || ip.is_private() || matches!(ip.octets(), [100, 64..=127, ..])
+        }
+        Host::Ipv6(ip) => ip.is_loopback(),
+    }
+}
+
 /// Only allow absolute endpoints without credentials, fragments or legacy call hosts.
-pub(crate) fn endpoint(raw: &str, scheme: &str) -> Option<Url> {
+pub(crate) fn endpoint(raw: &str, kind: Endpoint) -> Option<Url> {
     if raw.contains(['\\', '#'])
         || raw.contains(char::is_whitespace)
         || raw.contains(char::is_control)
@@ -24,12 +41,18 @@ pub(crate) fn endpoint(raw: &str, scheme: &str) -> Option<Url> {
     }
     let (prefix, rest) = raw.split_once("://")?;
     let authority = rest.split(['/', '?']).next()?;
-    if !prefix.eq_ignore_ascii_case(scheme) || authority.is_empty() || authority.contains('@') {
+    if authority.is_empty() || authority.contains('@') {
         return None;
     }
     let url = Url::parse(raw).ok()?;
+    match (kind, url.scheme()) {
+        (Endpoint::Web, "https") | (Endpoint::Signaling, "wss") => {}
+        (Endpoint::Web, "http") | (Endpoint::Signaling, "ws") if allows_cleartext(url.host()?) => {}
+        (Endpoint::Native, "hagency" | "org.hagency.hagency" | "rinx") => {}
+        _ => return None,
+    }
     let host = url.host_str()?.trim_end_matches('.');
-    if url.scheme() != scheme
+    if !prefix.eq_ignore_ascii_case(url.scheme())
         || !url.username().is_empty()
         || url.password().is_some()
         || host.is_empty()
@@ -42,7 +65,9 @@ pub(crate) fn endpoint(raw: &str, scheme: &str) -> Option<Url> {
 }
 
 fn parse_link(url: &Url, digits: &str) -> Option<MeetDeepLink> {
-    if digits.len() != 9 {
+    if digits.len() != 9
+        && !(digits.len() == 11 && digits.as_bytes()[3] == b'-' && digits.as_bytes()[7] == b'-')
+    {
         return None;
     }
     let meeting_code = MeetingCode::parse(digits).ok()?;
@@ -63,7 +88,7 @@ fn parse_link(url: &Url, digits: &str) -> Option<MeetDeepLink> {
 
 /// Parse a native routing target. The server still has to authenticate the token.
 pub fn parse_meet_deep_link(raw: &str) -> Option<MeetDeepLink> {
-    let url = endpoint(raw, "hagency")?;
+    let url = endpoint(raw, Endpoint::Native)?;
     if !url.host_str()?.eq_ignore_ascii_case("meet") || url.port().is_some() {
         return None;
     }
@@ -76,7 +101,7 @@ pub fn parse_meet_deep_link(raw: &str) -> Option<MeetDeepLink> {
 }
 
 pub(crate) fn parse_web_link(raw: &str) -> Option<MeetDeepLink> {
-    let url = endpoint(raw, "https")?;
+    let url = endpoint(raw, Endpoint::Web)?;
     let (_, digits) = url.path().rsplit_once("/j/")?;
     parse_link(&url, digits)
 }

@@ -593,3 +593,174 @@ fn conflicting_plain_codes_do_not_share_passcodes() {
     assert_eq!(parsed.meeting_code, Some(code()));
     assert_eq!(parsed.passcode, None);
 }
+
+#[test]
+fn cleartext_local_links_round_trip_in_invites_and_matrix() {
+    for host in [
+        "localhost",
+        "127.0.0.1",
+        "[::1]",
+        "192.168.2.188",
+        "100.111.75.16",
+    ] {
+        let mut info = meeting();
+        let url = format!("http://{host}:8090/j/{CODE}?pwd={TOKEN}");
+        info.join_url = url.clone();
+        let text = format_invite_text(&info, InviteLocale::ZhCn);
+        assert!(text.contains(&url), "{host}");
+        let parsed = parse_invite_from_text(&text);
+        assert_eq!(parsed.join_url.as_ref(), Some(&url));
+        assert_eq!(parsed.meeting_code, Some(code()));
+        assert_eq!(parsed.pwd_token, info.pwd_token);
+        let invite = MatrixMeetingInviteContent::from_meeting(&info).unwrap();
+        assert_eq!(invite.join_url, url);
+        assert_eq!(
+            MatrixMeetingInviteContent::parse(&serde_json::to_string(&invite).unwrap()),
+            Some(invite)
+        );
+    }
+}
+
+#[test]
+fn discovery_derives_local_ws_at_allowed_range_boundaries() {
+    for host in [
+        "localhost",
+        "127.0.0.1",
+        "127.255.255.255",
+        "[::1]",
+        "10.0.0.0",
+        "10.255.255.255",
+        "172.16.0.0",
+        "172.31.255.255",
+        "192.168.0.0",
+        "192.168.2.188",
+        "192.168.255.255",
+        "100.64.0.0",
+        "100.111.75.16",
+        "100.127.255.255",
+    ] {
+        let base = format!("http://{host}:8090");
+        let raw = json!({WELL_KNOWN_MEET_KEY: {"base_url":base}});
+        let config = parse_well_known_meet_config(&raw.to_string()).unwrap();
+        assert_eq!(config.api_url, format!("{base}/api/v1"));
+        assert_eq!(config.ws_url, format!("ws://{host}:8090/api/v1/ws"));
+        assert_eq!(config.join_url_template, format!("{base}/j/{{code}}"));
+        let explicit = json!({WELL_KNOWN_MEET_KEY: config});
+        assert_eq!(
+            parse_well_known_meet_config(&explicit.to_string()),
+            Some(config)
+        );
+    }
+}
+
+#[test]
+fn https_on_a_private_host_still_uses_wss() {
+    let raw = json!({WELL_KNOWN_MEET_KEY: {"base_url":"https://192.168.2.188:8090"}});
+    let config = parse_well_known_meet_config(&raw.to_string()).unwrap();
+    assert_eq!(config.ws_url, "wss://192.168.2.188:8090/api/v1/ws");
+}
+
+#[test]
+fn rejects_cleartext_outside_allowed_ranges_and_lookalike_domains() {
+    for host in [
+        "evil.example.com",
+        "localhost.evil.example.com",
+        "192.168.2.188.evil.example.com",
+        "127.0.0.1@evil.example.com",
+        "evil.example.com@127.0.0.1",
+        "8.8.8.8",
+        "0.0.0.0",
+        "[::]",
+        "[::ffff:127.0.0.1]",
+        "[fd00::1]",
+        "172.15.255.255",
+        "172.32.0.0",
+        "192.169.0.0",
+        "100.63.255.255",
+        "100.128.0.0",
+        "169.254.169.254",
+    ] {
+        let url = format!("http://{host}:8090/j/{CODE}?pwd={TOKEN}");
+        assert_eq!(
+            parse_invite_from_text(&url),
+            ParsedInviteClipboard::default(),
+            "{url}"
+        );
+        let mut invite = MatrixMeetingInviteContent::from_meeting(&meeting()).unwrap();
+        invite.join_url = url;
+        assert!(
+            MatrixMeetingInviteContent::parse(&serde_json::to_string(&invite).unwrap()).is_none()
+        );
+        let raw = json!({WELL_KNOWN_MEET_KEY: {"base_url":format!("http://{host}:8090")}});
+        assert!(
+            parse_well_known_meet_config(&raw.to_string()).is_none(),
+            "{host}"
+        );
+    }
+}
+
+#[test]
+fn local_base_does_not_authorize_public_cleartext_overrides() {
+    for (key, value) in [
+        ("api_url", "http://evil.example.com/api/v1"),
+        ("ws_url", "ws://evil.example.com/api/v1/ws"),
+        ("ws_url", "ws://100.128.0.0:8090/api/v1/ws"),
+        ("join_url_template", "http://evil.example.com/j/{code}"),
+    ] {
+        let mut fields = json!({"base_url":"http://192.168.2.188:8090"});
+        fields[key] = json!(value);
+        assert!(
+            parse_well_known_meet_config(&json!({WELL_KNOWN_MEET_KEY: fields}).to_string())
+                .is_none(),
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn canonical_and_legacy_deep_links_accept_hyphenated_codes() {
+    for scheme in ["hagency", "org.hagency.hagency", "rinx"] {
+        for path in [CODE, "839-204-518"] {
+            let url = format!("{scheme}://meet/{path}?pwd={TOKEN}");
+            let link = parse_meet_deep_link(&url).unwrap();
+            assert_eq!(link.meeting_code, code());
+            assert_eq!(link.pwd_token.as_deref(), Some(TOKEN));
+            let parsed = parse_invite_from_text(&url);
+            assert_eq!(parsed.meeting_code, Some(code()));
+            assert_eq!(parsed.pwd_token, link.pwd_token);
+        }
+    }
+}
+
+#[test]
+fn hyphenated_web_links_preserve_original_url_and_normalize_code() {
+    for base in ["https://meet.hagency.org", "http://100.111.75.16:8090"] {
+        let url = format!("{base}/j/839-204-518?pwd={TOKEN}");
+        let parsed = parse_invite_from_text(&url);
+        assert_eq!(parsed.meeting_code, Some(code()));
+        assert_eq!(parsed.pwd_token.as_deref(), Some(TOKEN));
+        assert_eq!(parsed.join_url.as_ref(), Some(&url));
+        let mut info = meeting();
+        info.join_url = url.clone();
+        let card = MatrixMeetingInviteContent::from_meeting(&info).unwrap();
+        assert_eq!(card.join_url, url);
+        assert_eq!(card.meeting_code, CODE);
+    }
+}
+
+#[test]
+fn url_paths_reject_spaces_bad_grouping_and_wrong_checksum() {
+    for path in [
+        "839 204 518",
+        "839%20204%20518",
+        "839-204 518",
+        "83-9204-518",
+        "839-204-517",
+    ] {
+        assert!(parse_meet_deep_link(&format!("rinx://meet/{path}")).is_none());
+        assert!(
+            crate::links::parse_web_link(&format!("https://meet.hagency.org/j/{path}")).is_none()
+        );
+    }
+    assert!(parse_meet_deep_link("other://meet/839-204-518").is_none());
+}

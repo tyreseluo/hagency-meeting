@@ -1,5 +1,5 @@
 use crate::{
-    links::{endpoint, invite_links, parse_web_link, valid_token},
+    links::{endpoint, invite_links, parse_web_link, valid_token, Endpoint},
     MatrixMeetingInviteContent, MatrixMeetingStateContent, MeetingCode, MeetingInfo,
     WellKnownMeetConfig, MATRIX_MEETING_INVITE_EVENT, MATRIX_MEETING_STATE_EVENT,
     WELL_KNOWN_MEET_KEY,
@@ -32,7 +32,7 @@ pub fn parse_well_known_meet_config(json: &str) -> Option<WellKnownMeetConfig> {
 
 fn config_from_base(base: &str, config: &Value) -> Option<WellKnownMeetConfig> {
     let base = base.trim_end_matches('/');
-    let mut parsed = endpoint(base, "https")?;
+    let mut parsed = endpoint(base, Endpoint::Web)?;
     if parsed.query().is_some() {
         return None;
     }
@@ -45,16 +45,21 @@ fn config_from_base(base: &str, config: &Value) -> Option<WellKnownMeetConfig> {
         None => Some(default),
     };
     let api_url = field("api_url", format!("{base}/api/v1"))?;
-    parsed.set_scheme("wss").ok()?;
+    let ws_scheme = if parsed.scheme() == "http" {
+        "ws"
+    } else {
+        "wss"
+    };
+    parsed.set_scheme(ws_scheme).ok()?;
     let ws_url = field(
         "ws_url",
         format!("{}/api/v1/ws", parsed.as_str().trim_end_matches('/')),
     )?;
     let join_url_template = field("join_url_template", format!("{base}/j/{{code}}"))?;
-    endpoint(&api_url, "https")?;
-    endpoint(&ws_url, "wss")?;
+    endpoint(&api_url, Endpoint::Web)?;
+    endpoint(&ws_url, Endpoint::Signaling)?;
     let prefix = join_url_template.strip_suffix("/j/{code}")?;
-    if prefix.contains(['{', '}']) || endpoint(prefix, "https")?.query().is_some() {
+    if prefix.contains(['{', '}']) || endpoint(prefix, Endpoint::Web)?.query().is_some() {
         return None;
     }
     Some(WellKnownMeetConfig {
