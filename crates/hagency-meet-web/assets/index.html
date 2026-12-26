@@ -1,13 +1,108 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
-  <title>Hagency Meet</title>
-  <link rel="stylesheet" href="/assets/styles.css" />
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b1220">
+<meta name="referrer" content="no-referrer">
+<title>Hagency Meet</title>
+<link rel="stylesheet" href="/assets/styles.css">
+<script defer src="/assets/app.js"></script>
 </head>
 <body>
-  <div id="app">Hagency Meet</div>
-  <script src="/assets/app.js" defer></script>
+<header>
+  <a id="brand" href="/" aria-label="Hagency Meet">
+    <svg viewBox="0 0 36 36" fill="#14b8a6"><rect width="36" height="36" rx="11"/><path fill="#071c28" d="M8 9h6v7l8-4v-3h6v18h-6v-9l-8 4v5H8z"/></svg>
+    <span>Hagency <b>Meet</b></span>
+  </a>
+  <span id="room"></span>
+  <button id="view" hidden></button>
+  <button id="lang"></button>
+</header>
+<div id="banner" hidden>
+  <span data-t="Have Hagency?|已安装 Hagency 客户端？"></span>
+  <a id="deep" data-t="Open in app ↗|打开客户端参会 ↗"></a>
+</div>
+<main>
+  <form class="card center" id="entry" hidden>
+    <div class="symbol" data-icon="video"></div>
+    <h1 data-t="Join Hagency Meeting|加入 Hagency 会议"></h1>
+    <label for="code" data-t="9-digit meeting ID|请输入九位会议号"></label>
+    <input id="code" inputmode="numeric" placeholder="000-000-000" required autocomplete="off">
+    <div id="hint" aria-live="polite"></div>
+    <button class="primary" id="next" data-t="Continue|下一步" disabled></button>
+  </form>
+
+  <section id="lobby" hidden>
+    <div>
+      <div class="tile" id="preview">
+        <span class="avatar"></span>
+        <video autoplay muted playsinline webkit-playsinline></video>
+        <button id="switch" data-icon="flip" data-t="Flip camera|翻转镜头"></button>
+        <div id="meter"><div></div></div>
+      </div>
+      <div id="devices">
+        <div>
+          <select id="video" aria-label="Camera"></select>
+          <label><input type="checkbox" id="videoOff"><span data-t="Join without video|入会时关闭视频"></span></label>
+        </div>
+        <div>
+          <select id="audio" aria-label="Microphone"></select>
+          <label><input type="checkbox" id="audioOff"><span data-t="Join muted|入会时静音"></span></label>
+        </div>
+      </div>
+      <div id="deviceInfo" role="status"></div>
+    </div>
+    <form class="card" id="join">
+      <a class="number" href="/" id="number"></a>
+      <h1 id="title"></h1>
+      <p id="meta" aria-live="polite"></p>
+      <label for="name" data-t="Your name|昵称"></label>
+      <input id="name" required maxlength="48" autocomplete="nickname">
+      <div id="password">
+        <label for="pin" data-t="6-digit passcode|六位会议密码"></label>
+        <input id="pin" type="password" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="off" required>
+      </div>
+      <p id="badge" data-t="✓ Passcode included in invitation|已通过邀请链接免密验证" hidden></p>
+      <p id="error" role="alert"></p>
+      <button id="refresh" type="button" hidden data-t="Refresh meeting info|刷新会议信息"></button>
+      <button class="primary" id="enter" data-t="Join meeting|加入会议"></button>
+    </form>
+  </section>
+
+  <section id="notice" class="card center" hidden>
+    <div class="symbol" data-icon="video"></div>
+    <h1 id="status" role="status"></h1>
+    <p id="subject"></p>
+    <button id="back"></button>
+    <a href="/" data-t="Another meeting|加入其他会议"></a>
+  </section>
+
+  <section id="stage" hidden>
+    <div id="tiles"></div>
+    <aside hidden>
+      <div><strong id="heading"></strong><button id="close" data-icon="close" data-t="Close|关闭"></button></div>
+      <div id="roster"></div>
+      <div id="messages" role="log"></div>
+      <form id="compose">
+        <input id="message" maxlength="1000" autocomplete="off" required>
+        <button class="primary" data-icon="send" data-t="Send|发送"></button>
+      </form>
+    </aside>
+  </section>
+</main>
+<button id="listen" hidden data-t="Tap to hear audio|点击播放声音"></button>
+<div id="toast" role="status"></div>
+<nav hidden>
+  <button id="mic"></button>
+  <button id="cam"></button>
+  <button id="flip" data-icon="flip" data-t="Flip|翻转"></button>
+  <button id="share"></button>
+  <button id="hand"></button>
+  <button id="people" data-icon="people" data-t="People|成员"></button>
+  <button id="chat" data-icon="chat" data-t="Chat|聊天"></button>
+  <button id="invite" data-icon="link" data-t="Invite|邀请"></button>
+  <button id="leave" data-icon="leave" data-t="Leave|离开"></button>
+</nav>
 </body>
 </html>

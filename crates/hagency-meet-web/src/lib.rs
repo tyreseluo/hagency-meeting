@@ -3,3 +3,111 @@
 pub const INDEX_HTML: &str = include_str!("../assets/index.html");
 pub const STYLES_CSS: &str = include_str!("../assets/styles.css");
 pub const APP_JS: &str = include_str!("../assets/app.js");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{collections::HashSet, io::ErrorKind, process::Command};
+
+    #[test]
+    fn embedded_bundle_fits_without_compression() {
+        let bytes = INDEX_HTML.len() + STYLES_CSS.len() + APP_JS.len();
+        assert!(bytes < 50 * 1024, "guest assets total {bytes} bytes");
+    }
+
+    #[test]
+    fn guest_routes_and_signals() {
+        for marker in [
+            "/api/v1/meetings/",
+            "preview",
+            "join-guest",
+            "pwd_token",
+            "hagency://meet/",
+            "waiting_room_decision",
+            "wait_ticket",
+            "session_ticket",
+            "welcome",
+            "sdp_offer",
+            "sdp_answer",
+            "ice_candidate",
+            "update_media_state",
+            "peer_joined",
+            "peer_left",
+            "peer_media_updated",
+            "chat_message",
+            "chat_broadcast",
+            "raise_hand",
+            "host_control_applied",
+            "meeting_ended",
+            "RTCPeerConnection",
+            "getDisplayMedia",
+            "facingMode",
+        ] {
+            assert!(APP_JS.contains(marker), "missing {marker}");
+        }
+        for marker in [
+            "/assets/styles.css",
+            "/assets/app.js",
+            "viewport-fit=cover",
+            " playsinline",
+            " webkit-playsinline",
+        ] {
+            assert!(INDEX_HTML.contains(marker), "missing {marker}");
+        }
+        for edge in ["top", "bottom", "left", "right"] {
+            assert!(STYLES_CSS.contains(&format!("env(safe-area-inset-{edge})")));
+        }
+    }
+
+    #[test]
+    fn balanced_markup_and_unique_control_ids() {
+        let mut stack = vec![];
+        let mut ids = HashSet::new();
+        for fragment in INDEX_HTML.split('<').skip(1) {
+            let (tag, _) = fragment.split_once('>').expect("unclosed HTML tag");
+            let name = tag.split_whitespace().next().unwrap();
+            if let Some(close) = name.strip_prefix('/') {
+                assert_eq!(stack.pop(), Some(close), "mismatched closing tag {tag}");
+            } else if !matches!(name, "!doctype" | "meta" | "link" | "input") && !tag.ends_with('/')
+            {
+                stack.push(name);
+            }
+            if let Some((_, attr)) = tag.split_once(" id=\"") {
+                let (id, _) = attr.split_once('"').unwrap();
+                assert!(ids.insert(id), "duplicate id {id}");
+            }
+        }
+        assert!(stack.is_empty(), "unclosed tags {stack:?}");
+        for fragment in APP_JS.split("$('").skip(1) {
+            let (id, _) = fragment.split_once('\'').unwrap();
+            assert!(ids.contains(id), "missing HTML control {id}");
+        }
+        let mut depth = 0;
+        for c in STYLES_CSS.chars() {
+            match c {
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                _ => continue,
+            }
+            assert!(depth >= 0, "unexpected closing CSS brace");
+        }
+        assert_eq!(depth, 0, "unclosed CSS block");
+    }
+
+    #[test]
+    fn javascript_syntax_when_node_is_available() {
+        let output = Command::new("node")
+            .args(["--check", "assets/app.js"])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output();
+        match output {
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => panic!("cannot start Node: {e}"),
+            Ok(out) => assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        }
+    }
+}
