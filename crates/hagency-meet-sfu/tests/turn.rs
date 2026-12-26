@@ -229,3 +229,37 @@ async fn allocate_permission_send_indication_and_channel_data() {
         Some(relay)
     );
 }
+
+#[tokio::test]
+async fn multi_ip_turn_uses_the_bound_control_port_and_probed_interface() {
+    let engine = SfuEngine::bind(SfuConfig {
+        advertised_ips: vec!["127.0.0.1".parse().unwrap(), "::1".parse().unwrap()],
+        udp_mux_port: 0,
+        ice_tcp_port: 0,
+        stun_turn_port: 0,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let cfg = engine.config();
+    assert_ne!(cfg.stun_turn_port, 0);
+    let ice = generate_turn_credentials(cfg, "guest", 300);
+    assert_eq!(ice.urls.len(), 4);
+    for &ip in &cfg.advertised_ips {
+        let addr = SocketAddr::new(ip, cfg.stun_turn_port);
+        assert!(ice.urls.contains(&format!("stun:{addr}")));
+        assert!(ice.urls.contains(&format!("turn:{addr}?transport=udp")));
+        let socket = UdpSocket::bind((ip, 0)).await.unwrap();
+        socket.connect(addr).await.unwrap();
+        let request = Message::builder_request(BINDING, MessageWriteVec::new()).finish();
+        let reply = exchange(&socket, &request).await;
+        let msg = Message::from_bytes(&reply).unwrap();
+        assert_eq!(
+            msg.attribute::<XorMappedAddress>()
+                .unwrap()
+                .addr(msg.transaction_id()),
+            socket.local_addr().unwrap()
+        );
+        let _ = Auth::challenge(&socket, cfg, 300).await;
+    }
+}
