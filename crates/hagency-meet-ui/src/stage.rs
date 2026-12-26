@@ -1,8 +1,11 @@
+mod members;
 use crate::{
     board::MeetBoard, common::*, video::tile, FrameError, MeetUiAction, ScreenShareSource,
     VideoTexture,
 };
-use hagency_meet_proto::{HostControlCommand as Command, MeetingInfo, ParticipantSummary};
+use hagency_meet_proto::{
+    HostControlCommand as Command, MeetingInfo, ParticipantRole, ParticipantSummary,
+};
 use hagency_rtc::{AudioOutputRoute, DecodedVideoFrame};
 use makepad_widgets::*;
 use std::{
@@ -13,20 +16,20 @@ use std::{
 script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
-    let Key = StageButton{width: Fill height: 36 padding: 0}
-    let Caption = Label{padding: 0 draw_text +: {color: #xE2E8F0 text_style +: {font_size: 11}}}
+    let Key = StageButton{width: Fill height: 36 padding: 0 draw_text +: {text_style +: {font_size: 9.5}}}
+    let Caption = Label{padding: 0 draw_text +: {color: #xEDF2FA text_style +: {font_size: 11}}}
     let EndButton = MeetDanger{
         width: 84 height: 40 padding: 0
         draw_text +: {text_style: theme.font_bold{font_size: 11.5}}
-        draw_bg +: {color: #xDC2626 color_default: #xDC2626 color_hover: #xEF4444 color_down: #xB91C1C color_focus: #xB91C1C border_radius: 11}
+        draw_bg +: {color: #xC43245 color_default: #xC43245 color_hover: #xD93D52 color_down: #xA3182C color_focus: #xA3182C border_radius: 3.0}
     }
     mod.widgets.MeetingStageViewBase = #(MeetingStageView::register_widget(vm))
     mod.widgets.MeetingStageView = set_type_default() do mod.widgets.MeetingStageViewBase {
         width: Fill height: Fill flow: Down padding: 12 spacing: 10 show_bg: true
-        draw_bg +: {pixel: fn(){return #x0B1120}}
+        draw_bg +: {pixel: fn(){return #x101722}}
         header := RoundedView{
             width: Fill height: 44 padding: Inset{left: 14 right: 14} align: Align{y: 0.5} spacing: 8
-            draw_bg +: {color: #x131C2EE6 border_radius: 12}
+            draw_bg +: {color: #x1B2636 border_radius: 5.0}
             info := View{
                 width: Fill height: Fit spacing: 10 align: Align{y: 0.5}
                 title_group := View{width: Fit height: Fit align: Align{y: 0.5} spacing: 8
@@ -44,14 +47,14 @@ script_mod! {
                             }
                         }
                     }
-                    subject := MeetTitle{width: Fit text: "会议" draw_text +: {color: #xF8FAFC text_style +: {font_size: 14}}}
+                    subject := MeetTitle{width: Fit text: "会议" draw_text +: {color: #xEDF2FA text_style +: {font_size: 14}}}
                 }
                 metadata := View{width: Fit height: Fit spacing: 10 align: Align{y: 0.5}
                     StagePill {
                         code := Caption{text: "连接中" draw_text +: {color: #x94A3B8}}
                     }
                     StagePill {
-                        RoundedView{width: 7 height: 7 draw_bg +: {color: #x10B981 border_radius: 4}}
+                        RoundedView{width: 7 height: 7 draw_bg +: {color: #x10B981 border_radius: 2.0}}
                         clock := Caption{text: "00:00"}
                     }
                     copy := StageButton{height: 28 padding: Inset{left: 10 right: 10} text: "复制邀请"}
@@ -67,8 +70,8 @@ script_mod! {
         }
         share_banner := RoundedView{
             visible: false width: Fill height: 44 padding: Inset{left: 14 right: 8} align: Align{y: 0.5} spacing: 8
-            draw_bg +: {color: #x064E3B border_color: #x10B981 border_size: 1 border_radius: 12}
-            RoundedView{width: 8 height: 8 draw_bg +: {color: #x34D399 border_radius: 4}}
+            draw_bg +: {color: #x064E3B border_color: #x10B981 border_size: 1 border_radius: 5.0}
+            RoundedView{width: 8 height: 8 draw_bg +: {color: #x34D399 border_radius: 2.0}}
             sharing_label := Caption{width: Fill text: "您正在共享屏幕（参会成员均可实时查看）"}
             stop_share_banner_btn := EndButton{height: 30 text: "停止共享"}
         }
@@ -88,41 +91,41 @@ script_mod! {
             }
             drawer := MeetPanel{
                 visible: false height: Fill width: 308 padding: 14
-                draw_bg +: {color: #x141E30 border_color: #x29384E}
+                draw_bg +: {color: #x1B2636 border_color: #x334257}
                 View{height: Fit align: Align{y: 0.5}
-                    panel_title := MeetTitle{text: "参会成员与会控" draw_text +: {color: #xF1F5F9 text_style +: {font_size: 13}}}
+                    panel_title := MeetTitle{text: "参会成员 (0)" draw_text +: {color: #xEDF2FA text_style +: {font_size: 13}}}
                     close_panel := StageButton{text: "收起"}
                 }
                 members_panel := View{
                     width: Fill height: Fill flow: Down spacing: 6
+                    member_search := StageInput{empty_text: "搜索参会成员..."}
+                    roster := ScrollYView{
+                        width: Fill height: Fill flow: Down spacing: 6
+                        waiting_section := View{visible: false height: Fit flow: Down spacing: 4
+                            View{height: Fit align: Align{y: 0.5}
+                                waiting_title := StageNote{text: "等候室 (0)"}
+                                admit_all := StageButton{text: "全部准入" draw_text +: {color: #x72D3DF}}
+                            }
+                            waiting_list := View{height: Fit flow: Down spacing: 4}
+                        }
+                        people := View{height: Fit flow: Down spacing: 4}
+                        no_matches := StageNote{visible: false text: "未找到匹配的参会成员"}
+                    }
                     host_controls := View{height: Fit spacing: 4 visible: false
                         mute_all := Key{text: "全员静音"}
                         lock := Key{text: "锁定会议"}
-                    }
-                    ScrollYView{
-                        width: Fill height: Fill flow: Down spacing: 6
-                        waiting_title := StageNote{text: "等候室" visible: false}
-                        waiting_list := View{height: Fit flow: Down spacing: 4}
-                        StageNote{text: "参会成员"}
-                        people := View{height: Fit flow: Down spacing: 4}
+                        guest_share := Key{width: 100 text: "允许访客共享"}
                     }
                 }
                 chat_panel := View{
                     visible: false width: Fill height: Fill flow: Down spacing: 8
-                    messages_scroll := ScrollYView{width: Fill height: Fill
+                    messages_scroll := ScrollYView{width: Fill height: Fill flow: Down
+                        chat_empty := StageNote{text: "暂无聊天消息，发送消息与参会者交流"}
                         messages := View{width: Fill height: Fit spacing: 8 flow: Down}
                     }
                     View{height: Fit spacing: 4
-                        draft := MeetInput{empty_text: "发送消息"
-                            draw_text +: {color: #xF1F5F9 color_hover: #fff color_focus: #fff color_down: #fff color_empty: #x94A3B8 color_empty_focus: #x94A3B8}
-                            draw_bg +: {pixel: fn(){
-                                let g = Sdf2d.viewport(self.pos*self.rect_size)
-                                g.box(0.5,0.5,self.rect_size.x-1.,self.rect_size.y-1.,10.)
-                                g.fill_keep(#x1E293B) g.stroke(#x334155.mix(#x10B981,self.focus),1.)
-                                return g.result
-                            }}
-                        }
-                        send := MeetPrimary{text: "发送"}
+                        draft := StageInput{empty_text: "发送消息"}
+                        send := StagePrimary{height: 36 text: "发送"}
                     }
                 }
                 sources_panel := View{visible: false width: Fill height: Fill flow: Down spacing: 10
@@ -132,7 +135,7 @@ script_mod! {
                         windows_title := StageNote{text: "应用窗口"}
                         windows := View{height: Fit flow: Down spacing: 6}
                     }
-                    start_share := MeetPrimary{width: Fill height: 42 text: "开始共享"}
+                    start_share := StagePrimary{width: Fill height: 42 text: "开始共享"}
                 }
                 leave_panel := View{visible: false height: Fit flow: Down spacing: 10
                     end_all := MeetDanger{width: Fill text: "结束全员会议"}
@@ -143,17 +146,24 @@ script_mod! {
         footer := View{width: Fill height: Fit align: Center
             dock := RoundedView{
                 width: Fit height: 64 align: Center padding: Inset{left: 14 right: 14 top: 6 bottom: 6} spacing: 6
-                draw_bg +: {color: #x151F32F2 border_color: #x29384E border_size: 1 border_radius: 18}
+                draw_bg +: {color: #x1B2636F2 border_color: #x334257 border_size: 1 border_radius: 5.0}
                 media := View{width: Fit height: 50 spacing: 6 align: Center
                     mute := StageToolBtn{text: "解除静音" draw_bg +: {off_state: 1.}}
                     camera := StageToolBtn{text: "开启视频" draw_bg +: {kind: 1. off_state: 1.}}
                     share := StageToolBtn{text: "共享屏幕" draw_bg +: {kind: 2.}}
+                    hand := StageToolBtn{text: "举手" draw_bg +: {kind: 6.}}
                 }
                 divider := StageRule{}
                 session := View{width: Fit height: 50 spacing: 6 align: Center
                     invite := StageToolBtn{text: "邀请" draw_bg +: {kind: 3.}}
-                    members := StageToolBtn{text: "成员(0)" draw_bg +: {kind: 4.}}
-                    chat := StageToolBtn{text: "聊天" draw_bg +: {kind: 5.}}
+                    View{width: Fit height: 50 flow: Overlay align: Align{x: 1.}
+                        members := StageToolBtn{text: "成员(0)" draw_bg +: {kind: 4.}}
+                        waiting_dot := StageIndicator{draw_bg +: {color: #xFBBF24}}
+                    }
+                    View{width: Fit height: 50 flow: Overlay align: Align{x: 1.}
+                        chat := StageToolBtn{text: "聊天" draw_bg +: {kind: 5.}}
+                        unread_dot := StageIndicator{}
+                    }
                     StageRule{}
                     leave := EndButton{text: "离开"}
                 }
@@ -189,6 +199,9 @@ struct Stage {
     local_peer: Option<String>,
     host: bool,
     locked: bool,
+    guest_share_allowed: bool,
+    hand_raised: bool,
+    search: String,
     microphone: bool,
     camera: bool,
     sharing: bool,
@@ -204,6 +217,8 @@ struct Stage {
     selected_source: Option<String>,
     narrow_dock: Option<bool>,
     rows: Vec<(WidgetRef, Command, Command)>,
+    member_views: HashMap<String, WidgetRef>,
+    waiting_views: HashMap<String, WidgetRef>,
     start: Option<Instant>,
     elapsed: u64,
     timer: Timer,
@@ -224,6 +239,9 @@ impl Default for Stage {
             local_peer: Default::default(),
             host: Default::default(),
             locked: Default::default(),
+            guest_share_allowed: false,
+            hand_raised: false,
+            search: String::new(),
             microphone: Default::default(),
             camera: Default::default(),
             sharing: Default::default(),
@@ -239,6 +257,8 @@ impl Default for Stage {
             selected_source: Default::default(),
             narrow_dock: Default::default(),
             rows: Default::default(),
+            member_views: HashMap::new(),
+            waiting_views: HashMap::new(),
             start: Default::default(),
             elapsed: Default::default(),
             timer: Default::default(),
@@ -279,6 +299,10 @@ impl MeetingStageView {
                 };
                 replace_rows(cx, self.view(cx, ids!(messages)), vec![]);
                 self.widget(cx, ids!(draft)).set_text(cx, "");
+                self.widget(cx, ids!(member_search)).set_text(cx, "");
+                self.widget(cx, ids!(unread_dot)).set_visible(cx, false);
+                self.widget(cx, ids!(chat_empty)).set_visible(cx, true);
+                self.set_hand_raised(cx, false);
                 self.show_drawer(cx, Drawer::Closed);
                 self.set_participants(cx, vec![]);
                 self.set_host(cx, false);
@@ -289,6 +313,7 @@ impl MeetingStageView {
         }
         self.widget(cx, ids!(subject)).set_text(cx, &meeting.title);
         self.set_locked(cx, meeting.locked);
+        self.set_guest_screen_share_allowed(cx, meeting.guest_screen_share_allowed);
         self.state.meeting = Some(meeting);
         self.set_security(cx, self.state.security);
     }
@@ -319,7 +344,20 @@ impl MeetingStageView {
     }
     pub fn set_local_peer(&mut self, cx: &mut Cx, peer_id: &str) {
         self.state.local_peer = Some(peer_id.into());
-        self.refresh_members(cx);
+        self.sync_local_hand(cx);
+    }
+    fn sync_local_hand(&mut self, cx: &mut Cx) {
+        let raised = self
+            .state
+            .participants
+            .iter()
+            .find(|p| Some(&p.peer_id) == self.state.local_peer.as_ref())
+            .map(|p| p.hand_raised);
+        if let Some(raised) = raised.filter(|raised| *raised != self.state.hand_raised) {
+            self.set_hand_raised(cx, raised);
+        } else {
+            self.refresh_members(cx);
+        }
     }
     pub fn set_host(&mut self, cx: &mut Cx, host: bool) {
         self.state.host = host;
@@ -333,14 +371,39 @@ impl MeetingStageView {
     }
     pub fn set_locked(&mut self, cx: &mut Cx, locked: bool) {
         self.state.locked = locked;
-        self.widget(cx, ids!(lock)).set_text(
+        self.widget(cx, ids!(lock))
+            .set_text(cx, if locked { "已锁定" } else { "锁定会议" });
+    }
+    pub fn set_guest_screen_share_allowed(&mut self, cx: &mut Cx, allowed: bool) {
+        self.state.guest_share_allowed = allowed;
+        self.widget(cx, ids!(guest_share)).set_text(
             cx,
-            if locked {
-                "解锁会议"
+            if allowed {
+                "禁止访客共享"
             } else {
-                "锁定会议"
+                "允许访客共享"
             },
         );
+    }
+    pub fn set_hand_raised(&mut self, cx: &mut Cx, raised: bool) {
+        self.state.hand_raised = raised;
+        self.widget(cx, ids!(hand))
+            .set_text(cx, if raised { "手放下" } else { "举手" });
+        if let Some(mut button) = self.button(cx, ids!(hand)).borrow_mut() {
+            button
+                .draw_bg
+                .set_dyn_instance(cx, id!(off_state), &[if raised { 1. } else { 0. }]);
+        }
+        if let Some(peer) = self
+            .state
+            .participants
+            .iter_mut()
+            .find(|p| Some(&p.peer_id) == self.state.local_peer.as_ref())
+        {
+            peer.hand_raised = raised;
+        }
+        self.refresh_members(cx);
+        self.redraw(cx);
     }
     pub fn set_media(&mut self, cx: &mut Cx, microphone: bool, camera: bool, sharing: bool) {
         self.state.microphone = microphone;
@@ -374,7 +437,7 @@ impl MeetingStageView {
         self.widget(cx, ids!(share)).set_text(
             cx,
             if sharing {
-                "结束共享"
+                "停止共享"
             } else {
                 "共享屏幕"
             },
@@ -472,8 +535,10 @@ impl MeetingStageView {
         );
     }
     pub fn set_waiting(&mut self, cx: &mut Cx, waiting: Vec<(String, String)>) {
-        self.state.waiting = waiting;
-        self.refresh_members(cx);
+        if self.state.waiting != waiting {
+            self.state.waiting = waiting;
+            self.refresh_members(cx);
+        }
     }
     pub fn set_participants(&mut self, cx: &mut Cx, peers: Vec<ParticipantSummary>) {
         let previous = &self.state.participants;
@@ -481,7 +546,7 @@ impl MeetingStageView {
             || previous
                 .iter()
                 .zip(&peers)
-                .any(|(a, b)| a.peer_id != b.peer_id || a.display_name != b.display_name);
+                .any(|(a, b)| members::row_changed(a, b));
         let announced = peers.iter().find(|p| p.screen_sharing);
         let old = self.presenter().map(|p| p.peer_id.clone());
         if let Some(active) = announced {
@@ -514,9 +579,7 @@ impl MeetingStageView {
         });
         self.state.participants = peers;
         if changed {
-            self.widget(cx, ids!(members))
-                .set_text(cx, &format!("成员({})", self.state.participants.len()));
-            self.refresh_members(cx);
+            self.sync_local_hand(cx);
         }
         self.redraw(cx);
     }
@@ -652,14 +715,32 @@ impl MeetingStageView {
         slots
     }
     pub fn push_chat(&mut self, cx: &mut Cx, sender: &str, text: &str) {
+        // The current RTC event supplies a name only. Avoid attributing an
+        // ambiguous name to the local user when two peers share a nickname.
+        let mut senders = self
+            .state
+            .participants
+            .iter()
+            .filter(|p| p.display_name == sender);
+        let local = senders
+            .next()
+            .is_some_and(|p| self.state.local_peer.as_ref() == Some(&p.peer_id))
+            && senders.next().is_none();
+        self.widget(cx, ids!(chat_empty)).set_visible(cx, false);
+        if self.state.drawer != Drawer::Chat {
+            self.widget(cx, ids!(unread_dot)).set_visible(cx, true);
+        }
         let chat = &mut self.state.messages;
         if chat.len() == 200 {
             chat.pop_front();
         }
-        let bubble = cx.with_vm(|vm| {
+        let mut bubble = cx.with_vm(|vm| {
             let value = script_eval!(vm,{use mod.widgets.* StageBubble{}});
             WidgetRef::script_from_value(vm, value)
         });
+        if local {
+            script_apply_eval!(cx, bubble, {draw_bg +: {color: #x163B44}});
+        }
         bubble.widget(cx, ids!(author)).set_text(cx, sender);
         bubble.widget(cx, ids!(body)).set_text(cx, text);
         chat.push_back(bubble);
@@ -668,68 +749,6 @@ impl MeetingStageView {
         self.view(cx, ids!(messages_scroll))
             .set_scroll_pos(cx, dvec2(0., 1e7));
         self.redraw(cx);
-    }
-    fn refresh_members(&mut self, cx: &mut Cx) {
-        self.state.rows.clear();
-        if self.state.drawer != Drawer::Members {
-            return;
-        }
-        let mut people = vec![];
-        let mut waiting = vec![];
-        for (is_waiting, peer, name) in self
-            .state
-            .waiting
-            .iter()
-            .filter(|_| self.state.host)
-            .map(|(id, name)| (true, id, name))
-            .chain(
-                self.state
-                    .participants
-                    .iter()
-                    .map(|p| (false, &p.peer_id, &p.display_name)),
-            )
-        {
-            let row = cx.with_vm(|vm| {
-                let value = script_eval!(vm,{use mod.widgets.* MeetControlRow{}});
-                WidgetRef::script_from_value(vm, value)
-            });
-            row.widget(cx, ids!(person)).set_text(cx, name);
-            if is_waiting {
-                row.widget(cx, ids!(first)).set_text(cx, "准入");
-                row.widget(cx, ids!(second)).set_text(cx, "拒绝");
-                self.state.rows.push((
-                    row.clone(),
-                    Command::AdmitWaiting {
-                        wait_id: peer.clone(),
-                    },
-                    Command::RejectWaiting {
-                        wait_id: peer.clone(),
-                    },
-                ));
-                waiting.push(row);
-            } else {
-                if self.state.host && self.state.local_peer.as_ref() != Some(peer) {
-                    self.state.rows.push((
-                        row.clone(),
-                        Command::MutePeer {
-                            peer_id: peer.clone(),
-                        },
-                        Command::KickPeer {
-                            peer_id: peer.clone(),
-                            ban_rejoin: false,
-                        },
-                    ));
-                } else {
-                    row.widget(cx, ids!(first)).set_visible(cx, false);
-                    row.widget(cx, ids!(second)).set_visible(cx, false);
-                }
-                people.push(row);
-            }
-        }
-        self.widget(cx, ids!(waiting_title))
-            .set_visible(cx, !waiting.is_empty());
-        replace_rows(cx, self.view(cx, ids!(waiting_list)), waiting);
-        replace_rows(cx, self.view(cx, ids!(people)), people);
     }
     fn show_drawer(&mut self, cx: &mut Cx, drawer: Drawer) {
         if self.state.drawer == Drawer::Sources {
@@ -744,6 +763,9 @@ impl MeetingStageView {
             drawer
         };
         self.state.drawer = drawer;
+        if drawer == Drawer::Chat {
+            self.widget(cx, ids!(unread_dot)).set_visible(cx, false);
+        }
         self.widget(cx, ids!(drawer))
             .set_visible(cx, drawer != Drawer::Closed);
         self.widget(cx, ids!(members_panel))
@@ -757,7 +779,7 @@ impl MeetingStageView {
         self.widget(cx, ids!(panel_title)).set_text(
             cx,
             match drawer {
-                Drawer::Members => "参会成员与会控",
+                Drawer::Members => "参会成员 (0)",
                 Drawer::Chat => "会中聊天",
                 Drawer::Sources => "选择要共享的内容",
                 _ => "结束或离开会议",
@@ -839,6 +861,9 @@ impl MeetingStageView {
                     }
                 }
             }
+        } else if clicked(id!(hand)) {
+            self.set_hand_raised(cx, !self.state.hand_raised);
+            cx.action(MeetUiAction::SetHandRaised(self.state.hand_raised));
         } else if clicked(id!(members)) {
             self.show_drawer(cx, Drawer::Members);
         } else if clicked(id!(chat)) {
@@ -881,29 +906,8 @@ impl MeetingStageView {
                 cx.action(MeetUiAction::SendChat(text.trim().to_owned()));
                 draft.set_text(cx, "");
             }
-        } else if self.state.drawer == Drawer::Members && self.state.host {
-            let command = if clicked(id!(mute_all)) {
-                Some(Command::MuteAll {
-                    allow_self_unmute: true,
-                })
-            } else if clicked(id!(lock)) {
-                Some(Command::SetLocked {
-                    locked: !self.state.locked,
-                })
-            } else {
-                self.state.rows.iter().find_map(|(row, first, second)| {
-                    if row.button(cx, ids!(first)).clicked(a) {
-                        Some(first.clone())
-                    } else if row.button(cx, ids!(second)).clicked(a) {
-                        Some(second.clone())
-                    } else {
-                        None
-                    }
-                })
-            };
-            if let Some(cmd) = command {
-                cx.action(MeetUiAction::HostControl(cmd));
-            }
+        } else if self.state.drawer == Drawer::Members {
+            self.member_actions(cx, a);
         }
     }
 
@@ -922,7 +926,7 @@ impl MeetingStageView {
         self.state.compact = compact;
         self.widget(cx, ids!(route)).set_visible(cx, MOBILE);
         self.widget(cx, ids!(flip)).set_visible(cx, self.state.flip);
-        let narrow = w < 600.;
+        let narrow = w < 680.;
         let tight = w < 365.;
         self.widget(cx, ids!(copy))
             .set_text(cx, if tight { "复制" } else { "复制邀请" });
@@ -991,7 +995,7 @@ impl MeetingStageView {
                 let side = if tight { 6. } else { 12. };
                 script_apply_eval!(cx,b,{padding: mod.turtle.Inset{left: #(side) right: #(side)}});
             }
-            for id in [id!(invite), id!(members), id!(chat)] {
+            for id in [id!(invite), id!(members), id!(chat), id!(hand)] {
                 let mut b = self.widget(cx, &[id]);
                 script_apply_eval!(cx,b,{width: #(width)});
             }

@@ -13,11 +13,11 @@ script_mod! {
             pixel: fn(){
                 let size = self.rect_size
                 let g = Sdf2d.viewport(self.pos * size)
-                g.box(0.5,0.5,size.x-1.,size.y-1.,18.)
-                g.fill_keep(#fff.mix(#xECFDF5,self.hover))
-                g.stroke(#xCBD5E1.mix(#x0D9488,self.hover),1.)
+                g.box(0.5,0.5,size.x-1.,size.y-1.,3.)
+                g.fill_keep(#xE3EAF3.mix(#xD7E0EC,self.hover))
+                g.stroke(#xC9D3E0.mix(#x09616F,self.hover),1.)
                 let x = size.x*0.5-29.
-                let ink = #x0F766E
+                let ink = #x09616F
                 if self.kind < 0.5 {
                     g.box(x-3.,10.,6.,10.,3.) g.stroke(ink,1.5)
                     g.move_to(x-6.,17.) g.line_to(x-5.,21.) g.line_to(x,23.) g.line_to(x+5.,21.) g.line_to(x+6.,17.) g.stroke(ink,1.5)
@@ -37,13 +37,13 @@ script_mod! {
     mod.widgets.PreJoinLobbyViewBase = #(PreJoinLobbyView::register_widget(vm))
     mod.widgets.PreJoinLobbyView = set_type_default() do mod.widgets.PreJoinLobbyViewBase {
         width: Fill height: Fill show_bg: true
-        draw_bg +: {pixel: fn(){return #xF1F5F9}}
+        draw_bg +: {pixel: fn(){return #xEEF2F7}}
         viewport := ScrollYView{width: Fill height: Fill flow: Down align: Align{x: 0.5}
             columns := View{
                 width: Fill height: Fit spacing: 32
                 studio := View{
                     width: Fill height: Fit flow: Down spacing: 16
-                    preview := MeetTile{draw_bg +: {corner: 18.}}
+                    preview := MeetTile{draw_bg +: {corner: 4.}}
                     View{height: Fit spacing: 14 align: Align{y: 0.5}
                         MeetNote{width: Fit text: "麦克风音量"}
                         meter := View {
@@ -53,7 +53,7 @@ script_mod! {
                                 pixel: fn() {
                                     let sdf = Sdf2d.viewport(self.pos * self.rect_size)
                                     sdf.box(0.,0.,self.rect_size.x,self.rect_size.y,4.)
-                                    sdf.fill(#x0F766E30.mix(#x10b981,step(self.pos.x,self.level)))
+                                    sdf.fill(#x09616F30.mix(#x10B981,step(self.pos.x,self.level)))
                                     return sdf.result
                                 }
                             }
@@ -67,9 +67,9 @@ script_mod! {
                 }
                 form := MeetPanel {
                     width: 340 padding: 22 spacing: 12
-                    draw_bg +: {border_radius: 18}
-                    heading := MeetTitle {text: "入会准备" draw_text +: {text_style +: {font_size: 17}}}
-                    meeting_code_badge := MeetNote {text: "" visible: false draw_text +: {color: #x0F766E}}
+                    draw_bg +: {border_radius: 4.0}
+                    heading := MeetTitle {max_lines: 2 flow: Flow.Right{wrap: true} text: "入会准备" draw_text +: {text_style +: {font_size: 17}}}
+                    meeting_code_badge := MeetNote {text: "" visible: false draw_text +: {color: #x09616F}}
                     View{height: Fit flow: Down spacing: 6
                         MeetNote{text: "参会昵称"}
                         display_name := MeetInput {empty_text: "输入您的参会昵称"}
@@ -78,7 +78,7 @@ script_mod! {
                         MeetNote{text: "入会密码"}
                         passcode := MeetInput {is_password: true input_mode: mod.ime.InputMode.Numeric empty_text: "输入 6 位入会密码"}
                     }
-                    SolidView{width: Fill height: 1 draw_bg +: {color: #xE2E8F0}}
+                    SolidView{width: Fill height: 1 draw_bg +: {color: #xDCE3EC}}
                     audio_on := MeetToggle{text: "入会时开启麦克风"}
                     video_on := MeetToggle{text: "入会时开启摄像头"}
                     View{height: Fit spacing: 10

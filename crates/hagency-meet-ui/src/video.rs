@@ -4,11 +4,55 @@ use makepad_widgets::*;
 
 script_mod! {
     use mod.prelude.widgets.*
+    mod.widgets.MeetAvatar = View {
+        width: 68 height: 68 align: Center show_bg: true
+        draw_bg +: {
+            hue_idx: instance(0.)
+            speaking: instance(0.)
+            pixel: fn(){
+                let g = Sdf2d.viewport(self.pos*self.rect_size)
+                let mut hue = #x356CB0
+                if self.hue_idx > 10.5 {hue = #x905587}
+                else if self.hue_idx > 9.5 {hue = #x287C97}
+                else if self.hue_idx > 8.5 {hue = #x677C32}
+                else if self.hue_idx > 7.5 {hue = #x926B28}
+                else if self.hue_idx > 6.5 {hue = #x515DA8}
+                else if self.hue_idx > 5.5 {hue = #x4A6B83}
+                else if self.hue_idx > 4.5 {hue = #xB74747}
+                else if self.hue_idx > 3.5 {hue = #xB55A30}
+                else if self.hue_idx > 2.5 {hue = #x257D75}
+                else if self.hue_idx > 1.5 {hue = #xAD4874}
+                else if self.hue_idx > 0.5 {hue = #x7556A8}
+                let r = self.rect_size.x*0.5
+                g.circle(r,r,r) g.fill(hue)
+                if self.speaking > 0.5 {
+                    g.circle(r,r,r-1.) g.stroke(#x10B981,2.)
+                }
+                return g.result
+            }
+        }
+        initial := Label {padding: 0 text: "我" draw_text +: {color: #fff text_style: theme.font_bold{font_size: 22}}}
+    }
+    mod.widgets.MeetHand = View {
+        width: 16 height: 16 show_bg: true visible: false
+        draw_bg +: {
+            pixel: fn(){
+                let g = Sdf2d.viewport(self.pos * self.rect_size)
+                g.move_to(5.,8.) g.line_to(5.,3.) g.line_to(7.,3.) g.line_to(7.,6.)
+                g.line_to(7.,1.) g.line_to(9.,1.) g.line_to(9.,6.)
+                g.line_to(9.,2.) g.line_to(11.,2.) g.line_to(11.,7.)
+                g.line_to(11.,4.) g.line_to(13.,4.) g.line_to(13.,11.)
+                g.line_to(11.,15.) g.line_to(6.,15.) g.line_to(1.,8.)
+                g.line_to(2.,7.) g.close_path() g.fill(#xFBBF24)
+                return g.result
+            }
+        }
+    }
     mod.widgets.MeetTile = View {
         width: Fill height: Fill flow: Overlay show_bg: true
         draw_bg +: {
             frame_tex: texture_2d(float)
-            corner: instance(14.0) aspect: instance(0.0)
+            corner: instance(4.0) aspect: instance(0.0)
             is_share: instance(0.0)
             level: instance(0.0)
             zoom: instance(1.0)
@@ -16,7 +60,7 @@ script_mod! {
             pixel: fn() {
                 let s = self.rect_size
                 let sdf = Sdf2d.viewport(self.pos * s)
-                let background = #x152033.mix(#x0F172A,self.pos.y)
+                let background = #x1B2636.mix(#x101722,self.pos.y)
                 let mut ink = background
                 if self.aspect > 0.0 {
                     let ratio = s.x / max(s.y,1.) / self.aspect
@@ -33,7 +77,7 @@ script_mod! {
                 let glow = smoothstep(0.0,0.05,self.level)
                 sdf.box(1.5,1.5,s.x-3.,s.y-3.,self.corner)
                 sdf.fill_keep(ink)
-                sdf.stroke(#x26354D.mix(#x10B981,glow),1.5+glow)
+                sdf.stroke(#x334257.mix(#x10B981,glow),1.5+glow)
                 sdf.box(4.,4.,s.x-8.,s.y-8.,self.corner-2.5)
                 sdf.stroke(vec4(0.06,0.73,0.51,glow*0.14),3.)
                 return sdf.result
@@ -41,49 +85,32 @@ script_mod! {
         }
         avatar := View {
             width: Fill height: Fill align: Center
-            medallion := View {
-                width: 68 height: 68 align: Center show_bg: true
-                draw_bg +: {
-                    hue_idx: instance(0.)
-                    pixel: fn(){
-                        let g = Sdf2d.viewport(self.pos*self.rect_size)
-                        let mut hue = #x0D9488
-                        if self.hue_idx > 4.5 {hue = #x059669}
-                        else if self.hue_idx > 3.5 {hue = #xE11D48}
-                        else if self.hue_idx > 2.5 {hue = #xD97706}
-                        else if self.hue_idx > 1.5 {hue = #x4F46E5}
-                        else if self.hue_idx > 0.5 {hue = #x2563EB}
-                        let r = self.rect_size.x*0.5
-                        g.circle(r,r,r) g.fill(hue)
-                        return g.result
-                    }
-                }
-                initial := Label {padding: 0 text: "我" draw_text +: {color: #fff text_style: theme.font_bold{font_size: 22}}}
-            }
+            medallion := mod.widgets.MeetAvatar{}
         }
         caption := View{
             width: Fill height: Fill align: Align{y: 1.0} padding: 9
             identity := RoundedView {
                 width: Fit height: Fit padding: Inset{left: 10 right: 10 top: 5 bottom: 5}
                 spacing: 6 align: Align{y: 0.5}
-                draw_bg +: {color: #x090E1AD9 border_radius: 8}
+                draw_bg +: {color: #x101722D9 border_radius: 3.0}
                 mic_dot := View{
                     width: 8 height: 8 show_bg: true
                     draw_bg +: {
                         muted: instance(0.)
                         pixel: fn(){
                             let g = Sdf2d.viewport(self.pos*self.rect_size)
-                            g.circle(4.,4.,4.) g.fill(#x10B981.mix(#xEF4444,self.muted))
+                            g.circle(4.,4.,4.) g.fill(#x10B981.mix(#xD93D52,self.muted))
                             return g.result
                         }
                     }
                 }
+                raised_hand := mod.widgets.MeetHand{}
                 monitor := View{width: 17 height: 16 visible: false show_bg: true
                     draw_bg +: {
                         pixel: fn(){
                             let g = Sdf2d.viewport(self.pos * self.rect_size)
-                            g.box(1.,1.,15.,10.,2.) g.stroke(#x5EEAD4,1.5)
-                            g.move_to(5.,14.) g.line_to(12.,14.) g.stroke(#x5EEAD4,1.5)
+                            g.box(1.,1.,15.,10.,2.) g.stroke(#x72D3DF,1.5)
+                            g.move_to(5.,14.) g.line_to(12.,14.) g.stroke(#x72D3DF,1.5)
                             return g.result
                         }
                     }
@@ -95,9 +122,9 @@ script_mod! {
 }
 
 pub(crate) fn hue_index(name: &str) -> f32 {
-    (name.bytes().fold(0u32, |hash, b| {
-        hash.wrapping_mul(16_777_619).wrapping_add(u32::from(b))
-    }) % 6) as f32
+    (name.trim().bytes().fold(2_166_136_261u32, |hash, b| {
+        (hash ^ u32::from(b)).wrapping_mul(16_777_619)
+    }) % 12) as f32
 }
 
 pub(crate) fn set_identity(cx: &Cx, v: &View, name: &str, muted: bool) {
@@ -283,6 +310,8 @@ pub(crate) fn tile(
     v.draw_bg.set_dyn_instance(cx, id!(aspect), &[aspect]);
     v.draw_bg
         .set_dyn_instance(cx, id!(is_share), &[if share { 1. } else { 0. }]);
+    v.widget(cx, ids!(raised_hand))
+        .set_visible(cx, who.is_some_and(|p| p.hand_raised));
     v.widget(cx, ids!(monitor)).set_visible(cx, share);
     v.widget(cx, ids!(mic_dot)).set_visible(cx, !share);
     v.draw_bg.set_dyn_instance(cx, id!(level), &[level]);
@@ -312,7 +341,12 @@ pub(crate) fn tile(
         };
         v.widget(cx, ids!(initial)).set_text(
             cx,
-            &p.display_name.chars().next().unwrap_or('?').to_string(),
+            &p.display_name
+                .trim()
+                .chars()
+                .next()
+                .unwrap_or('?')
+                .to_string(),
         );
         v.widget(cx, ids!(name)).set_text(cx, &caption);
     }

@@ -14,6 +14,12 @@ The host forwards Makepad events, including `Event::Actions`, to the widget tree
 
 Use the lobby's own `heading`, `display_name`, `passcode_group` and `passcode` widgets. Initialize the preview with `set_display_name` and the meeting badge with `set_meeting_code`. An empty code hides the badge. Read both input values from the lobby when handling `Join`.
 
+## Member controls and chat
+
+Handle `MeetUiAction::SetHandRaised(bool)` through the session and call `set_hand_raised` to confirm or revert the optimistic UI. The local roster entry also updates the hand button. Set the local peer ID to enable this synchronization. The stage reads the initial guest sharing policy from `MeetingInfo`. Apply policy changes through `set_guest_screen_share_allowed` after the server confirms them. Forward host controls including `RequestUnmute`, `AdmitAllWaiting`, and `SetGuestScreenShare` to the server.
+
+Pass the original sender display name to `push_chat`. Only a unique roster match to the local peer receives the local message tint. Unread messages are marked until the chat drawer opens.
+
 ## Screen sharing
 
 Call `MeetingStageView::set_screen_share_sources` with stable, unique source IDs. Refresh the list when a window or display disappears. A removed selection must be picked again.

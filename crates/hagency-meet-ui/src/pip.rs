@@ -8,16 +8,22 @@ script_mod! {
     use mod.widgets.*
     mod.widgets.MeetingMiniPipViewBase = #(MeetingMiniPipView::register_widget(vm))
     mod.widgets.MeetingMiniPipView = set_type_default() do mod.widgets.MeetingMiniPipViewBase {
-        width: Fill height: Fill flow: Down
-        speaker := MeetTile{}
+        width: Fill height: Fill flow: Down show_bg: true
+        draw_bg +: {pixel: fn(){
+            let g = Sdf2d.viewport(self.pos*self.rect_size)
+            g.box(0.5,0.5,self.rect_size.x-1.,self.rect_size.y-1.,5.)
+            g.fill_keep(#x101722) g.stroke(#x334257,1.)
+            return g.result
+        }}
+        speaker := MeetTile{draw_bg +: {corner: 5.}}
         controls := View{
             width: Fill height: Fit
             buttons := View{
                 width: Fill height: Fit
-                mute := MeetButton{width: Fill text: "静音" padding: 0}
+                mute := StageButton{height: 48 width: Fill text: "静音" padding: 0}
                 hangup := MeetDanger{width: Fill text: "挂断" padding: 0}
             }
-            restore := MeetPrimary{width: Fill text: "还原大窗" padding: 0}
+            restore := StagePrimary{width: Fill text: "还原大窗" padding: 0}
         }
     }
 }

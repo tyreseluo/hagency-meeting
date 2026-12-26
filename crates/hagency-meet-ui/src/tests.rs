@@ -228,6 +228,7 @@ fn stage_layout_safe_areas_gallery_and_drag_zoom() {
                 id!(mute),
                 id!(camera),
                 id!(share),
+                id!(hand),
                 id!(members),
                 id!(chat),
                 id!(leave),
@@ -804,6 +805,9 @@ fn pre_join_studio_centers_and_never_clips_desktop_actions() {
             .handle_event(&mut s.cx, &Event::Actions(a), &mut Scope::empty());
         assert_eq!(s.root.widget(&s.cx, ids!(name)).text(), "Tyrese");
         assert_eq!(s.root.widget(&s.cx, ids!(initial)).text(), "T");
+        s.root
+            .widget(&s.cx, ids!(heading))
+            .set_text(&mut s.cx, "Hagency 全六端原生视频会议实测室");
         for (w, h) in [(1120., 720.), (1180., 760.), (760., 620.), (390., 844.)] {
             s.draw(w, h);
             let preview = s.rect(id!(preview));
@@ -818,6 +822,12 @@ fn pre_join_studio_centers_and_never_clips_desktop_actions() {
             assert_eq!(enter.size.y, 42.);
             assert!(enter.pos.y + 42. <= h && cancel.pos.y + 42. <= h);
             if w >= 760. {
+                let heading = s.rect(id!(heading));
+                assert!(
+                    heading.size.y > 30.
+                        && heading.pos.y + heading.size.y <= s.rect(id!(meeting_code_badge)).pos.y,
+                    "{heading:?}"
+                );
                 assert!(form.pos.x >= preview.pos.x + preview.size.x && form.size.x == 340.);
                 assert!((columns.center().y - h * 0.5).abs() < 2.);
                 assert!(columns.pos.y > 0. && columns.pos.y + columns.size.y <= h);
@@ -878,13 +888,30 @@ fn stage_pills_and_dock_are_compact_and_centered() {
                         && mode.pos.x + mode.size.x <= mini.pos.x
                 );
                 assert_eq!(dock.size.y, 64.);
-                assert!(dock.size.x < 580.);
+                assert!(dock.size.x <= 650.);
+                let mut right = dock.pos.x;
+                for tool in [
+                    id!(mute),
+                    id!(camera),
+                    id!(share),
+                    id!(hand),
+                    id!(invite),
+                    id!(members),
+                    id!(chat),
+                    id!(leave),
+                ] {
+                    let rect = s.rect(tool);
+                    assert!(
+                        rect.pos.x >= right
+                            && rect.pos.y >= dock.pos.y
+                            && rect.pos.y + rect.size.y <= dock.pos.y + dock.size.y,
+                        "{tool} {rect:?} {dock:?}"
+                    );
+                    right = rect.pos.x + rect.size.x;
+                }
+                assert!(right <= dock.pos.x + dock.size.x);
             }
         }
-        let mut hues =
-            ["Alice", "Bob", "Sarah", "Tyrese"].map(|name| crate::video::hue_index(name) as u8);
-        hues.sort();
-        assert!(hues.windows(2).all(|w| w[0] != w[1]));
     });
 }
 
@@ -1033,5 +1060,271 @@ fn decoded_screen_precedes_signaling_and_preserves_gallery_choice() {
         stage.set_participants(&mut s.cx, peers);
         stage.set_frame(&mut s.cx, &f).unwrap();
         assert!(stage.visible_tracks().iter().all(|(_, share)| !*share));
+    });
+}
+
+#[test]
+fn avatar_index_uses_trimmed_utf8_fnv1a() {
+    for (name, index) in [
+        ("Alice", 11.),
+        (" Bob ", 4.),
+        ("李明", 2.),
+        ("张三", 3.),
+        ("Émilie", 7.),
+        ("", 1.),
+    ] {
+        assert_eq!(crate::video::hue_index(name), index);
+    }
+}
+
+impl Scene {
+    fn search_members(&mut self, query: &str) {
+        let input = self.root.text_input(&self.cx, ids!(member_search));
+        input.set_text(&mut self.cx, query);
+        let actions = self.cx.capture_actions(|cx| {
+            cx.widget_action(input.widget_uid(), TextInputAction::Changed(query.into()))
+        });
+        self.root
+            .handle_event(&mut self.cx, &Event::Actions(actions), &mut Scope::empty());
+        self.draw(1120., 720.);
+    }
+
+    fn first_member_action(&mut self) -> ActionsBuf {
+        let uid = self
+            .root
+            .widget(&self.cx, ids!(people))
+            .button(&self.cx, ids!(first))
+            .widget_uid();
+        let actions = self.cx.capture_actions(|cx| {
+            cx.widget_action(uid, ButtonAction::Clicked(KeyModifiers::default()))
+        });
+        self.cx.capture_actions(|cx| {
+            self.root
+                .handle_event(cx, &Event::Actions(actions), &mut Scope::empty())
+        })
+    }
+}
+
+#[test]
+fn member_search_controls_and_live_roster_changes() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingStageView{}}));
+        let mut guest = peer(1);
+        guest.display_name = "Ada".into();
+        guest.hand_raised = true;
+        guest.screen_sharing = true;
+        guest.audio_muted = true;
+        let mut meeting = meeting(MeetingStatus::Live, "12345678");
+        meeting.guest_screen_share_allowed = true;
+        {
+            let mut stage = s.root.borrow_mut::<MeetingStageView>().unwrap();
+            stage.set_meeting(&mut s.cx, meeting);
+            stage.set_local_peer(&mut s.cx, "0");
+            stage.set_host(&mut s.cx, true);
+            stage.set_participants(&mut s.cx, vec![peer(0), guest.clone()]);
+            stage.set_waiting(&mut s.cx, vec![("w".into(), "Bob".into())]);
+        }
+        s.click(id!(members));
+        s.draw(1120., 720.);
+        assert!(s.root.widget(&s.cx, ids!(waiting_dot)).visible());
+        assert_eq!(
+            s.root.widget(&s.cx, ids!(panel_title)).text(),
+            "参会成员 (2)"
+        );
+        assert_eq!(
+            s.root.widget(&s.cx, ids!(waiting_title)).text(),
+            "等候室 (1)"
+        );
+        assert_eq!(
+            s.root.widget(&s.cx, ids!(people.person)).text(),
+            "Guest 0（我）"
+        );
+        assert!(matches!(
+            emitted(&s.click(id!(admit_all))),
+            Some(MeetUiAction::HostControl(
+                HostControlCommand::AdmitAllWaiting
+            ))
+        ));
+        assert!(matches!(
+            emitted(&s.click(id!(guest_share))),
+            Some(MeetUiAction::HostControl(
+                HostControlCommand::SetGuestScreenShare { allowed: false }
+            ))
+        ));
+        {
+            let mut stage = s.root.borrow_mut::<MeetingStageView>().unwrap();
+            stage.set_guest_screen_share_allowed(&mut s.cx, false);
+            stage.set_waiting(&mut s.cx, vec![]);
+        }
+        assert!(!s.root.widget(&s.cx, ids!(waiting_dot)).visible());
+        assert!(matches!(
+            emitted(&s.click(id!(guest_share))),
+            Some(MeetUiAction::HostControl(
+                HostControlCommand::SetGuestScreenShare { allowed: true }
+            ))
+        ));
+        s.search_members("  ADa ");
+        assert_eq!(s.root.widget(&s.cx, ids!(people.person)).text(), "Ada");
+        assert_eq!(s.root.widget(&s.cx, ids!(people.role)).text(), "访客");
+        assert_eq!(
+            s.root.widget(&s.cx, ids!(people.activity)).text(),
+            "正在共享屏幕"
+        );
+        assert!(s.root.widget(&s.cx, ids!(people.hand_signal)).visible());
+        assert_eq!(s.root.widget(&s.cx, ids!(people.first)).text(), "请求开麦");
+        assert!(
+            matches!(emitted(&s.first_member_action()),Some(MeetUiAction::HostControl(HostControlCommand::RequestUnmute{peer_id})) if peer_id=="1")
+        );
+        let drawer = s.rect(id!(drawer));
+        for id in [
+            id!(member_search),
+            id!(person),
+            id!(signals),
+            id!(first),
+            id!(second),
+            id!(mute_all),
+            id!(lock),
+            id!(guest_share),
+        ] {
+            let r = s.rect(id);
+            assert!(
+                r.size.x > 0.
+                    && r.pos.x >= drawer.pos.x
+                    && r.pos.x + r.size.x <= drawer.pos.x + drawer.size.x
+                    && r.pos.y + r.size.y <= drawer.pos.y + drawer.size.y,
+                "{id} {r:?} {drawer:?}"
+            );
+        }
+        guest.audio_muted = false;
+        guest.screen_sharing = false;
+        guest.hand_raised = false;
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_participants(&mut s.cx, vec![peer(0), guest]);
+        s.draw(1120., 720.);
+        assert_eq!(s.root.widget(&s.cx, ids!(people.activity)).text(), "发言中");
+        assert!(
+            matches!(emitted(&s.first_member_action()),Some(MeetUiAction::HostControl(HostControlCommand::MutePeer{peer_id})) if peer_id=="1")
+        );
+        s.search_members("主持人");
+        assert_eq!(
+            s.root.widget(&s.cx, ids!(people.person)).text(),
+            "Guest 0（我）"
+        );
+        assert!(!s.root.widget(&s.cx, ids!(people.member_actions)).visible());
+        assert!(emitted(&s.first_member_action()).is_none());
+        s.search_members("nobody");
+        assert!(s.root.widget(&s.cx, ids!(no_matches)).visible());
+        assert_eq!(
+            s.root
+                .view(&s.cx, ids!(people))
+                .borrow()
+                .unwrap()
+                .children
+                .len(),
+            0
+        );
+    });
+}
+
+#[test]
+fn hand_and_chat_indicators_follow_session_and_drawer() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingStageView{}}));
+        {
+            let mut stage = s.root.borrow_mut::<MeetingStageView>().unwrap();
+            stage.set_meeting(&mut s.cx, meeting(MeetingStatus::Live, "12345678"));
+            stage.set_local_peer(&mut s.cx, "0");
+            stage.set_participants(&mut s.cx, vec![peer(0), peer(1)]);
+        }
+        assert!(matches!(
+            emitted(&s.click(id!(hand))),
+            Some(MeetUiAction::SetHandRaised(true))
+        ));
+        s.draw(1120., 720.);
+        assert!(s.root.widget(&s.cx, ids!(main_tile.raised_hand)).visible());
+        assert_eq!(s.root.widget(&s.cx, ids!(hand)).text(), "手放下");
+        assert!(matches!(
+            emitted(&s.click(id!(hand))),
+            Some(MeetUiAction::SetHandRaised(false))
+        ));
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_hand_raised(&mut s.cx, true);
+        s.click(id!(members));
+        s.draw(1120., 720.);
+        assert_eq!(s.root.widget(&s.cx, ids!(people.activity)).text(), "已举手");
+        assert!(s.root.widget(&s.cx, ids!(chat_empty)).visible());
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .push_chat(&mut s.cx, "Guest 1", "Hello");
+        s.draw(390., 844.);
+        assert!(s.root.widget(&s.cx, ids!(unread_dot)).visible());
+        let dot = s.rect(id!(unread_dot));
+        let chat = s.rect(id!(chat));
+        assert!(
+            dot.size.x == 8.
+                && dot.pos.x >= chat.pos.x
+                && dot.pos.x + dot.size.x <= chat.pos.x + chat.size.x,
+            "{chat:?} {dot:?}"
+        );
+        s.click(id!(chat));
+        assert!(!s.root.widget(&s.cx, ids!(unread_dot)).visible());
+        assert!(!s.root.widget(&s.cx, ids!(chat_empty)).visible());
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .push_chat(&mut s.cx, "Guest 0", "Hi");
+        s.draw(1120., 720.);
+        assert!(!s.root.widget(&s.cx, ids!(unread_dot)).visible());
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_meeting(&mut s.cx, meeting(MeetingStatus::Live, "34567890"));
+        assert!(s.root.widget(&s.cx, ids!(chat_empty)).visible());
+        assert_eq!(s.root.widget(&s.cx, ids!(hand)).text(), "举手");
+        assert_eq!(s.root.widget(&s.cx, ids!(members)).text(), "成员(0)");
+    });
+}
+
+#[test]
+fn cohost_admission_and_role_revocation_follow_live_participants() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingStageView{}}));
+        let mut local = peer(1);
+        local.role = ParticipantRole::CoHost;
+        local.hand_raised = true;
+        {
+            let mut stage = s.root.borrow_mut::<MeetingStageView>().unwrap();
+            stage.set_participants(&mut s.cx, vec![peer(0), local.clone()]);
+            stage.set_local_peer(&mut s.cx, "1");
+            stage.set_waiting(&mut s.cx, vec![("w".into(), "Alice".into())]);
+        }
+        s.click(id!(members));
+        s.draw(820., 1180.);
+        assert!(s.root.widget(&s.cx, ids!(waiting_section)).visible());
+        assert_eq!(s.root.widget(&s.cx, ids!(hand)).text(), "手放下");
+        assert!(matches!(
+            emitted(&s.click(id!(admit_all))),
+            Some(MeetUiAction::HostControl(
+                HostControlCommand::AdmitAllWaiting
+            ))
+        ));
+        local.role = ParticipantRole::Member;
+        local.hand_raised = false;
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_participants(&mut s.cx, vec![peer(0), local]);
+        s.draw(390., 844.);
+        assert_eq!(s.root.widget(&s.cx, ids!(hand)).text(), "举手");
+        assert!(!s.root.widget(&s.cx, ids!(waiting_section)).visible());
+        assert!(!s.root.widget(&s.cx, ids!(waiting_dot)).visible());
+        for id in [id!(admit_all), id!(mute_all), id!(guest_share), id!(lock)] {
+            assert!(emitted(&s.click(id)).is_none());
+        }
     });
 }

@@ -10,20 +10,20 @@ script_mod! {
     use mod.widgets.*
     let ActionCard = MeetButton {
         width: Fill height: 118 padding: Inset{top: 40}
-        draw_text +: {color: #x0F172A text_style: theme.font_bold{font_size: 14}}
+        draw_text +: {color: #x202B3C text_style: theme.font_bold{font_size: 14}}
 
         draw_bg +: {
             glyph: instance(0.0)
-            badge: instance(#x0D9488)
+            badge: instance(#x09616F)
             pixel: fn() {
                 let s = self.rect_size
                 let p = self.pos * s
                 let bg = Sdf2d.viewport(p)
-                bg.box(0.5,0.5,s.x-1.,s.y-1.,16.)
-                bg.fill_keep(#fff.mix(#xF0FDFA,self.down))
-                bg.stroke(#xE2E8F0.mix(#x0D9488,max(self.hover,self.focus)),1.)
+                bg.box(0.5,0.5,s.x-1.,s.y-1.,4.)
+                bg.fill_keep(#fff.mix(#xDDF0F2,self.down))
+                bg.stroke(#xC9D3E0.mix(#x09616F,max(self.hover,self.focus)),1.)
                 let g = Sdf2d.viewport(p - vec2(s.x * 0.5,37.))
-                g.box(-24.,-24.,48.,48.,14.)
+                g.box(-22.,-22.,44.,44.,4.)
                 g.fill(self.badge)
                 let ink = #fff
                 if self.glyph < 0.5 {
@@ -32,7 +32,7 @@ script_mod! {
                     g.move_to(4.,-3.) g.line_to(14.,-9.) g.line_to(14.,9.) g.line_to(4.,3.)
                     g.stroke(ink,2.)
                 } else if self.glyph < 1.5 {
-                    g.box(-12.,-12.,24.,24.,6.) g.stroke(ink,2.)
+                    g.box(-12.,-12.,24.,24.,2.) g.stroke(ink,2.)
                     g.move_to(-6.,0.) g.line_to(6.,0.) g.stroke(ink,2.)
                     g.move_to(0.,-6.) g.line_to(0.,6.) g.stroke(ink,2.)
                 } else if self.glyph < 2.5 {
@@ -66,7 +66,7 @@ script_mod! {
     mod.widgets.MeetingHubViewBase = #(MeetingHubView::register_widget(vm))
     mod.widgets.MeetingHubView = set_type_default() do mod.widgets.MeetingHubViewBase {
         width: Fill height: Fill show_bg: true
-        draw_bg +: {pixel: fn(){return #xF5F7FA}}
+        draw_bg +: {pixel: fn(){return #xEEF2F7}}
         content_scroll := ScrollYView {
             width: Fill height: Fill flow: Down align: Align{x: 0.5}
             content := View {
@@ -78,9 +78,9 @@ script_mod! {
                     }
                     server_badge := RoundedView{
                         width: Fit height: 30 padding: Inset{left: 12 right: 12} spacing: 7 align: Align{y: 0.5}
-                        draw_bg +: {color: #xECFDF5 border_color: #xA7F3D0 border_size: 1 border_radius: 15}
-                        RoundedView{width: 7 height: 7 draw_bg +: {color: #x10B981 border_radius: 3.5}}
-                        server := Caption{text: "meet.hagency.org" text_overflow: TextOverflow.Ellipsis draw_text +: {color: #x047857}}
+                        draw_bg +: {color: #xDDF0F2 border_color: #xC9D3E0 border_size: 1 border_radius: 2.0}
+                        RoundedView{width: 7 height: 7 draw_bg +: {color: #x10B981 border_radius: 1.75}}
+                        server := Caption{text: "meet.hagency.org" text_overflow: TextOverflow.Ellipsis draw_text +: {color: #x09616F}}
                     }
                 }
                 columns := View {
@@ -93,17 +93,17 @@ script_mod! {
                                 Hint{Caption{text: "即刻开启多人会议"}}
                             }
                             Launch {
-                                join := ActionCard{text: "加入会议" draw_bg +: {glyph: 1.0 badge: #x2563EB}}
+                                join := ActionCard{text: "加入会议" draw_bg +: {glyph: 1.0 badge: #x1E5AA8}}
                                 Hint{Caption{text: "输入 9 位会议号入会"}}
                             }
                         }
                         View{height: Fit spacing: 14
                             Launch {
-                                schedule := ActionCard{text: "预定会议" draw_bg +: {glyph: 2.0 badge: #x4F46E5}}
+                                schedule := ActionCard{text: "预定会议" draw_bg +: {glyph: 2.0 badge: #x5746AF}}
                                 Hint{Caption{text: "安排时间与入会密码"}}
                             }
                             Launch {
-                                share := ActionCard{text: "共享屏幕" draw_bg +: {glyph: 3.0 badge: #x059669}}
+                                share := ActionCard{text: "共享屏幕" draw_bg +: {glyph: 3.0 badge: #x0E7460}}
                                 Hint{Caption{text: "快速投屏至会议室"}}
                             }
                         }
@@ -115,11 +115,11 @@ script_mod! {
                                 }
                                 copy_pmi := MeetButton{width: Fit height: 34 text: "复制 PMI" visible: false}
                             }
-                            SolidView{width: Fill height: 1 draw_bg +: {color: #xE2E8F0}}
+                            SolidView{width: Fill height: 1 draw_bg +: {color: #xDCE3EC}}
                             use_pmi := MeetToggle{text: "快速会议使用个人固定会议号"}
                         }
                         sheet := MeetPanel {
-                            draw_bg +: {border_color: #xCBD5E1}
+                            draw_bg +: {border_color: #xC9D3E0}
                             visible: false
                             heading := MeetTitle{text: "加入会议"}
                             join_fields := View {height: Fit flow: Down spacing: 8
@@ -159,12 +159,12 @@ script_mod! {
                                 draw_bg +: {
                                     pixel: fn(){
                                         let g = Sdf2d.viewport(self.pos*self.rect_size)
-                                        g.circle(28.,28.,28.) g.fill(#xF1F5F9)
-                                        g.box(16.,18.,24.,22.,5.) g.stroke(#x94A3B8,2.)
-                                        g.move_to(16.,25.) g.line_to(40.,25.) g.stroke(#x94A3B8,2.)
-                                        g.move_to(22.,15.) g.line_to(22.,21.) g.stroke(#x94A3B8,2.)
-                                        g.move_to(34.,15.) g.line_to(34.,21.) g.stroke(#x94A3B8,2.)
-                                        g.circle(23.,32.,2.) g.fill(#x0D9488)
+                                        g.box(0.,0.,56.,56.,4.) g.fill(#xEEF2F7)
+                                        g.box(16.,18.,24.,22.,5.) g.stroke(#x5A677A,2.)
+                                        g.move_to(16.,25.) g.line_to(40.,25.) g.stroke(#x5A677A,2.)
+                                        g.move_to(22.,15.) g.line_to(22.,21.) g.stroke(#x5A677A,2.)
+                                        g.move_to(34.,15.) g.line_to(34.,21.) g.stroke(#x5A677A,2.)
+                                        g.circle(23.,32.,2.) g.fill(#x09616F)
                                         return g.result
                                     }
                                 }

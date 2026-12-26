@@ -82,6 +82,7 @@ pub enum MeetUiAction {
     SetMicrophone(bool),
     SetCamera(bool),
     SetScreenSharing(bool),
+    SetHandRaised(bool),
     StartScreenShareWithSource {
         source_id: String,
     },
