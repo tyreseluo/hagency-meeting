@@ -1,0 +1,17 @@
+{
+  "m.homeserver": { "base_url": "https://client.hagency.org" },
+  "org.hagency.meet": {
+    "version": 1,
+    "base_url": "https://meet.hagency.org",
+    "api_url": "https://meet.hagency.org/api/v1",
+    "ws_url": "wss://meet.hagency.org/api/v1/ws",
+    "join_url_template": "https://meet.hagency.org/j/{code}"
+  },
+  "org.matrix.msc4143.rtc_foci": [
+    {
+      "type": "org.hagency.meet",
+      "base_url": "https://meet.hagency.org",
+      "service_url": "https://meet.hagency.org/matrix-rtc"
+    }
+  ]
+}

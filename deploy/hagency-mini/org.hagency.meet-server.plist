@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>org.hagency.meet-server</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/hagency-server/Services/hagency-meet/bin/hagency-meet-server</string>
+    </array>
+    <key>WorkingDirectory</key><string>/Volumes/HagencyData/hagency-meet</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>LISTEN_ADDR</key><string>0.0.0.0:8090</string>
+        <key>MEET_PUBLIC_BASE_URL</key><string>https://meet.hagency.org</string>
+        <key>MEET_WS_PUBLIC_URL</key><string>wss://meet.hagency.org/api/v1/ws</string>
+        <key>DATABASE_PATH</key><string>/Volumes/HagencyData/hagency-meet/meet.db</string>
+        <key>MEET_HMAC_SECRET_FILE</key><string>/Volumes/HagencyData/hagency-meet/hmac.key</string>
+        <key>MATRIX_HOMESERVER_URL</key><string>https://client.hagency.org</string>
+        <key>MATRIX_SERVER_NAME</key><string>hagency.org</string>
+        <key>ALLOW_DEV_OPENID_BYPASS</key><string>false</string>
+        <key>REQUIRE_SFU</key><string>true</string>
+        <key>TRUSTED_PROXY_IP</key><string>127.0.0.1</string>
+        <key>UDP_MUX_PORT</key><string>7882</string>
+        <key>ICE_TCP_PORT</key><string>7881</string>
+        <key>STUN_TURN_PORT</key><string>3478</string>
+        <key>ICE_CANDIDATE_IPS</key><string>192.168.2.188,100.111.75.16</string>
+    </dict>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><true/>
+    <key>ThrottleInterval</key><integer>10</integer>
+    <key>Umask</key><integer>63</integer>
+    <key>StandardOutPath</key><string>/Volumes/HagencyData/hagency-meet/server.log</string>
+    <key>StandardErrorPath</key><string>/Volumes/HagencyData/hagency-meet/error.log</string>
+</dict>
+</plist>

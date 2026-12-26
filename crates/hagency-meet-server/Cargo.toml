@@ -3,6 +3,7 @@ name = "hagency-meet-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Co-located single-binary pure-Rust Hagency Meet signaling, room control, SQLite WAL store, and SFU server"
 
 [dependencies]
@@ -13,3 +14,23 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
+clap = { version = "4", features = ["derive", "env"] }
+hmac = "0.12"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+rusqlite = { version = "0.40", features = ["bundled"] }
+sha2 = "0.10"
+subtle = "2"
+tower-http = { version = "0.6", features = ["cors", "set-header"] }
+tracing-subscriber = "0.3"
+
+[dev-dependencies]
+futures-util = "0.3"
+tempfile = "3"
+tokio-tungstenite = "0.29"
+
+[features]
+# Requires the Wave 1 hagency-meet-sfu engine. Without it the server bridges two peers.
+sfu = []
