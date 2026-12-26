@@ -88,7 +88,6 @@ impl MatrixMeetingInviteContent {
     pub fn from_meeting(info: &MeetingInfo) -> Option<Self> {
         let code = MeetingCode::parse(&info.meeting_code).ok()?;
         let (join_url, _) = invite_links(info, &code);
-        let pwd_token = parse_web_link(&join_url)?.pwd_token;
         Some(Self {
             meeting_id: info.meeting_id.clone(),
             meeting_code: code.digits().to_owned(),
@@ -98,7 +97,7 @@ impl MatrixMeetingInviteContent {
             scheduled_start_ts: info.scheduled_start_ms,
             scheduled_end_ts: info.scheduled_end_ms,
             has_passcode: info.has_passcode,
-            pwd_token,
+            pwd_token: None,
             join_url,
             body: format!("{} · {} · {code}", info.host_display_name, info.title),
         })

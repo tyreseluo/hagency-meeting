@@ -23,7 +23,8 @@ fn timestamp(ms: i64) -> Option<String> {
     ))
 }
 
-/// Format a copy-ready invitation. Use the configured HTTPS join URL if present.
+/// Format a copy-ready invitation with credential-free links. The six-digit
+/// passcode, when available, is shared only on its own line.
 /// Times are explicitly UTC so all clients show the same instant.
 pub fn format_invite_text(info: &MeetingInfo, locale: InviteLocale) -> String {
     let Ok(code) = MeetingCode::parse(&info.meeting_code) else {

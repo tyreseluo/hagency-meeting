@@ -308,6 +308,36 @@ pub struct MeetingInfo {
     pub scheduled_end_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matrix_room_id: Option<String>,
+    /// Actual start of the live session, in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_started_at_ms: Option<i64>,
+    /// Server clock when this snapshot was produced, in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_now_ms: Option<i64>,
+    #[serde(default)]
+    pub recording_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_by_name: Option<String>,
+}
+
+/// Return elapsed whole seconds since the meeting went live. Use the server
+/// clock at receipt to correct client clock skew. With no live start, measure
+/// only the time since the local client received the meeting information.
+pub fn compute_meeting_elapsed_secs(
+    live_started_at_ms: Option<i64>,
+    server_now_at_receipt_ms: Option<i64>,
+    received_local_ms: i64,
+    now_local_ms: i64,
+) -> u64 {
+    let Some(started) = live_started_at_ms else {
+        return now_local_ms.saturating_sub(received_local_ms).max(0) as u64 / 1000;
+    };
+    // Widen before subtracting untrusted timestamps to avoid signed overflow.
+    let clock_offset_ms = server_now_at_receipt_ms
+        .map(|server| i128::from(server) - i128::from(received_local_ms))
+        .unwrap_or(0);
+    let elapsed_ms = i128::from(now_local_ms) + clock_offset_ms - i128::from(started);
+    (elapsed_ms.max(0) / 1000) as u64
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -409,6 +439,14 @@ pub enum ClientSignalMsg {
         video_muted: bool,
         screen_sharing: bool,
     },
+    RequestScreenShare,
+    RespondScreenShareRequest {
+        request_id: String,
+        approved: bool,
+    },
+    SetRecordingState {
+        recording: bool,
+    },
     SetSubscription {
         peer_id: String,
         track_kind: MediaTrackKind,
@@ -467,6 +505,24 @@ pub enum ServerSignalMsg {
         screen_sharing: bool,
         hand_raised: bool,
         speaking_level: f32,
+    },
+    ScreenShareRequested {
+        request_id: String,
+        requester_peer_id: String,
+        requester_name: String,
+    },
+    ScreenShareRequestResult {
+        request_id: String,
+        approved: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    RecordingStateChanged {
+        recording_active: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by_peer_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by_name: Option<String>,
     },
     WaitingGuestArrived {
         wait_id: String,

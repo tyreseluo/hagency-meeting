@@ -285,28 +285,76 @@ fn english_and_chinese_invitations_round_trip() {
         assert!(text.contains("Alice"));
         assert!(text.contains("1970-01-01 00:00 UTC – 1970-01-01 01:00 UTC"));
         assert!(text.contains("839-204-518"));
-        assert!(text.contains(&format!("hagency://meet/{CODE}?pwd={TOKEN}")));
+        assert!(text
+            .lines()
+            .any(|line| line == format!("hagency://meet/{CODE}")));
+        assert!(!text.contains('?'));
+        assert!(!text.contains(TOKEN));
         assert_eq!(
             parse_invite_from_text(&text),
             ParsedInviteClipboard {
                 meeting_code: Some(code()),
                 title: Some(info.title.clone()),
                 passcode: info.passcode.clone(),
-                pwd_token: info.pwd_token.clone(),
-                join_url: Some(format!("https://meet.hagency.org/j/{CODE}?pwd={TOKEN}")),
+                pwd_token: None,
+                join_url: Some(format!("https://meet.hagency.org/j/{CODE}")),
             }
         );
     }
 }
 
 #[test]
-fn custom_base_and_updated_token_are_used_once_per_link() {
+fn custom_invites_never_share_legacy_credentials_in_urls() {
     let mut info = meeting();
-    info.join_url = format!("https://example.org/team/j/{CODE}?pwd=stale");
-    let text = format_invite_text(&info, InviteLocale::EnUs);
-    assert_eq!(text.matches(TOKEN).count(), 2);
-    assert!(!text.contains("stale"));
-    assert!(text.contains(&format!("https://example.org/team/j/{CODE}?pwd={TOKEN}")));
+    let web = format!("https://example.org/team/j/{CODE}");
+    let deep = format!("hagency://meet/{CODE}");
+    info.deep_link_url = format!("{deep}?pwd=stale");
+    for query in [
+        "?pwd=stale",
+        "?ref=mail&pwd=stale",
+        "?pwd=&pwd=stale",
+        "?passcode=001234#frag",
+    ] {
+        info.join_url = format!("{web}{query}");
+        for (locale, password_line) in [
+            (InviteLocale::ZhCn, "会议密码：001234"),
+            (InviteLocale::EnUs, "Passcode: 001234"),
+        ] {
+            let text = format_invite_text(&info, locale);
+            assert!(text.lines().any(|line| line == web));
+            assert!(text.lines().any(|line| line == deep));
+            assert!(!text.contains('?'));
+            assert!(!text.contains(TOKEN));
+            assert!(!text.contains("stale"));
+            assert_eq!(text.lines().last(), Some(password_line));
+            assert_eq!(text.matches("001234").count(), 1);
+        }
+    }
+}
+
+#[test]
+fn legacy_links_are_readable_but_never_forwarded_with_credentials() {
+    let mut info = meeting();
+    info.pwd_token = None;
+    info.passcode = None;
+    info.join_url = format!("https://example.org/j/{CODE}?pwd={TOKEN}");
+    info.deep_link_url = format!("hagency://meet/{CODE}?pwd={TOKEN}");
+    for url in [&info.join_url, &info.deep_link_url] {
+        let parsed = parse_invite_from_text(url);
+        assert_eq!(parsed.pwd_token.as_deref(), Some(TOKEN));
+        let clean = strip_pwd_from_join_url(url);
+        assert_eq!(strip_pwd_from_join_url(&clean), clean);
+        assert!(format_invite_text(&info, InviteLocale::EnUs)
+            .lines()
+            .any(|line| line == clean));
+    }
+    let card = MatrixMeetingInviteContent::from_meeting(&info).unwrap();
+    assert_eq!(card.join_url, format!("https://example.org/j/{CODE}"));
+    assert_eq!(card.pwd_token, None);
+    let mut legacy = serde_json::to_value(&card).unwrap();
+    legacy["join_url"] = json!(info.join_url);
+    let parsed = MatrixMeetingInviteContent::parse(&legacy.to_string()).unwrap();
+    assert_eq!(parsed.pwd_token.as_deref(), Some(TOKEN));
 }
 
 #[test]
@@ -533,7 +581,8 @@ fn matrix_invite_round_trip_omits_plaintext_passcode() {
     let invite = MatrixMeetingInviteContent::from_meeting(&meeting()).unwrap();
     let raw = serde_json::to_string(&invite).unwrap();
     assert!(!raw.contains("001234"));
-    assert!(!invite.body.contains(TOKEN));
+    assert!(!raw.contains(TOKEN));
+    assert!(!raw.contains("?pwd="));
     assert_eq!(
         MatrixMeetingInviteContent::parse(&raw),
         Some(invite.clone())
@@ -548,6 +597,8 @@ fn matrix_invite_round_trip_omits_plaintext_passcode() {
 #[test]
 fn matrix_invite_rejects_mismatched_links() {
     let mut invite = MatrixMeetingInviteContent::from_meeting(&meeting()).unwrap();
+    // Legacy cards can contain both an explicit token and one in the URL.
+    invite.pwd_token = Some(TOKEN.into());
     for link in [
         "https://example.org/j/123456782",
         "https://example.org/j/839204518?pwd=wrong",
@@ -604,14 +655,14 @@ fn cleartext_local_links_round_trip_in_invites_and_matrix() {
         "100.111.75.16",
     ] {
         let mut info = meeting();
-        let url = format!("http://{host}:8090/j/{CODE}?pwd={TOKEN}");
-        info.join_url = url.clone();
+        let url = format!("http://{host}:8090/j/{CODE}");
+        info.join_url = format!("{url}?pwd={TOKEN}");
         let text = format_invite_text(&info, InviteLocale::ZhCn);
         assert!(text.contains(&url), "{host}");
         let parsed = parse_invite_from_text(&text);
         assert_eq!(parsed.join_url.as_ref(), Some(&url));
         assert_eq!(parsed.meeting_code, Some(code()));
-        assert_eq!(parsed.pwd_token, info.pwd_token);
+        assert_eq!(parsed.pwd_token, None);
         let invite = MatrixMeetingInviteContent::from_meeting(&info).unwrap();
         assert_eq!(invite.join_url, url);
         assert_eq!(
@@ -743,7 +794,7 @@ fn hyphenated_web_links_preserve_original_url_and_normalize_code() {
         let mut info = meeting();
         info.join_url = url.clone();
         let card = MatrixMeetingInviteContent::from_meeting(&info).unwrap();
-        assert_eq!(card.join_url, url);
+        assert_eq!(card.join_url, format!("{base}/j/839-204-518"));
         assert_eq!(card.meeting_code, CODE);
     }
 }
@@ -763,4 +814,155 @@ fn url_paths_reject_spaces_bad_grouping_and_wrong_checksum() {
         );
     }
     assert!(parse_meet_deep_link("other://meet/839-204-518").is_none());
+}
+
+#[test]
+fn elapsed_time_includes_before_join_and_corrects_clock_skew() {
+    // The meeting was 65.5 seconds old on receipt. Either clock may be ahead.
+    for receipt in [10_000, 200_000] {
+        assert_eq!(
+            compute_meeting_elapsed_secs(Some(34_500), Some(100_000), receipt, receipt),
+            65
+        );
+        assert_eq!(
+            compute_meeting_elapsed_secs(Some(34_500), Some(100_000), receipt, receipt + 2_500),
+            68
+        );
+    }
+}
+
+#[test]
+fn elapsed_time_handles_missing_or_future_timestamps() {
+    assert_eq!(
+        compute_meeting_elapsed_secs(Some(1_000), None, 20_000, 21_999),
+        20
+    );
+    assert_eq!(
+        compute_meeting_elapsed_secs(None, Some(500_000), 20_000, 21_999),
+        1
+    );
+    assert_eq!(compute_meeting_elapsed_secs(None, None, 20_000, 19_999), 0);
+    assert_eq!(
+        compute_meeting_elapsed_secs(Some(8_000), Some(1_000), 30_000, 30_100),
+        0
+    );
+}
+
+#[test]
+fn elapsed_time_does_not_overflow_at_timestamp_limits() {
+    assert_eq!(
+        compute_meeting_elapsed_secs(Some(0), Some(i64::MAX), i64::MIN, i64::MIN),
+        i64::MAX as u64 / 1000
+    );
+    assert_eq!(
+        compute_meeting_elapsed_secs(Some(i64::MAX), Some(i64::MIN), i64::MAX, 0),
+        0
+    );
+    assert_eq!(
+        compute_meeting_elapsed_secs(None, None, i64::MIN, i64::MAX),
+        i64::MAX as u64 / 1000
+    );
+}
+
+#[test]
+fn legacy_meeting_snapshots_default_new_fields_and_round_trip_updates() {
+    let mut info = meeting();
+    assert_eq!(info.live_started_at_ms, None);
+    assert_eq!(info.server_now_ms, None);
+    assert!(!info.recording_active);
+    assert_eq!(info.recording_by_name, None);
+    let legacy = serde_json::to_value(&info).unwrap();
+    for field in ["live_started_at_ms", "server_now_ms", "recording_by_name"] {
+        assert!(legacy.get(field).is_none());
+    }
+    assert_eq!(legacy["recording_active"], false);
+    info.live_started_at_ms = Some(500);
+    info.server_now_ms = Some(42_999);
+    info.recording_active = true;
+    info.recording_by_name = Some("Alice".into());
+    let value = serde_json::to_value(&info).unwrap();
+    assert_eq!(value["live_started_at_ms"], 500);
+    assert_eq!(value["server_now_ms"], 42_999);
+    assert_eq!(value["recording_active"], true);
+    assert_eq!(value["recording_by_name"], "Alice");
+    assert_eq!(serde_json::from_value::<MeetingInfo>(value).unwrap(), info);
+}
+
+#[test]
+fn screen_share_and_recording_client_wire_contract() {
+    for (message, wire) in [
+        (
+            ClientSignalMsg::RequestScreenShare,
+            json!({"type":"request_screen_share"}),
+        ),
+        (
+            ClientSignalMsg::RespondScreenShareRequest {
+                request_id: "r1".into(),
+                approved: false,
+            },
+            json!({"type":"respond_screen_share_request","request_id":"r1","approved":false}),
+        ),
+        (
+            ClientSignalMsg::SetRecordingState { recording: true },
+            json!({"type":"set_recording_state","recording":true}),
+        ),
+    ] {
+        assert_eq!(serde_json::to_value(&message).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<ClientSignalMsg>(wire).unwrap(),
+            message
+        );
+    }
+}
+
+#[test]
+fn screen_share_and_recording_server_wire_contract() {
+    for (message, wire) in [
+        (
+            ServerSignalMsg::ScreenShareRequested {
+                request_id: "r1".into(),
+                requester_peer_id: "p1".into(),
+                requester_name: "李".into(),
+            },
+            json!({"type":"screen_share_requested","request_id":"r1","requester_peer_id":"p1","requester_name":"李"}),
+        ),
+        (
+            ServerSignalMsg::ScreenShareRequestResult {
+                request_id: "r1".into(),
+                approved: false,
+                reason: Some("declined".into()),
+            },
+            json!({"type":"screen_share_request_result","request_id":"r1","approved":false,"reason":"declined"}),
+        ),
+        (
+            ServerSignalMsg::ScreenShareRequestResult {
+                request_id: "r2".into(),
+                approved: true,
+                reason: None,
+            },
+            json!({"type":"screen_share_request_result","request_id":"r2","approved":true}),
+        ),
+        (
+            ServerSignalMsg::RecordingStateChanged {
+                recording_active: true,
+                by_peer_id: Some("p1".into()),
+                by_name: Some("李".into()),
+            },
+            json!({"type":"recording_state_changed","recording_active":true,"by_peer_id":"p1","by_name":"李"}),
+        ),
+        (
+            ServerSignalMsg::RecordingStateChanged {
+                recording_active: false,
+                by_peer_id: None,
+                by_name: None,
+            },
+            json!({"type":"recording_state_changed","recording_active":false}),
+        ),
+    ] {
+        assert_eq!(serde_json::to_value(&message).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<ServerSignalMsg>(wire).unwrap(),
+            message
+        );
+    }
 }

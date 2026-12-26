@@ -106,27 +106,20 @@ pub(crate) fn parse_web_link(raw: &str) -> Option<MeetDeepLink> {
     parse_link(&url, digits)
 }
 
+/// Remove all query parameters and fragments before sharing a join URL.
+/// This does not validate the URL or its destination.
+pub fn strip_pwd_from_join_url(raw: &str) -> String {
+    raw.split(['?', '#']).next().unwrap_or_default().to_owned()
+}
+
 pub(crate) fn invite_links(info: &MeetingInfo, code: &MeetingCode) -> (String, String) {
-    let web = parse_web_link(&info.join_url).filter(|link| &link.meeting_code == code);
-    let deep = parse_meet_deep_link(&info.deep_link_url).filter(|link| &link.meeting_code == code);
-    let token = info
-        .pwd_token
-        .as_deref()
-        .or_else(|| web.as_ref()?.pwd_token.as_deref())
-        .or_else(|| deep.as_ref()?.pwd_token.as_deref())
-        .filter(|t| valid_token(t));
-    let query = token.map(|t| format!("?pwd={t}")).unwrap_or_default();
-    let web_url = if web.is_some() {
-        info.join_url
-            .split('?')
-            .next()
-            .unwrap_or_default()
-            .to_owned()
+    // Strip first so even malformed or repeated legacy credentials cannot
+    // cause an otherwise valid custom deployment to be replaced.
+    let clean = strip_pwd_from_join_url(&info.join_url);
+    let web_url = if parse_web_link(&clean).is_some_and(|link| &link.meeting_code == code) {
+        clean
     } else {
         format!("https://meet.hagency.org/j/{}", code.digits())
     };
-    (
-        format!("{web_url}{query}"),
-        format!("hagency://meet/{}{query}", code.digits()),
-    )
+    (web_url, format!("hagency://meet/{}", code.digits()))
 }
