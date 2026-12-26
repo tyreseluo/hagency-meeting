@@ -41,6 +41,33 @@ pub struct ScreenShareSource {
     pub is_display: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiAdvisorState {
+    pub listening: bool,
+    pub thinking: bool,
+    pub topic: String,
+}
+impl Default for UiAdvisorState {
+    fn default() -> Self {
+        Self {
+            listening: true,
+            thinking: false,
+            topic: String::new(),
+        }
+    }
+}
+
+/// A room-local task snapshot. Only the host can confirm delivery.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiAgentTaskProposal {
+    pub proposal_id: String,
+    pub target_label: String,
+    pub title: String,
+    pub detail: String,
+    pub meta: String,
+    pub dispatched: bool,
+}
+
 /// Actions emitted by `hagency-meet-ui` widgets for host app coordination.
 #[derive(Clone, Debug, Default)]
 pub enum MeetUiAction {
@@ -123,6 +150,17 @@ pub enum MeetUiAction {
     FlipCamera,
     HostControl(HostControlCommand),
     SendChat(String),
+    AskMeetingAdvisor {
+        prompt: Option<String>,
+    },
+    RequestAdvisorCatchUp,
+    SetAdvisorListening(bool),
+    ApproveAdvisorTask {
+        proposal_id: String,
+    },
+    DismissAdvisorTask {
+        proposal_id: String,
+    },
     #[default]
     None,
 }

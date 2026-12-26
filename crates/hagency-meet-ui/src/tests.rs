@@ -1000,9 +1000,21 @@ fn stage_pills_and_dock_are_compact_and_centered() {
             assert!(dock.size.x <= w && (dock.center().x - w / 2.).abs() < 1.);
             assert_eq!(
                 s.rect(id!(mute)).size,
-                dvec2(if w < 760. { 52. } else { 68. }, 50.)
+                dvec2(
+                    if w < 760. {
+                        52.
+                    } else if w < 840. {
+                        58.
+                    } else {
+                        68.
+                    },
+                    50.
+                )
             );
-            assert_eq!(s.rect(id!(leave)).size, dvec2(84., 40.));
+            assert_eq!(
+                s.rect(id!(leave)).size,
+                dvec2(if w < 365. { 62. } else { 84. }, 40.)
+            );
             if w >= 760. {
                 assert_eq!(header.size.y, 44.);
                 assert!(
@@ -1010,7 +1022,7 @@ fn stage_pills_and_dock_are_compact_and_centered() {
                         && mode.pos.x + mode.size.x <= mini.pos.x
                 );
                 assert_eq!(dock.size.y, 64.);
-                assert!(dock.size.x <= 724.);
+                assert!(dock.size.x <= 800.);
                 let mut right = dock.pos.x;
                 for tool in [
                     id!(mute),
@@ -1018,6 +1030,7 @@ fn stage_pills_and_dock_are_compact_and_centered() {
                     id!(share),
                     id!(record_btn),
                     id!(hand),
+                    id!(advisor_btn),
                     id!(invite),
                     id!(members),
                     id!(chat),
@@ -2059,5 +2072,217 @@ fn hard_mute_claim_host_and_secret_visibility_follow_role() {
             .unwrap()
             .set_host(&mut s.cx, true);
         assert!(!s.root.widget(&s.cx, ids!(host_pin_bar)).visible());
+    });
+}
+
+fn advisor_task(id: &str, dispatched: bool) -> UiAgentTaskProposal {
+    UiAgentTaskProposal {
+        proposal_id: id.into(),
+        target_label: "Muse".into(),
+        title: "活动海报".into(),
+        detail: "请 Muse 做一张活动海报".into(),
+        meta: "03:42 · Tyrese".into(),
+        dispatched,
+    }
+}
+
+#[test]
+fn advisor_drawer_actions_and_private_feed_reset() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingStageView{}}));
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_meeting(&mut s.cx, meeting(MeetingStatus::Live, "12345678"));
+        s.draw(1120., 720.);
+        s.pointer_click(s.rect(id!(advisor_btn)).center());
+        s.draw(1120., 720.);
+        assert!(s.root.widget(&s.cx, ids!(advisor_panel)).visible());
+        assert_eq!(
+            s.root.widget(&s.cx, ids!(panel_title)).text(),
+            "AI 会议参谋"
+        );
+        assert!(s
+            .root
+            .widget(&s.cx, ids!(advisor_presence))
+            .text()
+            .contains("静默旁听中"));
+        assert!(matches!(
+            emitted(&s.click(id!(ask_advisor_btn))),
+            Some(MeetUiAction::AskMeetingAdvisor { prompt: None })
+        ));
+        assert!(matches!(
+            emitted(&s.click(id!(catch_up_btn))),
+            Some(MeetUiAction::RequestAdvisorCatchUp)
+        ));
+        assert!(emitted(&s.click(id!(advisor_send))).is_none());
+        assert!(matches!(
+            emitted(&s.click(id!(advisor_pause))),
+            Some(MeetUiAction::SetAdvisorListening(false))
+        ));
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_advisor_state(&mut s.cx, false, false, "");
+        assert_eq!(
+            s.root.widget(&s.cx, ids!(advisor_presence)).text(),
+            "已暂停旁听"
+        );
+        assert!(matches!(
+            emitted(&s.click(id!(advisor_pause))),
+            Some(MeetUiAction::SetAdvisorListening(true))
+        ));
+        s.enter_text(id!(advisor_input), " @Claude 怎么做？ ");
+        assert!(
+            matches!(emitted(&s.click(id!(advisor_send))),Some(MeetUiAction::AskMeetingAdvisor{prompt:Some(t)}) if t=="@Claude 怎么做？")
+        );
+        assert!(s.root.widget(&s.cx, ids!(advisor_input)).text().is_empty());
+        {
+            let mut stage = s.root.borrow_mut::<MeetingStageView>().unwrap();
+            stage.set_advisor_state(&mut s.cx, true, true, "版本上线");
+            stage.push_advisor_reply(&mut s.cx, "建议", "先灰度", false);
+            stage.push_advisor_reply(&mut s.cx, "快速回顾", "决定先灰度", true);
+            stage.set_task_proposals(&mut s.cx, vec![advisor_task("A", false)]);
+        }
+        s.draw(1120., 720.);
+        assert!(s
+            .root
+            .widget(&s.cx, ids!(advisor_presence))
+            .text()
+            .contains("响应中"));
+        assert_eq!(s.root.widget(&s.cx, ids!(advisor_topic)).text(), "版本上线");
+        let rows = s
+            .root
+            .view(&s.cx, ids!(advisor_feed))
+            .borrow()
+            .unwrap()
+            .children
+            .clone();
+        assert_eq!(
+            rows[0].1.widget(&s.cx, ids!(insight_label)).text(),
+            "私密补课"
+        );
+        assert_eq!(
+            rows[1].1.widget(&s.cx, ids!(insight_label)).text(),
+            "参谋建议"
+        );
+        s.enter_text(id!(advisor_input), "private");
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_meeting(&mut s.cx, meeting(MeetingStatus::Live, "87654321"));
+        s.draw(1120., 720.);
+        for id in [id!(advisor_feed), id!(proposal_list)] {
+            assert!(s
+                .root
+                .view(&s.cx, &[id])
+                .borrow()
+                .unwrap()
+                .children
+                .is_empty());
+        }
+        assert!(!s.root.widget(&s.cx, ids!(advisor_dot)).visible());
+        assert!(s.root.widget(&s.cx, ids!(advisor_input)).text().is_empty());
+    });
+}
+
+#[test]
+fn advisor_cards_wait_for_confirmation_and_route_exact_ids() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingStageView{}}));
+        s.draw(1120., 720.);
+        s.click(id!(advisor_btn));
+        let set = |s: &mut Scene, items| {
+            s.root
+                .borrow_mut::<MeetingStageView>()
+                .unwrap()
+                .set_task_proposals(&mut s.cx, items)
+        };
+        set(
+            &mut s,
+            vec![advisor_task("A", false), advisor_task("B", false)],
+        );
+        s.draw(1120., 720.);
+        assert!(s.root.widget(&s.cx, ids!(advisor_dot)).visible());
+        let rows = s
+            .root
+            .view(&s.cx, ids!(proposal_list))
+            .borrow()
+            .unwrap()
+            .children
+            .clone();
+        assert_eq!(
+            rows[0].1.widget(&s.cx, ids!(task_meta)).text(),
+            "03:42 · Tyrese"
+        );
+        assert_eq!(rows[1].1.widget(&s.cx, ids!(task_target)).text(), "Muse");
+        let pos = rows[1]
+            .1
+            .widget(&s.cx, ids!(approve_task))
+            .area()
+            .rect(&s.cx)
+            .center();
+        assert!(
+            matches!(emitted(&s.pointer_click(pos)),Some(MeetUiAction::ApproveAdvisorTask{proposal_id}) if proposal_id=="B")
+        );
+        assert_eq!(rows[1].1.widget(&s.cx, ids!(task_status)).text(), "处理中…");
+        assert!(
+            matches!(emitted(&s.click(id!(dismiss_task))),Some(MeetUiAction::DismissAdvisorTask{proposal_id}) if proposal_id=="A")
+        );
+        set(&mut s, vec![advisor_task("B", true)]);
+        s.draw(1120., 720.);
+        assert!(!s.root.widget(&s.cx, ids!(advisor_dot)).visible());
+        assert_eq!(
+            s.root.widget(&s.cx, ids!(task_status)).text(),
+            "✓ 已派发至 Muse"
+        );
+        assert!(emitted(&s.click(id!(approve_task))).is_none());
+    });
+}
+
+#[test]
+fn advisor_dock_and_drawer_fit_phone_and_desktop() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingStageView{}}));
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_task_proposals(&mut s.cx, vec![advisor_task("A", false)]);
+        s.click(id!(advisor_btn));
+        for (w, h) in [
+            (320., 640.),
+            (375., 812.),
+            (680., 760.),
+            (760., 720.),
+            (840., 720.),
+            (1280., 800.),
+        ] {
+            s.draw(w, h);
+            let dock = s.rect(id!(dock));
+            assert!(
+                dock.pos.x >= 11. && dock.pos.x + dock.size.x <= w - 11.,
+                "{w} {dock:?}"
+            );
+            let drawer = s.rect(id!(drawer));
+            for id in [
+                id!(ask_advisor_btn),
+                id!(catch_up_btn),
+                id!(advisor_input),
+                id!(advisor_send),
+                id!(approve_task),
+                id!(dismiss_task),
+            ] {
+                let r = s.rect(id);
+                assert!(
+                    r.size.x > 0.
+                        && r.pos.x >= drawer.pos.x
+                        && r.pos.x + r.size.x <= drawer.pos.x + drawer.size.x,
+                    "{w} {id} {r:?} {drawer:?}"
+                );
+                if id != id!(approve_task) && id != id!(dismiss_task) {
+                    assert!(r.pos.y + r.size.y <= dock.pos.y);
+                }
+            }
+        }
     });
 }
