@@ -1,6 +1,10 @@
 mod engine;
+mod quality;
 mod transport;
+
+use arc_swap::ArcSwap;
 use engine::Engine;
+pub use quality::NetworkQualitySnapshot;
 use transport::Transport;
 
 use crate::{audio::OpusFactory, media::MediaBridge, DecodedVideoFrame, RtcClientEvent as Event};
@@ -31,6 +35,7 @@ struct Ui {
     events: ArrayQueue<Event>,
     signals: ArrayQueue<Server>,
     media: Arc<MediaBridge>,
+    quality: Arc<ArcSwap<NetworkQualitySnapshot>>,
 }
 impl Ui {
     fn emit(&self, event: Event) {
@@ -57,6 +62,7 @@ impl RtcSessionController {
             events: ArrayQueue::new(128),
             signals: ArrayQueue::new(128),
             media,
+            quality: Arc::new(ArcSwap::from_pointee(NetworkQualitySnapshot::default())),
         });
         let worker = ui.clone();
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -73,6 +79,9 @@ impl RtcSessionController {
                         }
                     }
                 });
+                worker
+                    .quality
+                    .store(Arc::new(NetworkQualitySnapshot::default()));
                 worker.emit(Event::Disconnected { reason });
             })?;
         Ok(Self {
@@ -110,6 +119,10 @@ impl RtcSessionController {
     pub fn set_recording_state(&self, recording: bool) -> std::result::Result<(), String> {
         self.send(Client::SetRecordingState { recording })
     }
+    /// Read the last complete stats cycle without draining either UI queue.
+    pub fn network_quality(&self) -> NetworkQualitySnapshot {
+        self.ui.quality.load().as_ref().clone()
+    }
     pub fn pop_event(&self) -> Option<Event> {
         self.ui.events.pop()
     }
@@ -139,7 +152,10 @@ impl Drop for RtcSessionController {
     }
 }
 
-async fn write(ws: &mut Socket, msg: Client) -> Result<()> {
+async fn write(
+    ws: &mut (impl futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin),
+    msg: Client,
+) -> Result<()> {
     timeout(
         Duration::from_secs(5),
         ws.send(Message::Text(serde_json::to_string(&msg)?.into())),
@@ -147,11 +163,16 @@ async fn write(ws: &mut Socket, msg: Client) -> Result<()> {
     .await??;
     Ok(())
 }
-async fn read(ws: &mut Socket) -> Result<Server> {
+async fn read(
+    ws: &mut (impl futures_util::Stream<
+        Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>,
+    > + Unpin),
+) -> Result<Server> {
     loop {
         match ws.next().await.ok_or("signaling closed")?? {
             Message::Text(t) => return Ok(serde_json::from_str(&t)?),
-            Message::Ping(_) => ws.flush().await?,
+            // Tungstenite queues the automatic pong and flushes on the next read.
+            Message::Ping(_) => continue,
             Message::Close(_) => return Err("signaling closed".into()),
             _ => {}
         }
@@ -183,7 +204,7 @@ async fn run(
     rx: &mut mpsc::Receiver<Client>,
     opus: Option<OpusFactory>,
 ) -> Result<()> {
-    let mut ws = match join {
+    let ws = match join {
         JoinMeetingOutcome::Joined {
             ws_url,
             session_ticket,
@@ -213,6 +234,15 @@ async fn run(
     let ip = ws.get_ref().get_ref().local_addr()?.ip();
     let mut transport = Transport::bind(ip).await?;
     let mut engine = Engine::new(transport.addr, ui.media.clone(), opus)?;
+    engine.snapshot = ui.quality.clone();
+    let (mut sink, mut reader) = ws.split();
+    let (writer, mut messages) = mpsc::channel(64);
+    let mut writing = tokio::spawn(async move {
+        while let Some(msg) = messages.recv().await {
+            write(&mut sink, msg).await?;
+        }
+        Result::Ok(())
+    });
     let mut roster = Roster::default();
     let mut buf: Box<[u8; 65536]> = vec![0; 65536].into_boxed_slice().try_into().unwrap();
     let mut tick = interval(Duration::from_millis(20));
@@ -231,9 +261,17 @@ async fn run(
                 let (protocol, src, dst, n) = packet?;
                 engine.input(protocol, src, dst, &buf[..n])?;
             }
+            result = &mut writing => {
+                result??;
+                return Err("signaling writer closed".into());
+            }
+            _ = ui.media.video_ready.notified() => engine.drain_video(),
+            _ = ui.media.recovery_ready.notified() => engine.drain_recovery(),
             _ = heartbeat.tick() => {
                 let elapsed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
-                write(&mut ws, Client::Ping { ts_ms: elapsed.as_millis() as i64 }).await?;
+                if writer.capacity() > 2 {
+                    writer.try_send(Client::Ping { ts_ms: elapsed.as_millis() as i64 })?;
+                }
             }
             _ = tick.tick() => {
                 let level = engine.tick();
@@ -245,17 +283,17 @@ async fn run(
                     last_level = Instant::now();
                 }
             }
-            Some(cmd) = rx.recv(), if !roster.own.is_empty() => {
+            // Preserve space for SDP while propagating backpressure to send().
+            Some(cmd) = rx.recv(), if !roster.own.is_empty() && writer.capacity() > 2 => {
                 // Stop immediately. Start only after the server confirms permission.
                 if let Client::UpdateMediaState { audio_muted, video_muted, screen_sharing } = &cmd {
-                    engine.enabled[0] &= !*audio_muted;
-                    engine.enabled[1] &= !*video_muted;
-                    engine.enabled[2] &= *screen_sharing;
+                    let [audio, camera, screen] = engine.enabled;
+                    engine.set_enabled([audio && !audio_muted, camera && !video_muted, screen && *screen_sharing]);
                 }
-                write(&mut ws, cmd).await?;
+                writer.try_send(cmd)?;
             }
-            msg = read(&mut ws) => {
-                roster.apply(msg?, &mut engine, ui, &mut ws).await?;
+            msg = read(&mut reader) => {
+                roster.apply(msg?, &mut engine, ui, &writer)?;
             }
         }
     }
@@ -289,12 +327,12 @@ impl Roster {
         }
     }
 
-    async fn apply(
+    fn apply(
         &mut self,
         msg: Server,
         engine: &mut Engine,
         ui: &Ui,
-        ws: &mut Socket,
+        writer: &mpsc::Sender<Client>,
     ) -> Result<()> {
         let Self { own, peers } = self;
         match msg {
@@ -311,30 +349,26 @@ impl Roster {
                     .find(|p| p.peer_id == *own)
                     .ok_or("missing participant")?
                     .clone();
-                engine.enabled = [!me.audio_muted, !me.video_muted, me.screen_sharing];
+                engine.set_enabled([!me.audio_muted, !me.video_muted, me.screen_sharing]);
                 ui.emit(Event::Connected {
                     meeting,
                     self_participant: me,
                 });
                 ui.emit(Event::ParticipantsChanged(peers.clone()));
-                write(
-                    ws,
-                    Client::SdpOffer {
-                        sdp: engine.offer(own)?,
-                    },
-                )
-                .await?;
+                writer.try_send(Client::SdpOffer {
+                    sdp: engine.offer(own)?,
+                })?;
             }
             Server::SdpOffer { sdp } => {
-                write(
-                    ws,
-                    Client::SdpAnswer {
-                        sdp: engine.answer(&sdp)?,
-                    },
-                )
-                .await?
+                writer.try_send(Client::SdpAnswer {
+                    sdp: engine.answer(&sdp)?,
+                })?;
+                ui.media.video_ready.notify_one();
             }
-            Server::SdpAnswer { sdp } => engine.accept(&sdp)?,
+            Server::SdpAnswer { sdp } => {
+                engine.accept(&sdp)?;
+                ui.media.video_ready.notify_one();
+            }
             Server::IceCandidate { candidate, .. } => {
                 let raw = candidate.trim();
                 if let Ok(c) = Candidate::from_sdp_string(raw.strip_prefix("a=").unwrap_or(raw)) {
@@ -384,7 +418,7 @@ impl Roster {
             } => {
                 let local = peer_id == own;
                 if local {
-                    engine.enabled = [!audio_muted, !video_muted, screen_sharing];
+                    engine.set_enabled([!audio_muted, !video_muted, screen_sharing]);
                 }
                 if let Some(p) = peers.iter_mut().find(|p| &p.peer_id == peer_id) {
                     p.audio_muted = audio_muted;

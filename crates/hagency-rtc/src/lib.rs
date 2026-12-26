@@ -93,4 +93,4 @@ pub mod rtp_h264;
 pub mod synthetic;
 pub use api::{MeetApiClient, MeetingPreview};
 mod session;
-pub use session::RtcSessionController;
+pub use session::{NetworkQualitySnapshot, RtcSessionController};
