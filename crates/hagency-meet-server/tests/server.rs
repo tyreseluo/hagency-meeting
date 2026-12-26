@@ -1795,3 +1795,347 @@ async fn guest_cohost_returns_to_guest_and_room_mute_policy_on_demotion() {
     s.control(&path, &join, allow_unmute(other_id, false), 403)
         .await;
 }
+
+fn resume(ticket: &Value, name: &str) -> Value {
+    json!({"display_name":name,"resume_ticket":ticket})
+}
+
+#[tokio::test]
+async fn browser_refresh_skips_lock_and_lobby_but_never_restores_a_guest_cohost() {
+    let s = TestServer::new().await;
+    let (path, m, host) = s.room().await;
+    let mut owner = s.ws(&host["session_ticket"], false).await;
+    event(&mut owner, "welcome").await;
+    let guest = s
+        .post(
+            &format!("{path}/join-guest"),
+            json!({"display_name":"Browser","passcode":"003210"}),
+        )
+        .await;
+    let ticket = &guest["session_ticket"];
+    let old_id = &guest["self_participant"]["peer_id"];
+    let claims = hagency_meet_proto::verify_session_ticket(
+        KEY.as_bytes(),
+        ticket.as_str().unwrap(),
+        m["server_now_ms"].as_i64().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(claims.peer_id, *old_id);
+    assert_eq!(claims.meeting_code, m["meeting_code"]);
+    let mut socket = s.ws(ticket, false).await;
+    event(&mut socket, "welcome").await;
+    for promote in [true, false] {
+        s.control(
+            &path,
+            &host,
+            json!({"action":"set_co_host","peer_id":old_id,"is_cohost":promote}),
+            200,
+        )
+        .await;
+        assert_role(
+            &mut socket,
+            old_id,
+            if promote { "co_host" } else { "guest" },
+        )
+        .await;
+    }
+    s.control(
+        &path,
+        &host,
+        json!({"action":"set_waiting_room","enabled":true}),
+        200,
+    )
+    .await;
+    s.control(
+        &path,
+        &host,
+        json!({"action":"set_locked","locked":true}),
+        200,
+    )
+    .await;
+    socket.close(None).await.unwrap();
+    event(&mut owner, "peer_left").await;
+
+    let url = format!("{path}/guest-join");
+    s.status(
+        &url,
+        json!({"display_name":"Other","passcode":"003210"}),
+        403,
+    )
+    .await;
+    let padded = json!(format!(" {} ", ticket.as_str().unwrap()));
+    let refreshed = s.post(&url, resume(&padded, "  ")).await;
+    assert_eq!(refreshed["state"], "joined");
+    assert_ne!(refreshed["session_ticket"], *ticket);
+    assert_ne!(refreshed["self_participant"]["peer_id"], *old_id);
+    assert_eq!(refreshed["self_participant"]["display_name"], "Browser");
+    assert_eq!(refreshed["self_participant"]["role"], "guest");
+    s.control(
+        &path,
+        &refreshed,
+        json!({"action":"set_locked","locked":false}),
+        403,
+    )
+    .await;
+    let mut fresh = s.ws(&refreshed["session_ticket"], true).await;
+    assert_eq!(
+        event(&mut fresh, "welcome").await["self_peer_id"],
+        refreshed["self_participant"]["peer_id"]
+    );
+    let owner_refresh = s
+        .post(&url, resume(&host["session_ticket"], "Verified owner"))
+        .await;
+    assert_eq!(
+        owner_refresh["self_participant"]["user_id"],
+        "@host:hagency.org"
+    );
+    assert_eq!(owner_refresh["self_participant"]["role"], "host");
+    let renamed = s
+        .post(&url, resume(&refreshed["session_ticket"], " New name "))
+        .await;
+    assert_eq!(renamed["self_participant"]["display_name"], "New name");
+    s.control(
+        &path,
+        &host,
+        json!({
+            "action":"kick_peer","peer_id":renamed["self_participant"]["peer_id"],"ban_rejoin":true
+        }),
+        200,
+    )
+    .await;
+    for banned in [
+        ticket,
+        &refreshed["session_ticket"],
+        &renamed["session_ticket"],
+    ] {
+        assert_eq!(
+            s.status(&url, resume(banned, "Another name"), 403).await["code"],
+            "banned"
+        );
+    }
+}
+
+#[tokio::test]
+async fn resume_rejects_expired_tampered_wrong_room_and_ended_tickets_with_pin_fallback() {
+    let s = TestServer::new().await;
+    let (path, _, host) = s.room().await;
+    let (other, _, _) = s.room().await;
+    let url = format!("{path}/join-guest");
+    let guest = s
+        .post(&url, json!({"display_name":"Browser","passcode":"003210"}))
+        .await;
+    let ticket = guest["session_ticket"].as_str().unwrap();
+    let mut claims = hagency_meet_proto::verify_session_ticket(KEY.as_bytes(), ticket, 0).unwrap();
+    claims.exp_ms = 1;
+    let expired = hagency_meet_proto::sign_session_ticket(KEY.as_bytes(), &claims);
+    for invalid in [expired, format!("{ticket}x"), "not-a-ticket".into()] {
+        assert_eq!(
+            s.status(&url, resume(&json!(invalid), "Visitor"), 403)
+                .await["code"],
+            "invalid_passcode"
+        );
+    }
+    let request = resume(&guest["session_ticket"], "Visitor");
+    assert_eq!(
+        s.status(&format!("{other}/guest-join"), request.clone(), 403)
+            .await["code"],
+        "invalid_passcode"
+    );
+    let fallback = s
+        .post(
+            &url,
+            json!({"display_name":"Normal","resume_ticket":"bad","passcode":"003210"}),
+        )
+        .await;
+    assert_eq!(fallback["state"], "joined");
+    s.control(&path, &host, json!({"action":"end_meeting_for_all"}), 200)
+        .await;
+    s.status(&url, request, 404).await;
+}
+
+#[tokio::test]
+async fn waiting_ticket_cannot_resume_but_admitted_ticket_survives_scheduled_restart() {
+    let s = TestServer::new().await;
+    let (path, _, host) = s.room_with_end(Some(4102444800000)).await;
+    s.control(
+        &path,
+        &host,
+        json!({"action":"set_waiting_room","enabled":true}),
+        200,
+    )
+    .await;
+    let url = format!("{path}/join-guest");
+    let waiting = s
+        .post(&url, json!({"display_name":"Visitor","passcode":"003210"}))
+        .await;
+    let wait = &waiting["wait_ticket"];
+    let raw = wait.as_str().unwrap();
+    assert!(hagency_meet_proto::verify_wait_ticket(KEY.as_bytes(), raw, 0).is_ok());
+    assert!(hagency_meet_proto::verify_session_ticket(KEY.as_bytes(), raw, 0).is_err());
+    s.status(&url, resume(wait, "Visitor"), 403).await;
+    let mut lobby = s.ws(wait, true).await;
+    s.control(
+        &path,
+        &host,
+        json!({"action":"admit_waiting","wait_id":waiting["wait_id"]}),
+        200,
+    )
+    .await;
+    let decision = event(&mut lobby, "waiting_room_decision").await;
+    assert_eq!(decision["admitted"], true);
+    s.status(&url, resume(wait, "Visitor"), 403).await;
+    s.control(
+        &path,
+        &host,
+        json!({"action":"set_locked","locked":true}),
+        200,
+    )
+    .await;
+    let s = s.restart().await;
+    let refreshed = s
+        .post(&url, resume(&decision["session_ticket"], &"x".repeat(257)))
+        .await;
+    assert_eq!(refreshed["state"], "joined");
+    assert_eq!(refreshed["self_participant"]["display_name"], "Visitor");
+    assert_ne!(refreshed["self_participant"]["peer_id"], waiting["wait_id"]);
+    let mut ws = s.ws(&refreshed["session_ticket"], false).await;
+    event(&mut ws, "welcome").await;
+}
+
+#[tokio::test]
+async fn previous_pmi_instance_cannot_resume_after_owner_reuses_the_code() {
+    let s = TestServer::new().await;
+    let create =
+        json!({"title":"Personal","openid_access_token":"@owner:hagency.org","use_pmi":true});
+    let first = s.post(MEET, create.clone()).await;
+    let path = format!("{MEET}/{}", first["meeting_code"].as_str().unwrap());
+    let owner = s
+        .post(
+            &format!("{path}/join"),
+            json!({"display_name":"Owner","openid_access_token":"@owner:hagency.org"}),
+        )
+        .await;
+    let url = format!("{path}/join-guest");
+    let guest = s
+        .post(
+            &url,
+            json!({"display_name":"Visitor","passcode":first["passcode"]}),
+        )
+        .await;
+    s.control(&path, &owner, json!({"action":"end_meeting_for_all"}), 200)
+        .await;
+    let next = s.post(MEET, create).await;
+    assert_eq!(next["meeting_code"], first["meeting_code"]);
+    assert_ne!(next["meeting_id"], first["meeting_id"]);
+    for old in [owner, guest] {
+        s.status(&url, resume(&old["session_ticket"], "Visitor"), 403)
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn personal_agents_are_sanitized_broadcast_only_on_change_and_visible_to_late_joiners() {
+    let s = TestServer::new().await;
+    let (path, _, host) = s.room().await;
+    let mut owner = s.ws(&host["session_ticket"], false).await;
+    event(&mut owner, "welcome").await;
+    let (mut guest, welcome) = s.guest_socket(&path, "Browser").await;
+    let id = &welcome["self_peer_id"];
+    let joined = event(&mut owner, "peer_joined").await;
+    assert_eq!(joined["participant"]["peer_id"], *id);
+    assert_eq!(joined["participant"]["personal_agent_count"], 0);
+    assert!(joined["participant"].get("personal_agents").is_none());
+    let update = |agents: Value| json!({"type":"update_personal_agents","agents":agents});
+    let names = json!([
+        "Notes",
+        "助手",
+        "界".repeat(32),
+        "Four",
+        "Five",
+        "Six",
+        "Seven",
+        "Eight"
+    ]);
+    send(
+        &mut guest,
+        update(json!([
+            "  Notes  ",
+            "NOTES",
+            "  ",
+            "助\n手",
+            "界".repeat(50),
+            "Four",
+            "Five",
+            "Six",
+            "Seven",
+            "Eight",
+            "Nine"
+        ])),
+    )
+    .await;
+    let expected = json!({"type":"peer_agents_updated","peer_id":id,"personal_agent_count":8,"personal_agents":names});
+    for ws in [&mut owner, &mut guest] {
+        assert_eq!(event(ws, "peer_agents_updated").await, expected);
+    }
+    let (mut late, roster) = s.guest_socket(&path, "Late").await;
+    let participants = roster["participants"].as_array().unwrap();
+    assert_eq!(participants.len(), 3);
+    for peer in participants {
+        if peer["peer_id"] == *id {
+            assert_eq!(peer["personal_agent_count"], 8);
+            assert_eq!(peer["personal_agents"], names);
+        } else {
+            assert_eq!(peer["personal_agent_count"], 0);
+        }
+    }
+    // An equivalent update must not precede the clear on any socket.
+    send(&mut guest, update(names)).await;
+    send(&mut guest, update(json!([]))).await;
+    for ws in [&mut owner, &mut guest, &mut late] {
+        assert_eq!(
+            event(ws, "peer_agents_updated").await,
+            json!({
+                "type":"peer_agents_updated","peer_id":id,"personal_agent_count":0,"personal_agents":[]
+            })
+        );
+    }
+}
+
+#[tokio::test]
+async fn anonymous_creator_ticket_proves_admission_but_cannot_restore_host_privileges() {
+    let s = TestServer::new().await;
+    let m = s.post(MEET, json!({"title":"Anonymous"})).await;
+    let path = format!("{MEET}/{}", m["meeting_code"].as_str().unwrap());
+    let creator = s
+        .post(
+            &format!("{path}/join"),
+            json!({"display_name":"Creator","pwd_token":m["pwd_token"]}),
+        )
+        .await;
+    assert_eq!(creator["self_participant"]["role"], "host");
+    let url = format!("{path}/guest-join");
+    let next = s
+        .post(
+            &url,
+            json!({"display_name":"Other","passcode":m["passcode"]}),
+        )
+        .await;
+    let mut ws = s.ws(&next["session_ticket"], false).await;
+    event(&mut ws, "welcome").await;
+    assert_eq!(
+        claim(&mut ws, m["host_passcode"].as_str().unwrap()).await["approved"],
+        true
+    );
+    let resumed = s
+        .post(&url, resume(&creator["session_ticket"], "Creator"))
+        .await;
+    assert_eq!(resumed["self_participant"]["role"], "guest");
+    assert!(resumed["self_participant"]["user_id"].is_null());
+    s.control(
+        &path,
+        &resumed,
+        json!({"action":"set_locked","locked":true}),
+        403,
+    )
+    .await;
+}

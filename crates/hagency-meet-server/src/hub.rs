@@ -7,8 +7,9 @@ use crate::{
     ApiError, Config, Result,
 };
 use hagency_meet_proto::{
-    CreateMeetingRequest, GuestJoinPolicy, JoinMeetingOutcome, MeetingInfo, MeetingStatus,
-    ParticipantRole as Role, ParticipantSummary, ServerSignalMsg as Event,
+    sign_session_ticket, sign_wait_ticket, verify_session_ticket, CreateMeetingRequest,
+    GuestJoinPolicy, JoinMeetingOutcome, MeetingInfo, MeetingStatus, ParticipantRole as Role,
+    ParticipantSummary, ServerSignalMsg as Event, SessionTicketClaims,
 };
 use std::{
     collections::HashMap,
@@ -21,6 +22,8 @@ pub(crate) const SESSION_TTL: Duration = Duration::from_secs(300);
 const CREATE_WINDOW: Duration = Duration::from_secs(600);
 const CREATE_LIMIT: usize = 20;
 const WAIT_TTL: Duration = Duration::from_secs(1800);
+// The five-minute WS handshake deadline is independent of a tab's refresh window.
+const RESUME_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub(crate) struct Peer {
     pub summary: ParticipantSummary,
@@ -30,6 +33,33 @@ pub(crate) struct Peer {
     pub can_unmute: bool,
 }
 impl Peer {
+    fn claims(&self, info: &MeetingInfo, ttl: Duration) -> SessionTicketClaims {
+        let expires = now_ms() + ttl.as_millis() as i64;
+        SessionTicketClaims {
+            meeting_code: info.meeting_code.clone(),
+            peer_id: self.summary.peer_id.clone(),
+            user_id: self.summary.user_id.clone(),
+            display_name: self.summary.display_name.clone(),
+            role: self.summary.role,
+            exp_ms: info
+                .scheduled_end_ms
+                .map_or(expires, |end| end.min(expires)),
+        }
+    }
+
+    pub fn admit(&self, cfg: &Config, db: &Store, record: &Stored) -> Result<String> {
+        let claims = self.claims(&record.info, RESUME_TTL);
+        if !record.rtc {
+            db.admit(
+                &record.info.meeting_id,
+                &claims.peer_id,
+                &self.identity,
+                claims.exp_ms,
+            )?;
+        }
+        Ok(sign_session_ticket(cfg.secret().as_bytes(), &claims))
+    }
+
     pub fn moderator(&self) -> bool {
         matches!(self.summary.role, Role::Host | Role::CoHost)
     }
@@ -114,7 +144,55 @@ pub(crate) struct Join {
     pub ip: IpAddr,
     pub pass: Option<String>,
     pub token: Option<String>,
+    pub resume_ticket: Option<String>,
     pub matrix_rtc: bool,
+}
+
+impl Join {
+    fn display_name(&self) -> Option<&str> {
+        let name = self.name.trim();
+        (!name.is_empty() && name.len() <= 256).then_some(name)
+    }
+
+    // A stale ticket falls back to normal guest admission. A banned identity
+    // must not be able to escape the ban by supplying a new display name.
+    fn resume(
+        &mut self,
+        cfg: &Config,
+        db: &Store,
+        info: &MeetingInfo,
+        now: i64,
+    ) -> Result<Option<String>> {
+        let Some(ticket) = self
+            .resume_ticket
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        else {
+            return Ok(None);
+        };
+        let Ok(claims) = verify_session_ticket(cfg.secret().as_bytes(), ticket, now) else {
+            return Ok(None);
+        };
+        if claims.meeting_code != info.meeting_code {
+            return Ok(None);
+        }
+        let Some(identity) = db.admission(&info.meeting_id, &claims.peer_id, now)? else {
+            return Ok(None);
+        };
+        if db.banned(&info.meeting_id, &identity)? {
+            return Err(ApiError::forbidden("banned"));
+        }
+        if self.display_name().is_none() {
+            self.name = claims.display_name;
+        }
+        // A ticket proves admission, not a prior moderator grant. Only the
+        // meeting's verified Matrix owner keeps host privileges on this route.
+        self.user = claims
+            .user_id
+            .filter(|id| Some(id) == info.host_user_id.as_ref());
+        Ok(Some(identity))
+    }
 }
 
 impl Hub {
@@ -139,6 +217,7 @@ impl Hub {
         self.creations
             .retain(|_, times| times.last().is_some_and(|t| t.elapsed() < CREATE_WINDOW));
         let now = now_ms();
+        self.db.prune_admissions(now)?;
         for room in self.rooms.values_mut() {
             room.expire_sharing();
             room.waiting.retain(|_, w| w.valid());
@@ -263,16 +342,18 @@ impl Hub {
         Ok(())
     }
 
-    pub fn join(&mut self, cfg: &Config, code: &str, join: Join) -> Result<JoinMeetingOutcome> {
+    pub fn join(&mut self, cfg: &Config, code: &str, mut join: Join) -> Result<JoinMeetingOutcome> {
         let room = self.rooms.get_mut(code).ok_or(ApiError::MISSING)?;
-        if room.record.rtc != join.matrix_rtc {
+        if room.record.rtc != join.matrix_rtc || room.record.info.status == MeetingStatus::Ended {
             return Err(ApiError::MISSING);
         }
         let info = &room.record.info;
-        let name = join.name.trim();
-        if name.is_empty() || name.len() > 256 {
-            return Err(ApiError::bad("invalid_display_name"));
-        }
+        let now = now_ms();
+        let admitted_identity = join.resume(cfg, &self.db, info, now)?;
+        let resumed = admitted_identity.is_some();
+        let name = join
+            .display_name()
+            .ok_or(ApiError::bad("invalid_display_name"))?;
         let role = if (join.user.is_some() && join.user == info.host_user_id)
             || (info.host_user_id.is_none()
                 && room.record.accepts_token(cfg, join.token.as_deref()))
@@ -283,12 +364,12 @@ impl Hub {
         } else {
             Role::Guest
         };
-        if role != Role::Host {
+        if !resumed && role != Role::Host {
             if info.locked {
                 return Err(ApiError::forbidden("meeting_locked"));
             }
             if info.status == MeetingStatus::Scheduled
-                && info.scheduled_start_ms.is_some_and(|t| t > now_ms())
+                && info.scheduled_start_ms.is_some_and(|t| t > now)
             {
                 return Err(ApiError::conflict("meeting_not_started"));
             }
@@ -301,7 +382,7 @@ impl Hub {
                     .check(AttemptKey::Join(join.ip, code.to_owned()), valid)?;
             }
         }
-        if info.scheduled_end_ms.is_some_and(|t| t <= now_ms()) {
+        if info.scheduled_end_ms.is_some_and(|t| t <= now) {
             return Err(ApiError::conflict("meeting_ended"));
         }
         let identity = match &join.user {
@@ -317,14 +398,15 @@ impl Hub {
         if self.db.banned(&info.meeting_id, &identity)? {
             return Err(ApiError::forbidden("banned"));
         }
+        let identity = admitted_identity.unwrap_or(identity);
         if room.sessions.len() + room.waiting.len() >= 1024 {
             return Err(ApiError::conflict("meeting_full"));
         }
         let can_unmute = room.allow_self_unmute || matches!(role, Role::Host | Role::CoHost);
         let summary = ParticipantSummary {
             peer_id: random_id(),
-            user_id: join.user,
             display_name: name.to_owned(),
+            user_id: join.user,
             avatar_url: None,
             role,
             audio_muted: true,
@@ -333,6 +415,8 @@ impl Hub {
             screen_sharing: false,
             hand_raised: false,
             speaking_level: 0.0,
+            personal_agent_count: 0,
+            personal_agents: Vec::new(),
         };
         let peer = Peer {
             summary: summary.clone(),
@@ -341,13 +425,14 @@ impl Hub {
             created: Instant::now(),
             can_unmute,
         };
-        if role == Role::Guest && room.record.info.guest_join_policy == GuestJoinPolicy::WaitingRoom
+        if !resumed && role == Role::Guest && info.guest_join_policy == GuestJoinPolicy::WaitingRoom
         {
             let wait_id = summary.peer_id;
-            let wait_ticket = room.ticket();
+            let wait_ticket =
+                sign_wait_ticket(cfg.secret().as_bytes(), &peer.claims(info, WAIT_TTL));
             let arrival = Event::WaitingGuestArrived {
                 wait_id: wait_id.clone(),
-                display_name: name.to_owned(),
+                display_name: summary.display_name,
                 joined_at_ms: now_ms(),
             };
             for host in room.sessions.values().filter(|p| p.moderator()) {
@@ -369,7 +454,7 @@ impl Hub {
                 meeting_title: room.record.info.title.clone(),
             });
         }
-        let session_ticket = room.ticket();
+        let session_ticket = peer.admit(cfg, &self.db, &room.record)?;
         room.sessions.insert(session_ticket.clone(), peer);
         Ok(JoinMeetingOutcome::Joined {
             session_ticket,
@@ -466,9 +551,6 @@ impl Room {
         Ok(())
     }
 
-    pub fn ticket(&self) -> String {
-        format!("{}.{}", self.record.info.meeting_code, random_id())
-    }
     pub fn info(&self) -> MeetingInfo {
         let mut info = self.record.info.clone();
         sanitize(&mut info);
@@ -626,6 +708,7 @@ mod tests {
                     ip: IpAddr::from([127, 0, 0, 1]),
                     pass: info.passcode,
                     token: None,
+                    resume_ticket: None,
                     matrix_rtc: false,
                 },
             )

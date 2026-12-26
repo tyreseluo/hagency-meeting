@@ -1,6 +1,7 @@
 use crate::{
     hub::{Hub, Room},
-    ApiError, Result,
+    store::Store,
+    ApiError, Config, Result,
 };
 use hagency_meet_proto::{
     GuestJoinPolicy, HostControlCommand as Command, ParticipantRole as Role,
@@ -9,7 +10,7 @@ use hagency_meet_proto::{
 use std::time::Instant;
 
 impl Hub {
-    pub fn control(&mut self, code: &str, ticket: &str, cmd: Command) -> Result<()> {
+    pub fn control(&mut self, cfg: &Config, code: &str, ticket: &str, cmd: Command) -> Result<()> {
         let room = self.rooms.get_mut(code).ok_or(ApiError::MISSING)?;
         let actor = room
             .sessions
@@ -66,9 +67,13 @@ impl Hub {
                     true
                 });
             }
-            Command::AdmitAllWaiting => room.decide(None, true)?,
-            Command::AdmitWaiting { wait_id } => room.decide(Some(&wait_id), true)?,
-            Command::RejectWaiting { wait_id } => room.decide(Some(&wait_id), false)?,
+            Command::AdmitAllWaiting => room.decide(cfg, &self.db, None, true)?,
+            Command::AdmitWaiting { wait_id } => {
+                room.decide(cfg, &self.db, Some(&wait_id), true)?
+            }
+            Command::RejectWaiting { wait_id } => {
+                room.decide(cfg, &self.db, Some(&wait_id), false)?
+            }
             Command::MutePeer { ref peer_id }
             | Command::RequestUnmute { ref peer_id }
             | Command::SetPeerUnmuteAllowed { ref peer_id, .. }
@@ -162,30 +167,27 @@ impl Room {
             self.broadcast(event)
         }
     }
-    fn decide(&mut self, id: Option<&str>, admitted: bool) -> Result<()> {
+    fn decide(&mut self, cfg: &Config, db: &Store, id: Option<&str>, admitted: bool) -> Result<()> {
         let mut found = false;
         for w in self.waiting.values_mut().filter(|w| w.valid()) {
-            if !w
+            let Some(peer) = w
                 .peer
                 .as_ref()
-                .is_some_and(|p| id.is_none_or(|id| id == p.summary.peer_id))
-            {
+                .filter(|p| id.is_none_or(|id| id == p.summary.peer_id))
+            else {
                 continue;
-            }
+            };
+            let session_ticket = admitted
+                .then(|| peer.admit(cfg, db, &self.record))
+                .transpose()?;
             let mut p = w.peer.take().expect("checked above");
             found = true;
             w.created = Instant::now();
-            let session_ticket = admitted.then(|| {
-                let t = format!(
-                    "{}.{}",
-                    self.record.info.meeting_code,
-                    crate::auth::random_id()
-                );
+            if let Some(ticket) = &session_ticket {
                 p.created = w.created;
                 p.set_unmute_allowed(self.allow_self_unmute);
-                self.sessions.insert(t.clone(), p);
-                t
-            });
+                self.sessions.insert(ticket.clone(), p);
+            }
             // A decision can race the browser opening its waiting WebSocket.
             w.decision.send_replace(Some(Event::WaitingRoomDecision {
                 admitted,

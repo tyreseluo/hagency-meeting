@@ -48,6 +48,7 @@ pub(crate) fn routes() -> Router<App> {
         .route("/api/v1/meetings/{code}/preview", get(preview))
         .route("/api/v1/meetings/{code}/join", post(join))
         .route("/api/v1/meetings/{code}/join-guest", post(guest))
+        .route("/api/v1/meetings/{code}/guest-join", post(guest))
         .route("/api/v1/meetings/{code}/control", post(control))
         .route("/api/v1/ws", get(ws::upgrade))
         .route("/matrix-rtc/sfu/get", post(matrix_rtc))
@@ -159,6 +160,7 @@ async fn join(
         ip: app.client_ip(addr.ip(), &headers),
         pass: req.passcode,
         token: req.pwd_token.or(invite.pwd),
+        resume_ticket: None,
         matrix_rtc: false,
     };
     app.run(move |hub, cfg| hub.join(cfg, &code, args).map(Json))
@@ -179,6 +181,7 @@ async fn guest(
         ip: app.client_ip(addr.ip(), &headers),
         pass: req.passcode,
         token: None,
+        resume_ticket: req.resume_ticket,
         matrix_rtc: false,
     };
     app.run(move |hub, cfg| hub.join(cfg, &code, args).map(Json))
@@ -211,7 +214,7 @@ async fn control(
     let ticket = ticket
         .or_else(|| bearer(&headers).map(str::to_owned))
         .ok_or(ApiError::TICKET)?;
-    app.run(move |hub, _| hub.control(&code, &ticket, cmd))
+    app.run(move |hub, cfg| hub.control(cfg, &code, &ticket, cmd))
         .await?;
     Ok(Json(json!({"ok":true})))
 }
@@ -281,6 +284,7 @@ async fn matrix_rtc(
                 ip,
                 pass: None,
                 token: None,
+                resume_ticket: None,
                 matrix_rtc: true,
             },
         )?;
