@@ -15,6 +15,21 @@ Use `media::HardwareVideoCodec` for encoder and decoder hooks. Dispatch expensiv
 
 WebRTC uses bundled host candidates on the WebSocket route, UDP and active ICE-TCP. The SFU must advertise reachable addresses. Client-side TURN allocation and STUN server-reflexive gathering are not implemented. Each SSRC has its own reorder buffer and codec state. Audio uses 20 ms packets with 48 kHz Opus when supplied by the host, 16 kHz G.722 via nanoaudio-g722, or G.711. The audio callbacks, resampling, jitter buffer and built-in codecs use fixed storage after initialization. The network stack allocates RTP packets. Native Opus is required for streams sent exclusively as Opus.
 
+## Simulate a meeting
+
+Use a test room where you can admit guests and post chat messages. Open the receiving clients first to see the greetings. Run this from the workspace root with your meeting code and PIN.
+
+```sh
+cargo run -p hagency-rtc --example simulate_multiparty -- \
+  --url http://127.0.0.1:8090 --code 123-456-782 --pin 003210 --count 3
+```
+
+The URL defaults to `HAGENCY_MEET_URL` or `http://127.0.0.1:8090`. Compact nine-digit codes work too. An invitation's `?pwd=` token can be supplied as `--pwd TOKEN` instead of the six-digit PIN. Both appear in process arguments. Use disposable test credentials.
+
+Each guest sends one greeting, a 320×176 animated camera at 12 fps and 2.5 seconds of soft G.722 audio on a rotating four-second schedule. The default is three guests. Use `--count 1` through `--count 8`. The second guest also presents a 640×352 dashboard at 8 fps. Use `--no-share-screen` for a camera gallery or `--share-screen` to enable presentation with a single guest. The host must allow guest screen sharing. The presenter follows live permission changes automatically.
+
+Video uses `synthetic::encode_cavlc_i16x16_annex_b` with one YCbCr triplet per flat 16×16 tile, skipping the intermediate NV12 buffer. Every frame is a constrained baseline IDR. The simulation ends after `--duration-secs` (default 1800), Ctrl+C, SIGTERM on Unix, or meeting end.
+
 ## Makepad JIT builds
 
 On OpenHarmony, TLS and WebRTC use the pure Rust rind providers. Other targets use AWS-LC through rustls and str0m, with native compilation enabled by Makepad's `--allow-c`. Both configurations use bundled WebPKI roots.

@@ -118,6 +118,8 @@ impl AudioCodec {
 }
 
 struct Listener {
+    peer_id: String,
+    level: f32,
     codec: Codec,
     state: AudioCodec,
     buffer: JitterBuffer,
@@ -271,6 +273,8 @@ impl Engine {
             peer.buffer.render(&mut pcm, |bytes, out| {
                 peer.state.decode(peer.codec, bytes, out)
             });
+            // Match the browser meter's full-scale reference of 24/128.
+            peer.level = (rms(&pcm) * (128. / 24.)).min(1.);
             for (dst, s) in mix.iter_mut().zip(pcm) {
                 *dst += s
             }
@@ -318,6 +322,10 @@ impl Engine {
         Some(rms(&pcm))
     }
 
+    pub fn remote_levels(&self) -> impl Iterator<Item = (&str, f32)> {
+        self.audio.values().map(|a| (a.peer_id.as_str(), a.level))
+    }
+
     fn receive(&mut self, p: RtpPacket) {
         let h = &p.header;
         let Some(params) = self
@@ -335,13 +343,21 @@ impl Engine {
                 return;
             }
             let opus = self.opus;
-            let new = || Listener {
+            let rtc = &mut self.rtc;
+            let mut new = || Listener {
+                peer_id: {
+                    let mid = rtc.direct_api().stream_rx(&h.ssrc).map(|rx| rx.mid());
+                    mid.and_then(|mid| rtc.media(mid))
+                        .map(|m| m.stream_id().to_owned())
+                        .unwrap_or_default()
+                },
+                level: 0.,
                 codec,
                 state: AudioCodec::new(opus),
                 buffer: JitterBuffer::default(),
                 last: Instant::now(),
             };
-            let peer = self.audio.entry(h.ssrc).or_insert_with(new);
+            let peer = self.audio.entry(h.ssrc).or_insert_with(&mut new);
             if peer.codec != codec {
                 *peer = new()
             }
