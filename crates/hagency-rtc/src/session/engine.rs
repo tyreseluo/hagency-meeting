@@ -1,22 +1,23 @@
 //! The only owner of str0m and codec state is the RTC thread.
-use super::{transport::Transport, Result};
+use super::{quality::Quality, transport::Transport, NetworkQualitySnapshot, Result};
 use crate::{
     audio::*,
     media::{MediaBridge, VideoAccessUnit},
-    rtp_h264::{packetize, Depacketizer},
+    rtp_h264::{is_refresh, packetize, Depacketizer},
 };
+use arc_swap::ArcSwap;
 // Pin str0m's transitive parser to the JIT-compatible source in Cargo.toml.
 use combine as _;
 use std::{
     collections::HashMap,
     net::SocketAddr,
     sync::{atomic::Ordering, Arc},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use str0m::{
     change::{SdpAnswer, SdpOffer, SdpPendingOffer},
     format::Codec,
-    media::{Direction, KeyframeRequestKind, MediaKind, Mid, Pt},
+    media::{Direction, KeyframeRequestKind, MediaKind, MediaTime, Mid, Pt},
     net::{Protocol, Receive, TcpType},
     rtp::{RtpPacket, RtpWrite, Ssrc},
     Candidate, Event, Input, Output, Rtc,
@@ -117,7 +118,46 @@ impl AudioCodec {
     }
 }
 
+struct VideoReceiver {
+    mid: Mid,
+    peer_id: String,
+    screen: bool,
+    dep: Depacketizer,
+    last: Instant,
+    time: MediaTime,
+}
+impl VideoReceiver {
+    fn deliver(&mut self, now: Instant, ssrc: Ssrc, rtc: &mut Rtc, media: &MediaBridge) {
+        while let Some((ts, annex_b)) = self.dep.pop_ready() {
+            // A repaired packet can release a later frame. Keep its own RTP
+            // timestamp, extended across wrap relative to the incoming packet.
+            let delta = ts.wrapping_sub(self.time.numer() as u32) as i32;
+            let time = MediaTime::new(
+                self.time.numer().saturating_add_signed(i64::from(delta)),
+                self.time.frequency(),
+            );
+            if !media.receive(VideoAccessUnit {
+                peer_id: self.peer_id.clone(),
+                is_screen_share: self.screen,
+                pts_us: time.as_micros(),
+                annex_b,
+            }) {
+                self.dep.request_recovery();
+                while self.dep.pop_ready().is_some() {}
+                break;
+            }
+        }
+        if self.dep.take_pli_at(now) {
+            if let Some(stream) = rtc.direct_api().stream_rx(&ssrc) {
+                stream.request_keyframe(KeyframeRequestKind::Pli);
+            }
+        }
+    }
+}
+
 struct Listener {
+    mid: Option<Mid>,
+    clock: u32,
     peer_id: String,
     level: f32,
     codec: Codec,
@@ -137,7 +177,11 @@ pub(super) struct Engine {
     mic: AudioCodec,
     drift: Resampler,
     audio: HashMap<Ssrc, Listener>,
-    video: HashMap<Ssrc, (Depacketizer, Instant)>,
+    video: HashMap<Ssrc, VideoReceiver>,
+    video_deadline: Option<Instant>,
+    first_track: usize,
+    quality: Quality,
+    pub snapshot: Arc<ArcSwap<NetworkQualitySnapshot>>,
     pub enabled: [bool; 3],
 }
 
@@ -150,6 +194,7 @@ impl Engine {
         let mut config = Rtc::builder()
             .set_crypto_provider(crypto_provider())
             .set_rtp_mode(true)
+            .set_stats_interval(Some(Duration::from_secs(1)))
             .clear_codecs()
             .enable_opus(opus.is_some(), false)
             .enable_g722(true, false)
@@ -179,6 +224,10 @@ impl Engine {
             drift: Resampler::default(),
             audio: HashMap::new(),
             video: HashMap::new(),
+            video_deadline: None,
+            first_track: 0,
+            quality: Quality::default(),
+            snapshot: Arc::new(ArcSwap::from_pointee(NetworkQualitySnapshot::default())),
             enabled: [false; 3],
         })
     }
@@ -259,6 +308,97 @@ impl Engine {
             self.seq[i] += 1;
         }
     }
+    pub fn set_enabled(&mut self, enabled: [bool; 3]) {
+        for track in 0..2 {
+            if enabled[track + 1] != self.enabled[track + 1] {
+                self.media.restart_video(track);
+            }
+        }
+        self.enabled = enabled;
+    }
+
+    /// Notify permits coalesce. Alternate the first track and yield to the
+    /// socket/audio select after at most two AUs per track.
+    pub fn drain_video(&mut self) {
+        if !self.rtc.is_connected() {
+            return;
+        }
+        let first = self.first_track;
+        self.first_track ^= 1;
+        for _ in 0..2 {
+            for track in [first, first ^ 1] {
+                let i = track + 1;
+                if !self.enabled[i] {
+                    continue;
+                }
+                let Some((mid, pt, _)) = self.selected(i) else {
+                    continue;
+                };
+                let Some(unit) = self.media.outgoing[track].pop() else {
+                    continue;
+                };
+                if self.media.need_refresh[track].swap(false, Ordering::AcqRel)
+                    && !is_refresh(&unit.annex_b)
+                {
+                    self.media.need_refresh[track].store(true, Ordering::Release);
+                    self.media.idr[track].store(true, Ordering::Release);
+                    continue;
+                }
+                let Ok(payloads) = packetize(&unit.annex_b) else {
+                    self.media.restart_video(track);
+                    continue;
+                };
+                let ts = (unit.pts_us as u128 * 90 / 1000) as u32;
+                let last = payloads.len() - 1;
+                for (n, p) in payloads.into_iter().enumerate() {
+                    self.write(i, mid, pt, ts, n == last, p);
+                }
+            }
+        }
+        if (0..2).any(|t| {
+            self.enabled[t + 1]
+                && !self.media.outgoing[t].is_empty()
+                && self.selected(t + 1).is_some()
+        }) {
+            self.media.video_ready.notify_one();
+        }
+    }
+
+    pub fn drain_recovery(&mut self) {
+        let now = Instant::now();
+        for _ in 0..64 {
+            let Some((peer, screen)) = self.media.next_recovery() else {
+                break;
+            };
+            for (&ssrc, video) in &mut self.video {
+                if video.peer_id == peer && video.screen == screen {
+                    video.dep.request_recovery();
+                    video.deliver(now, ssrc, &mut self.rtc, &self.media);
+                    if let Some(deadline) = video.dep.deadline() {
+                        self.video_deadline =
+                            Some(self.video_deadline.unwrap_or(deadline).min(deadline));
+                    }
+                }
+            }
+        }
+    }
+
+    fn expire_gaps(&mut self, now: Instant) {
+        if self.video_deadline.is_none_or(|deadline| deadline > now) {
+            return;
+        }
+        self.video_deadline = None;
+        for (&ssrc, video) in &mut self.video {
+            if video.dep.deadline().is_some_and(|deadline| deadline <= now) {
+                video.dep.expire(now);
+                video.deliver(now, ssrc, &mut self.rtc, &self.media);
+            }
+            if let Some(deadline) = video.dep.deadline() {
+                self.video_deadline = Some(self.video_deadline.unwrap_or(deadline).min(deadline));
+            }
+        }
+    }
+
     pub fn tick(&mut self) -> Option<f32> {
         if !self.rtc.is_connected() {
             return None;
@@ -267,7 +407,7 @@ impl Engine {
         self.audio
             .retain(|_, listener| listener.last.elapsed().as_secs() < 5);
         self.video
-            .retain(|_, (_, last)| last.elapsed().as_secs() < 10);
+            .retain(|_, video| video.last.elapsed().as_secs() < 10);
         for peer in self.audio.values_mut() {
             let mut pcm = [0.; SAMPLES];
             peer.buffer.render(&mut pcm, |bytes, out| {
@@ -286,24 +426,6 @@ impl Engine {
             let mut adjusted = [0.; SAMPLES + 4];
             let n = self.drift.process(&mix, &mut adjusted, 48000, 48000, ppm);
             self.media.audio.push_playback(&adjusted[..n])
-        }
-        for i in 1..=2 {
-            if !self.enabled[i] {
-                while self.media.outgoing[i - 1].pop().is_some() {}
-                continue;
-            }
-            let Some((mid, pt, _)) = self.selected(i) else {
-                continue;
-            };
-            if let Some(unit) = self.media.outgoing[i - 1].pop() {
-                if let Ok(payloads) = packetize(&unit.annex_b) {
-                    let ts = (unit.pts_us as u128 * 90 / 1000) as u32;
-                    let last = payloads.len() - 1;
-                    for (n, p) in payloads.into_iter().enumerate() {
-                        self.write(i, mid, pt, ts, n == last, p)
-                    }
-                }
-            }
         }
         self.ticks = self.ticks.wrapping_add(1);
         let mut pcm = [0.; SAMPLES];
@@ -344,18 +466,21 @@ impl Engine {
             }
             let opus = self.opus;
             let rtc = &mut self.rtc;
-            let mut new = || Listener {
-                peer_id: {
-                    let mid = rtc.direct_api().stream_rx(&h.ssrc).map(|rx| rx.mid());
-                    mid.and_then(|mid| rtc.media(mid))
+            let mut new = || {
+                let mid = rtc.direct_api().stream_rx(&h.ssrc).map(|rx| rx.mid());
+                Listener {
+                    mid,
+                    clock: p.time.denom(),
+                    peer_id: mid
+                        .and_then(|mid| rtc.media(mid))
                         .map(|m| m.stream_id().to_owned())
-                        .unwrap_or_default()
-                },
-                level: 0.,
-                codec,
-                state: AudioCodec::new(opus),
-                buffer: JitterBuffer::default(),
-                last: Instant::now(),
+                        .unwrap_or_default(),
+                    level: 0.,
+                    codec,
+                    state: AudioCodec::new(opus),
+                    buffer: JitterBuffer::default(),
+                    last: Instant::now(),
+                }
             };
             let peer = self.audio.entry(h.ssrc).or_insert_with(&mut new);
             if peer.codec != codec {
@@ -367,31 +492,34 @@ impl Engine {
             if self.video.len() >= 64 && !self.video.contains_key(&h.ssrc) {
                 return;
             }
-            let (d, last) = self
-                .video
-                .entry(h.ssrc)
-                .or_insert_with(|| (Depacketizer::default(), Instant::now()));
-            *last = Instant::now();
-            let frame = d.push(h.sequence_number, h.timestamp, h.marker, &p.payload);
-            let mid = {
-                let mut direct = self.rtc.direct_api();
-                let Some(rx) = direct.stream_rx(&h.ssrc) else {
-                    return;
-                };
-                if d.take_pli() {
-                    rx.request_keyframe(KeyframeRequestKind::Pli)
+            let now = Instant::now();
+            let video = match self.video.entry(h.ssrc) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let Some(mid) = self.rtc.direct_api().stream_rx(&h.ssrc).map(|rx| rx.mid())
+                    else {
+                        return;
+                    };
+                    let Some(m) = self.rtc.media(mid) else { return };
+                    let stream = m.stream_id();
+                    e.insert(VideoReceiver {
+                        mid,
+                        peer_id: stream.trim_end_matches("-screen").to_owned(),
+                        screen: stream.ends_with("-screen") || m.track_id().contains("screen"),
+                        dep: Depacketizer::default(),
+                        last: now,
+                        time: p.time,
+                    })
                 }
-                rx.mid()
             };
-            if let (Some(annex_b), Some(m)) = (frame, self.rtc.media(mid)) {
-                let stream = m.stream_id();
-                let screen = stream.ends_with("-screen") || m.track_id().contains("screen");
-                self.media.receive(VideoAccessUnit {
-                    peer_id: stream.trim_end_matches("-screen").to_owned(),
-                    is_screen_share: screen,
-                    pts_us: p.time.as_micros(),
-                    annex_b,
-                });
+            video.last = now;
+            video.time = p.time;
+            video
+                .dep
+                .push_at(now, h.sequence_number, h.timestamp, h.marker, &p.payload);
+            video.deliver(now, h.ssrc, &mut self.rtc, &self.media);
+            if let Some(deadline) = video.dep.deadline() {
+                self.video_deadline = Some(self.video_deadline.unwrap_or(deadline).min(deadline));
             }
         }
     }
@@ -411,9 +539,62 @@ impl Engine {
         Ok(())
     }
     pub async fn poll(&mut self, transport: &mut Transport) -> Result<Instant> {
+        self.expire_gaps(Instant::now());
+        let mut immediate = 0;
         loop {
             match self.rtc.poll_output()? {
-                Output::Timeout(t) => return Ok(t),
+                Output::Timeout(t) => {
+                    if let Some(sample) = self.quality.finish() {
+                        self.snapshot.store(Arc::new(if self.rtc.is_connected() {
+                            sample
+                        } else {
+                            NetworkQualitySnapshot::default()
+                        }));
+                    }
+                    // Direct RTP writes aren't eligible to transmit until
+                    // str0m advances time. Avoid another Tokio timer round.
+                    let now = Instant::now();
+                    if t <= now && immediate < 8 {
+                        immediate += 1;
+                        self.rtc.handle_input(Input::Timeout(now))?;
+                        continue;
+                    }
+                    return Ok(self.video_deadline.map_or(t, |deadline| deadline.min(t)));
+                }
+                Output::Event(Event::Connected) => {
+                    for track in 0..2 {
+                        self.media.restart_video(track);
+                    }
+                }
+                Output::Event(Event::PeerStats(s)) => self.quality.begin(s),
+                Output::Event(Event::MediaIngressStats(s)) => {
+                    let clock = self
+                        .audio
+                        .values()
+                        .find(|a| a.mid == Some(s.mid))
+                        .map(|a| a.clock)
+                        .or_else(|| {
+                            self.video
+                                .values()
+                                .find(|v| v.mid == s.mid)
+                                .map(|v| v.time.denom())
+                        });
+                    self.quality.ingress(s, clock);
+                }
+                Output::Event(Event::MediaEgressStats(s)) => {
+                    let clock = self
+                        .local
+                        .iter()
+                        .position(|&m| m == Some(s.mid))
+                        .and_then(|i| self.selected(i))
+                        .map(|(_, _, codec)| match codec {
+                            Codec::H264 => 90_000,
+                            Codec::Opus => 48_000,
+                            // G.722 uses an 8 kHz RTP clock, like G.711.
+                            _ => 8_000,
+                        });
+                    self.quality.egress(s, clock);
+                }
                 Output::Transmit(tx) => transport.send(tx).await,
                 Output::Event(Event::RtpPacket(p)) => self.receive(p),
                 Output::Event(Event::KeyframeRequest(k)) => {

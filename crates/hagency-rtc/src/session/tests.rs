@@ -34,8 +34,7 @@ async fn udp_loopback(drop_fragment: bool) {
     let camera = pattern(120000);
     let mut screen = pattern(240000);
     screen.is_screen_share = true;
-    ma.capture(camera.clone());
-    ma.capture(screen.clone());
+    let mut published = false;
     let mut dropped = false;
     let mut pli = false;
     let mut audio = false;
@@ -49,7 +48,13 @@ async fn udp_loopback(drop_fragment: bool) {
     while Instant::now() < end {
         let at = a.poll(&mut ta).await.unwrap();
         let bt = b.poll(&mut tb).await.unwrap();
+        if !published && a.rtc.is_connected() && b.rtc.is_connected() {
+            published = true;
+            ma.capture(camera.clone());
+            ma.capture(screen.clone());
+        }
         tokio::select! {
+            _=ma.video_ready.notified()=>a.drain_video(),
             data=ta.recv(&mut ba)=>{
                 let (proto,src,dst,n)=data.unwrap();
                 a.input(proto,src,dst,&ba[..n]).unwrap()
@@ -69,6 +74,8 @@ async fn udp_loopback(drop_fragment: bool) {
                                 continue;
                             }
                         }
+                        // Exercise expiry rather than successful RTX repair.
+                        109 if drop_fragment && !pli => continue,
                         9=>{assert!(n>172);encrypted_audio+=1}
                         _=>{}
                     }
@@ -580,4 +587,161 @@ async fn ice_tcp_only_srtp() {
         _=passive=>{},
         _=tokio::time::sleep(Duration::from_secs(5))=>panic!("ICE TCP handshake timed out")
     }
+}
+
+#[tokio::test]
+async fn notify_drains_two_per_track_and_decoder_pli_targets_screen_only() {
+    timeout(Duration::from_secs(5), video_wakes(false))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn full_decode_queue_requests_pli_without_a_decoder_or_audio_tick() {
+    timeout(Duration::from_secs(5), video_wakes(true))
+        .await
+        .unwrap();
+}
+
+async fn video_wakes(overflow: bool) {
+    let ip = "127.0.0.1".parse().unwrap();
+    let mut ta = Transport::bind(ip).await.unwrap();
+    let mut tb = Transport::bind(ip).await.unwrap();
+    let ma = Arc::new(MediaBridge::new(Some(Arc::new(PatternCodec))));
+    let mb = Arc::new(MediaBridge::default());
+    if overflow {
+        for pts_us in 0..64 {
+            assert!(mb.receive(crate::media::VideoAccessUnit {
+                peer_id: "other".into(),
+                is_screen_share: false,
+                pts_us,
+                annex_b: vec![0, 0, 1, 1]
+            }));
+        }
+    }
+    let mut a = Engine::new(ta.addr, ma.clone(), None).unwrap();
+    let mut b = Engine::new(tb.addr, mb.clone(), None).unwrap();
+    let answer = b.answer(&a.offer("alice").unwrap()).unwrap();
+    a.accept(&answer).unwrap();
+    a.set_enabled([true; 3]);
+    ma.capture(pattern(1000));
+    let mut ba = Box::new([0; 65536]);
+    let mut bb = Box::new([0; 65536]);
+    let mut published = false;
+    let mut requested = false;
+    loop {
+        let at = a.poll(&mut ta).await.unwrap();
+        let bt = b.poll(&mut tb).await.unwrap();
+        if !published && a.rtc.is_connected() && b.rtc.is_connected() {
+            published = true;
+            assert!(ma.outgoing[0].is_empty(), "stale pre-connect frame");
+            assert!(ma.take_keyframe_request(false));
+            assert!(ma.take_keyframe_request(true));
+            if overflow {
+                ma.capture(pattern(33000));
+                ma.video_ready.notified().await;
+                a.drain_video();
+                continue;
+            }
+            for t in 1..=3 {
+                for screen in [false, true] {
+                    let mut frame = pattern(t * 33000);
+                    frame.is_screen_share = screen;
+                    ma.capture(frame);
+                }
+            }
+            // No audio ticks in this test. One retained permit drives
+            // the first batch, re-notification must drive the second.
+            for left in [1, 0] {
+                ma.video_ready.notified().await;
+                a.drain_video();
+                assert!(ma.outgoing.iter().all(|q| q.len() == left));
+            }
+            continue;
+        }
+        if overflow && published && ma.take_keyframe_request(false) {
+            assert!(!ma.take_keyframe_request(true));
+            return;
+        }
+        if requested && ma.take_keyframe_request(true) {
+            assert!(!ma.take_keyframe_request(false));
+            break;
+        }
+        if !overflow {
+            while let Some(unit) = mb.pop_encoded() {
+                if !requested && unit.is_screen_share {
+                    requested = true;
+                    mb.request_remote_pli(&unit.peer_id, true);
+                }
+            }
+        }
+        tokio::select! {
+            _ = mb.recovery_ready.notified() => b.drain_recovery(),
+            data = ta.recv(&mut ba) => {
+                let (proto, src, dst, n) = data.unwrap();
+                a.input(proto, src, dst, &ba[..n]).unwrap();
+            }
+            data = tb.recv(&mut bb) => {
+                let (proto, src, dst, n) = data.unwrap();
+                b.input(proto, src, dst, &bb[..n]).unwrap();
+            }
+            _ = sleep_until(at.into()) => a.rtc.handle_input(Input::Timeout(Instant::now())).unwrap(),
+            _ = sleep_until(bt.into()) => b.rtc.handle_input(Input::Timeout(Instant::now())).unwrap(),
+        }
+    }
+    ma.capture(pattern(999));
+    a.set_enabled([true, false, true]);
+    ma.capture(pattern(1000));
+    a.set_enabled([true, true, true]);
+    assert!(ma.outgoing[0].is_empty());
+    assert!(ma.take_keyframe_request(false));
+}
+
+#[tokio::test]
+async fn network_quality_is_latest_only_and_resets_after_disconnect() {
+    let monitor = async {
+        let (session, mut ws, offer) = admitted_session().await;
+        assert_eq!(session.network_quality(), NetworkQualitySnapshot::default());
+        let mut transport = Transport::bind("127.0.0.1".parse().unwrap()).await.unwrap();
+        let mut peer = Engine::new(transport.addr, Arc::new(MediaBridge::default()), None).unwrap();
+        send_event(
+            &mut ws,
+            &Server::SdpAnswer {
+                sdp: peer.answer(&offer).unwrap(),
+            },
+        )
+        .await;
+        let mut buf = Box::new([0; 65536]);
+        let mut check = interval(Duration::from_millis(25));
+        loop {
+            let deadline = peer.poll(&mut transport).await.unwrap();
+            tokio::select! {
+                data = transport.recv(&mut buf) => {
+                    let (proto, src, dst, n) = data.unwrap();
+                    peer.input(proto, src, dst, &buf[..n]).unwrap();
+                }
+                _ = sleep_until(deadline.into()) => peer.rtc.handle_input(Input::Timeout(Instant::now())).unwrap(),
+                _ = check.tick() => {
+                    let quality = session.network_quality();
+                    if quality.bars != 0 {
+                        assert_eq!(quality.transport, "UDP");
+                        assert!(quality.rtt_ms.is_some());
+                        assert_eq!(session.network_quality(), quality);
+                        assert!(session.pop_signal().is_none());
+                        break;
+                    }
+                }
+            }
+        }
+        send_event(
+            &mut ws,
+            &Server::MeetingEnded {
+                reason: "done".into(),
+            },
+        )
+        .await;
+        session.closed().await;
+        assert_eq!(session.network_quality(), NetworkQualitySnapshot::default());
+    };
+    timeout(Duration::from_secs(6), monitor).await.unwrap();
 }
