@@ -169,7 +169,7 @@ impl Store {
             status: MeetingStatus::Scheduled,
             guest_join_policy: req.guest_join_policy,
             locked: false,
-            guest_screen_share_allowed: false,
+            guest_screen_share_allowed: true,
             has_passcode: true,
             passcode: None,
             pwd_token: None,

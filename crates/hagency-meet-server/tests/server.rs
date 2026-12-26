@@ -577,7 +577,8 @@ async fn sfu_accepts_browser_audio_offer_over_real_ws() {
 #[tokio::test]
 async fn native_bearer_control_and_guest_media_permissions() {
     let s = TestServer::new().await;
-    let (path, _, host) = s.room().await;
+    let (path, meeting, host) = s.room().await;
+    assert_eq!(meeting["guest_screen_share_allowed"], true);
     let guest = s
         .post(
             &format!("{path}/join-guest"),
@@ -585,8 +586,26 @@ async fn native_bearer_control_and_guest_media_permissions() {
         )
         .await;
     let mut ws = s.ws(&guest["session_ticket"], false).await;
-    let id = event(&mut ws, "welcome").await["self_peer_id"].clone();
+    let welcome = event(&mut ws, "welcome").await;
+    assert_eq!(welcome["meeting"]["guest_screen_share_allowed"], true);
+    let id = welcome["self_peer_id"].clone();
     let screen = json!({"type":"update_media_state","audio_muted":false,"video_muted":false,"screen_sharing":true});
+    send(&mut ws, screen.clone()).await;
+    assert_eq!(
+        event(&mut ws, "peer_media_updated").await["screen_sharing"],
+        true
+    );
+    s.control(
+        &path,
+        &host,
+        json!({"action":"set_guest_screen_share","allowed":false}),
+        200,
+    )
+    .await;
+    assert_eq!(
+        event(&mut ws, "peer_media_updated").await["screen_sharing"],
+        false
+    );
     send(&mut ws, screen.clone()).await;
     assert_eq!(
         event(&mut ws, "error").await["code"],
