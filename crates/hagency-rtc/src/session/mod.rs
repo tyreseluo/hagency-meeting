@@ -1,0 +1,340 @@
+mod engine;
+mod transport;
+use engine::Engine;
+use transport::Transport;
+
+use crate::{audio::OpusFactory, media::MediaBridge, DecodedVideoFrame, RtcClientEvent as Event};
+use crossbeam_queue::ArrayQueue;
+use futures_util::{SinkExt, StreamExt};
+use hagency_meet_proto::{
+    ClientSignalMsg as Client, JoinMeetingOutcome, ParticipantSummary, ServerSignalMsg as Server,
+};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use str0m::{Candidate, Input};
+use tokio::{
+    net::TcpStream,
+    sync::{mpsc, oneshot},
+    time::{interval, sleep_until, timeout, MissedTickBehavior},
+};
+use tokio_tungstenite::{
+    connect_async_tls_with_config,
+    tungstenite::{protocol::WebSocketConfig, Message},
+    Connector, MaybeTlsStream, WebSocketStream,
+};
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+struct Ui {
+    events: ArrayQueue<Event>,
+    signals: ArrayQueue<Server>,
+    media: Arc<MediaBridge>,
+}
+impl Ui {
+    fn emit(&self, event: Event) {
+        self.events.force_push(event);
+    }
+}
+
+pub struct RtcSessionController {
+    ui: Arc<Ui>,
+    commands: mpsc::Sender<Client>,
+    shutdown: Option<oneshot::Sender<()>>,
+}
+impl RtcSessionController {
+    /// Runs on a dedicated current-thread runtime. Dropping this handle
+    /// interrupts even an outstanding WebSocket handshake.
+    pub fn start(
+        join: JoinMeetingOutcome,
+        media: Arc<MediaBridge>,
+        opus: Option<OpusFactory>,
+    ) -> std::io::Result<Self> {
+        let (commands, mut rx) = mpsc::channel(64);
+        let (shutdown, stop) = oneshot::channel();
+        let ui = Arc::new(Ui {
+            events: ArrayQueue::new(128),
+            signals: ArrayQueue::new(128),
+            media,
+        });
+        let worker = ui.clone();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        std::thread::Builder::new()
+            .name("hagency-rtc".into())
+            .spawn(move || {
+                let reason = runtime.block_on(async {
+                    tokio::select! {
+                        _ = stop => "left meeting".to_string(),
+                        result = run(join, &worker, &mut rx, opus) => {
+                            result.err().map(|e| e.to_string()).unwrap_or_else(|| "closed".into())
+                        }
+                    }
+                });
+                worker.emit(Event::Disconnected { reason });
+            })?;
+        Ok(Self {
+            ui,
+            commands,
+            shutdown: Some(shutdown),
+        })
+    }
+    pub fn send(&self, msg: Client) -> std::result::Result<(), String> {
+        self.commands.try_send(msg).map_err(|e| e.to_string())
+    }
+    pub fn pop_event(&self) -> Option<Event> {
+        self.ui.events.pop()
+    }
+    /// Waiting guests, host commands, errors and other protocol notifications.
+    pub fn pop_signal(&self) -> Option<Server> {
+        self.ui.signals.pop()
+    }
+    pub fn pop_frame(&self) -> Option<DecodedVideoFrame> {
+        self.ui.media.pop_frame()
+    }
+    pub fn stop(&mut self) {
+        if let Some(stop) = self.shutdown.take() {
+            let _ = stop.send(());
+        }
+    }
+}
+impl Drop for RtcSessionController {
+    fn drop(&mut self) {
+        self.stop()
+    }
+}
+
+async fn write(ws: &mut Socket, msg: Client) -> Result<()> {
+    timeout(
+        Duration::from_secs(5),
+        ws.send(Message::Text(serde_json::to_string(&msg)?.into())),
+    )
+    .await??;
+    Ok(())
+}
+async fn read(ws: &mut Socket) -> Result<Server> {
+    loop {
+        match ws.next().await.ok_or("signaling closed")?? {
+            Message::Text(t) => return Ok(serde_json::from_str(&t)?),
+            Message::Ping(_) => ws.flush().await?,
+            Message::Close(_) => return Err("signaling closed".into()),
+            _ => {}
+        }
+    }
+}
+async fn connect(url: &str, ticket: String) -> Result<Socket> {
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(512 * 1024))
+        .max_frame_size(Some(512 * 1024));
+    let tls = Connector::Rustls(Arc::new(crate::api::tls()?));
+    let (mut ws, _) = timeout(
+        Duration::from_secs(15),
+        connect_async_tls_with_config(url, Some(config), true, Some(tls)),
+    )
+    .await??;
+    write(
+        &mut ws,
+        Client::Auth {
+            session_ticket: ticket,
+        },
+    )
+    .await?;
+    Ok(ws)
+}
+
+async fn run(
+    join: JoinMeetingOutcome,
+    ui: &Ui,
+    rx: &mut mpsc::Receiver<Client>,
+    opus: Option<OpusFactory>,
+) -> Result<()> {
+    let mut ws = match join {
+        JoinMeetingOutcome::Joined {
+            ws_url,
+            session_ticket,
+            ..
+        } => connect(&ws_url, session_ticket).await?,
+        JoinMeetingOutcome::Waiting {
+            ws_url,
+            wait_ticket,
+            meeting_title,
+            ..
+        } => {
+            ui.emit(Event::WaitingForHost { meeting_title });
+            let mut wait = connect(&ws_url, wait_ticket).await?;
+            loop {
+                match read(&mut wait).await? {
+                    Server::Pong { .. } => continue,
+                    Server::WaitingRoomDecision {
+                        admitted: true,
+                        session_ticket: Some(ticket),
+                    } => break connect(&ws_url, ticket).await?,
+                    Server::Error { message, .. } => return Err(message.into()),
+                    _ => return Err("admission declined".into()),
+                }
+            }
+        }
+    };
+    let ip = ws.get_ref().get_ref().local_addr()?.ip();
+    let mut transport = Transport::bind(ip).await?;
+    let mut engine = Engine::new(transport.addr, ui.media.clone(), opus)?;
+    let mut roster = Roster::default();
+    let mut buf: Box<[u8; 65536]> = vec![0; 65536].into_boxed_slice().try_into().unwrap();
+    let mut tick = interval(Duration::from_millis(20));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut last_level = Instant::now();
+    let mut heartbeat = interval(Duration::from_secs(15));
+    heartbeat.tick().await;
+    loop {
+        let deadline = engine.poll(&mut transport).await?;
+        if !engine.rtc.is_alive() {
+            return Err("media session closed".into());
+        }
+        tokio::select! {
+            _ = sleep_until(deadline.into()) => engine.rtc.handle_input(Input::Timeout(Instant::now()))?,
+            packet = transport.recv(&mut buf) => {
+                let (protocol, src, dst, n) = packet?;
+                engine.input(protocol, src, dst, &buf[..n])?;
+            }
+            _ = heartbeat.tick() => {
+                let elapsed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+                write(&mut ws, Client::Ping { ts_ms: elapsed.as_millis() as i64 }).await?;
+            }
+            _ = tick.tick() => {
+                if let Some(level) = engine.tick() {
+                    if last_level.elapsed() >= Duration::from_millis(100) {
+                        ui.emit(Event::LocalAudioLevel(level));
+                        last_level = Instant::now();
+                    }
+                }
+            }
+            Some(cmd) = rx.recv(), if !roster.own.is_empty() => {
+                // Stop immediately. Start only after the server confirms permission.
+                if let Client::UpdateMediaState { audio_muted, video_muted, screen_sharing } = &cmd {
+                    engine.enabled[0] &= !*audio_muted;
+                    engine.enabled[1] &= !*video_muted;
+                    engine.enabled[2] &= *screen_sharing;
+                }
+                write(&mut ws, cmd).await?;
+            }
+            msg = read(&mut ws) => {
+                roster.apply(msg?, &mut engine, ui, &mut ws).await?;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Roster {
+    own: String,
+    peers: Vec<ParticipantSummary>,
+}
+impl Roster {
+    async fn apply(
+        &mut self,
+        msg: Server,
+        engine: &mut Engine,
+        ui: &Ui,
+        ws: &mut Socket,
+    ) -> Result<()> {
+        let Self { own, peers } = self;
+        match msg {
+            Server::Welcome {
+                self_peer_id,
+                meeting,
+                participants,
+                ..
+            } => {
+                *own = self_peer_id;
+                *peers = participants;
+                let me = peers
+                    .iter()
+                    .find(|p| p.peer_id == *own)
+                    .ok_or("missing participant")?
+                    .clone();
+                engine.enabled = [!me.audio_muted, !me.video_muted, me.screen_sharing];
+                ui.emit(Event::Connected {
+                    meeting,
+                    self_participant: me,
+                });
+                ui.emit(Event::ParticipantsChanged(peers.clone()));
+                write(
+                    ws,
+                    Client::SdpOffer {
+                        sdp: engine.offer(own)?,
+                    },
+                )
+                .await?;
+            }
+            Server::SdpOffer { sdp } => {
+                write(
+                    ws,
+                    Client::SdpAnswer {
+                        sdp: engine.answer(&sdp)?,
+                    },
+                )
+                .await?
+            }
+            Server::SdpAnswer { sdp } => engine.accept(&sdp)?,
+            Server::IceCandidate { candidate, .. } => {
+                let raw = candidate.trim();
+                if let Ok(c) = Candidate::from_sdp_string(raw.strip_prefix("a=").unwrap_or(raw)) {
+                    engine.rtc.add_remote_candidate(c)
+                }
+            }
+            Server::ChatBroadcast {
+                sender_name,
+                text,
+                sent_at_ms,
+                ..
+            } => ui.emit(Event::ChatReceived {
+                sender_name,
+                text,
+                sent_at_ms,
+            }),
+            Server::PeerJoined { participant } => {
+                peers.retain(|p| p.peer_id != participant.peer_id);
+                peers.push(participant);
+                ui.emit(Event::ParticipantsChanged(peers.clone()));
+            }
+            Server::PeerLeft { peer_id, reason } => {
+                if peer_id == *own {
+                    return Err(reason.into());
+                }
+                peers.retain(|p| p.peer_id != peer_id);
+                ui.emit(Event::ParticipantsChanged(peers.clone()));
+            }
+            Server::PeerMediaUpdated {
+                peer_id,
+                audio_muted,
+                video_muted,
+                screen_sharing,
+                hand_raised,
+                speaking_level,
+            } => {
+                if peer_id == *own {
+                    engine.enabled = [!audio_muted, !video_muted, screen_sharing]
+                }
+                if let Some(p) = peers.iter_mut().find(|p| p.peer_id == peer_id) {
+                    p.audio_muted = audio_muted;
+                    p.video_muted = video_muted;
+                    p.screen_sharing = screen_sharing;
+                    p.hand_raised = hand_raised;
+                    p.speaking_level = speaking_level;
+                    ui.emit(Event::ParticipantsChanged(peers.clone()));
+                }
+            }
+            Server::MeetingEnded { reason } => return Err(reason.into()),
+            Server::Error { message, .. } if own.is_empty() => return Err(message.into()),
+            other => {
+                ui.signals.force_push(other);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;
