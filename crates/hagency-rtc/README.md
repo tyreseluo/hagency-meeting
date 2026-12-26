@@ -19,7 +19,7 @@ WebRTC uses bundled host candidates on the WebSocket route, UDP and active ICE-T
 
 On OpenHarmony, TLS and WebRTC use the pure Rust rind providers. Other targets use AWS-LC through rustls and str0m, with native compilation enabled by Makepad's `--allow-c`. Both configurations use bundled WebPKI roots.
 
-The workspace patches SCTP and X.509 address imports to use `std::net` and pins the SDP parser to the patched `combine 4.6.7`. Cargo applies patches from the consuming workspace root. An application using this crate through Git should also patch `sctp-proto`, `x509-cert` and `combine` to the same Git revision. The desktop app currently locks `cpufeatures 0.3.0`. With `0.3.2`, the JIT's rustc shim could not produce the target-feature list for that crate's build script.
+The workspace patches SCTP and X.509 address imports to use `std::net` and pins the SDP parser to the patched `combine 4.6.7`. Cargo applies patches from the consuming workspace root. An application using this crate through Git should also patch `sctp-proto`, `dimpl` and `combine` to the same Git revision. Only `dimpl` references the vendored `x509-cert 0.3` by path, so consumers of `x509-cert 0.2` still resolve through crates.io. The desktop app currently locks `cpufeatures 0.3.0`. With `0.3.2`, the JIT's rustc shim could not produce the target-feature list for that crate's build script.
 
 ## Verification
 

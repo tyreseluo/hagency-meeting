@@ -1,5 +1,5 @@
 [workspace]
-exclude = ["vendor/sctp-proto", "vendor/x509-cert", "vendor/combine"]
+exclude = ["vendor/sctp-proto", "vendor/dimpl", "vendor/x509-cert", "vendor/combine"]
 resolver = "2"
 members = [
     "crates/hagency-meet-proto",
@@ -27,5 +27,5 @@ repository = "https://github.com/tyreseluo/hagency-meet"
 
 [patch.crates-io]
 sctp-proto = { path = "vendor/sctp-proto" }
-x509-cert = { path = "vendor/x509-cert" }
+dimpl = { path = "vendor/dimpl" }
 combine = { path = "vendor/combine" }
