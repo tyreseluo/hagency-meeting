@@ -268,6 +268,9 @@ pub struct CreateMeetingRequest {
     pub use_pmi: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passcode: Option<String>,
+    /// Separate six-digit credential for claiming the host role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_passcode: Option<String>,
     #[serde(default)]
     pub guest_join_policy: GuestJoinPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -297,6 +300,11 @@ pub struct MeetingInfo {
     pub has_passcode: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passcode: Option<String>,
+    #[serde(default)]
+    pub has_host_passcode: bool,
+    /// Only include this credential in responses to an authorized host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_passcode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pwd_token: Option<String>,
     pub join_url: String,
@@ -348,6 +356,9 @@ pub struct ParticipantSummary {
     pub avatar_url: Option<String>,
     pub role: ParticipantRole,
     pub audio_muted: bool,
+    /// True when the participant cannot unmute themselves.
+    #[serde(default)]
+    pub unmute_blocked: bool,
     pub video_muted: bool,
     pub screen_sharing: bool,
     pub hand_raised: bool,
@@ -403,17 +414,43 @@ pub enum JoinMeetingOutcome {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum HostControlCommand {
-    MuteAll { allow_self_unmute: bool },
-    MutePeer { peer_id: String },
-    RequestUnmute { peer_id: String },
-    KickPeer { peer_id: String, ban_rejoin: bool },
-    AdmitWaiting { wait_id: String },
-    RejectWaiting { wait_id: String },
+    MuteAll {
+        allow_self_unmute: bool,
+    },
+    MutePeer {
+        peer_id: String,
+    },
+    RequestUnmute {
+        peer_id: String,
+    },
+    SetPeerUnmuteAllowed {
+        peer_id: String,
+        allow_self_unmute: bool,
+    },
+    KickPeer {
+        peer_id: String,
+        ban_rejoin: bool,
+    },
+    AdmitWaiting {
+        wait_id: String,
+    },
+    RejectWaiting {
+        wait_id: String,
+    },
     AdmitAllWaiting,
-    SetLocked { locked: bool },
-    SetWaitingRoom { enabled: bool },
-    SetGuestScreenShare { allowed: bool },
-    SetCoHost { peer_id: String, is_cohost: bool },
+    SetLocked {
+        locked: bool,
+    },
+    SetWaitingRoom {
+        enabled: bool,
+    },
+    SetGuestScreenShare {
+        allowed: bool,
+    },
+    SetCoHost {
+        peer_id: String,
+        is_cohost: bool,
+    },
     EndMeetingForAll,
 }
 
@@ -462,6 +499,9 @@ pub enum ClientSignalMsg {
     HostControl {
         command: HostControlCommand,
     },
+    ClaimHost {
+        host_passcode: String,
+    },
     Ping {
         ts_ms: i64,
     },
@@ -501,10 +541,24 @@ pub enum ServerSignalMsg {
     PeerMediaUpdated {
         peer_id: String,
         audio_muted: bool,
+        #[serde(default)]
+        unmute_blocked: bool,
         video_muted: bool,
         screen_sharing: bool,
         hand_raised: bool,
         speaking_level: f32,
+    },
+    PeerRoleUpdated {
+        peer_id: String,
+        role: ParticipantRole,
+    },
+    /// Private reply to the claimant. Broadcast role changes via PeerRoleUpdated.
+    HostClaimResult {
+        approved: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_passcode: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     ScreenShareRequested {
         request_id: String,
@@ -560,6 +614,7 @@ pub struct MatrixMeetingInviteContent {
     pub meeting_id: String,
     pub meeting_code: String,
     pub title: String,
+    #[serde(default)]
     pub host_user_id: String,
     pub host_display_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -567,6 +622,8 @@ pub struct MatrixMeetingInviteContent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduled_end_ts: Option<i64>,
     pub has_passcode: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passcode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pwd_token: Option<String>,
     pub join_url: String,

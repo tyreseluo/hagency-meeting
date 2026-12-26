@@ -577,10 +577,29 @@ fn malformed_discovery_is_ignored() {
 }
 
 #[test]
-fn matrix_invite_round_trip_omits_plaintext_passcode() {
-    let invite = MatrixMeetingInviteContent::from_meeting(&meeting()).unwrap();
+fn anonymous_matrix_invite_shares_only_the_participant_passcode() {
+    let mut info = meeting();
+    info.host_user_id = None;
+    info.passcode = Some("916623".into());
+    info.has_host_passcode = true;
+    info.host_passcode = Some("004357".into());
+    info.join_url = format!("https://example.org/team/j/{CODE}?pwd={TOKEN}");
+    let invite = MatrixMeetingInviteContent::from_meeting(&info).unwrap();
+    assert!(invite.host_user_id.is_empty());
+    assert_eq!(invite.host_display_name, info.host_display_name);
+    assert_eq!(invite.passcode.as_deref(), Some("916623"));
+    assert_eq!(
+        invite.body,
+        "Falcon 产品例会 · 会议号 839-204-518 · 密码 916623"
+    );
+    assert_eq!(
+        invite.join_url,
+        format!("https://example.org/team/j/{CODE}")
+    );
+    assert_eq!(invite.pwd_token, None);
     let raw = serde_json::to_string(&invite).unwrap();
-    assert!(!raw.contains("001234"));
+    assert!(!raw.contains("host_passcode"));
+    assert!(!raw.contains("004357"));
     assert!(!raw.contains(TOKEN));
     assert!(!raw.contains("?pwd="));
     assert_eq!(
@@ -592,6 +611,89 @@ fn matrix_invite_round_trip_omits_plaintext_passcode() {
         MatrixMeetingInviteContent::parse(&event.to_string()),
         Some(invite)
     );
+}
+
+#[test]
+fn legacy_matrix_card_can_omit_host_id_and_participant_passcode() {
+    let raw = json!({
+        "meeting_id": "meet-1", "meeting_code": CODE, "title": "Sync",
+        "host_display_name": "Alice", "has_passcode": true,
+        "join_url": format!("https://example.org/j/{CODE}"),
+        "body": "Alice · Sync · 839-204-518"
+    });
+    let invite = MatrixMeetingInviteContent::parse(&raw.to_string()).unwrap();
+    assert!(invite.host_user_id.is_empty());
+    assert_eq!(invite.passcode, None);
+    assert_eq!(invite.body, raw["body"]);
+    assert!(serde_json::to_value(invite)
+        .unwrap()
+        .get("passcode")
+        .is_none());
+}
+
+#[test]
+fn matrix_card_omits_invalid_or_unavailable_participant_passcodes() {
+    let mut info = meeting();
+    info.has_host_passcode = true;
+    info.host_passcode = Some("004357".into());
+    for value in [
+        None,
+        Some(""),
+        Some("00123"),
+        Some("0012345"),
+        Some("12a456"),
+        Some("１２３４５６"),
+    ] {
+        info.passcode = value.map(str::to_owned);
+        let card = MatrixMeetingInviteContent::from_meeting(&info).unwrap();
+        assert_eq!(card.passcode, None);
+        assert_eq!(card.body, "Falcon 产品例会 · 会议号 839-204-518");
+        assert_eq!(card.host_user_id, "@alice:example.org");
+        assert!(!serde_json::to_string(&card).unwrap().contains("004357"));
+    }
+}
+
+#[test]
+fn matrix_card_parser_trims_valid_digits_and_rejects_malformed_passcodes() {
+    let mut card = MatrixMeetingInviteContent::from_meeting(&meeting()).unwrap();
+    card.passcode = Some("  001234\n".into());
+    let parsed = MatrixMeetingInviteContent::parse(&serde_json::to_string(&card).unwrap()).unwrap();
+    assert_eq!(parsed.passcode.as_deref(), Some("001234"));
+    for raw in [
+        "",
+        "  ",
+        "12345",
+        "1234567",
+        "12 3456",
+        "１２３４５６",
+        "12345a",
+    ] {
+        card.passcode = Some(raw.into());
+        assert!(
+            MatrixMeetingInviteContent::parse(&serde_json::to_string(&card).unwrap()).is_none()
+        );
+    }
+}
+
+#[test]
+fn participant_invites_never_fall_back_to_host_passcode() {
+    let mut info = meeting();
+    info.has_host_passcode = true;
+    info.host_passcode = Some("004357".into());
+    info.join_url = format!("https://example.org/j/{CODE}?host_passcode=004357");
+    info.deep_link_url = format!("hagency://meet/{CODE}?passcode=004357");
+    for value in [Some("916623"), None, Some("123")] {
+        info.passcode = value.map(str::to_owned);
+        for locale in [InviteLocale::ZhCn, InviteLocale::EnUs] {
+            let text = format_invite_text(&info, locale);
+            assert!(!text.contains("004357"));
+            assert!(!text.contains("host_passcode"));
+            assert_eq!(
+                parse_invite_from_text(&text).passcode.as_deref(),
+                value.filter(|p| validate_passcode(p))
+            );
+        }
+    }
 }
 
 #[test]
@@ -957,6 +1059,172 @@ fn screen_share_and_recording_server_wire_contract() {
                 by_name: None,
             },
             json!({"type":"recording_state_changed","recording_active":false}),
+        ),
+    ] {
+        assert_eq!(serde_json::to_value(&message).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<ServerSignalMsg>(wire).unwrap(),
+            message
+        );
+    }
+}
+
+#[test]
+fn host_passcode_is_optional_and_distinct_from_participant_passcode() {
+    let mut request: CreateMeetingRequest =
+        serde_json::from_value(json!({"title":"Sync"})).unwrap();
+    assert_eq!(request.host_passcode, None);
+    assert!(serde_json::to_value(&request)
+        .unwrap()
+        .get("host_passcode")
+        .is_none());
+    request.passcode = Some("916623".into());
+    request.host_passcode = Some("004357".into());
+    let wire = serde_json::to_value(&request).unwrap();
+    assert_eq!(wire["host_passcode"], "004357");
+    assert_eq!(wire["passcode"], "916623");
+    assert_eq!(
+        serde_json::from_value::<CreateMeetingRequest>(wire).unwrap(),
+        request
+    );
+
+    let mut info = meeting();
+    assert!(!info.has_host_passcode);
+    assert_eq!(info.host_passcode, None);
+    info.has_host_passcode = true;
+    let public = serde_json::to_value(&info).unwrap();
+    assert_eq!(public["has_host_passcode"], true);
+    assert!(public.get("host_passcode").is_none());
+    info.host_passcode = request.host_passcode;
+    let private = serde_json::to_value(&info).unwrap();
+    assert_eq!(private["host_passcode"], "004357");
+    assert_eq!(
+        serde_json::from_value::<MeetingInfo>(private).unwrap(),
+        info
+    );
+}
+
+#[test]
+fn host_control_permission_targets_one_peer() {
+    for allowed in [true, false] {
+        let command = HostControlCommand::SetPeerUnmuteAllowed {
+            peer_id: "p1".into(),
+            allow_self_unmute: allowed,
+        };
+        let wire =
+            json!({"action":"set_peer_unmute_allowed","peer_id":"p1","allow_self_unmute":allowed});
+        assert_eq!(serde_json::to_value(&command).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<HostControlCommand>(wire.clone()).unwrap(),
+            command
+        );
+        let message = ClientSignalMsg::HostControl { command };
+        let envelope = json!({"type":"host_control","command":wire});
+        assert_eq!(serde_json::to_value(&message).unwrap(), envelope);
+        assert_eq!(
+            serde_json::from_value::<ClientSignalMsg>(envelope).unwrap(),
+            message
+        );
+    }
+}
+
+#[test]
+fn participant_summary_defaults_to_self_unmute_allowed_even_when_muted() {
+    let wire = json!({
+        "peer_id":"p1","display_name":"Alice","role":"guest",
+        "audio_muted":true,"video_muted":false,"screen_sharing":false,
+        "hand_raised":false,"speaking_level":0.0
+    });
+    let mut peer: ParticipantSummary = serde_json::from_value(wire).unwrap();
+    assert!(peer.audio_muted);
+    assert!(!peer.unmute_blocked);
+    peer.unmute_blocked = true;
+    let updated = serde_json::to_value(&peer).unwrap();
+    assert_eq!(updated["unmute_blocked"], true);
+    assert_eq!(
+        serde_json::from_value::<ParticipantSummary>(updated).unwrap(),
+        peer
+    );
+}
+
+#[test]
+fn media_updates_default_and_round_trip_unmute_block() {
+    let mut wire = json!({
+        "type":"peer_media_updated","peer_id":"p1","audio_muted":true,
+        "video_muted":false,"screen_sharing":false,"hand_raised":false,"speaking_level":0.0
+    });
+    let legacy = serde_json::from_value::<ServerSignalMsg>(wire.clone()).unwrap();
+    assert!(matches!(
+        legacy,
+        ServerSignalMsg::PeerMediaUpdated {
+            unmute_blocked: false,
+            ..
+        }
+    ));
+    for blocked in [true, false] {
+        wire["unmute_blocked"] = json!(blocked);
+        let message = serde_json::from_value::<ServerSignalMsg>(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(message).unwrap(), wire);
+    }
+}
+
+#[test]
+fn claim_host_preserves_leading_zeroes_and_requires_a_credential() {
+    let message = ClientSignalMsg::ClaimHost {
+        host_passcode: "004357".into(),
+    };
+    let wire = json!({"type":"claim_host","host_passcode":"004357"});
+    assert_eq!(serde_json::to_value(&message).unwrap(), wire);
+    assert_eq!(
+        serde_json::from_value::<ClientSignalMsg>(wire).unwrap(),
+        message
+    );
+    assert!(serde_json::from_value::<ClientSignalMsg>(
+        json!({"type":"claim_host","passcode":"916623"})
+    )
+    .is_err());
+}
+
+#[test]
+fn role_changes_and_private_host_claim_results_have_separate_wire_shapes() {
+    for (message, wire) in [
+        (
+            ServerSignalMsg::PeerRoleUpdated {
+                peer_id: "p1".into(),
+                role: ParticipantRole::Host,
+            },
+            json!({"type":"peer_role_updated","peer_id":"p1","role":"host"}),
+        ),
+        (
+            ServerSignalMsg::PeerRoleUpdated {
+                peer_id: "p2".into(),
+                role: ParticipantRole::CoHost,
+            },
+            json!({"type":"peer_role_updated","peer_id":"p2","role":"co_host"}),
+        ),
+        (
+            ServerSignalMsg::HostClaimResult {
+                approved: true,
+                host_passcode: Some("004357".into()),
+                reason: None,
+            },
+            json!({"type":"host_claim_result","approved":true,"host_passcode":"004357"}),
+        ),
+        (
+            ServerSignalMsg::HostClaimResult {
+                approved: false,
+                host_passcode: None,
+                reason: Some("denied".into()),
+            },
+            json!({"type":"host_claim_result","approved":false,"reason":"denied"}),
+        ),
+        (
+            ServerSignalMsg::HostClaimResult {
+                approved: false,
+                host_passcode: None,
+                reason: None,
+            },
+            json!({"type":"host_claim_result","approved":false}),
         ),
     ] {
         assert_eq!(serde_json::to_value(&message).unwrap(), wire);

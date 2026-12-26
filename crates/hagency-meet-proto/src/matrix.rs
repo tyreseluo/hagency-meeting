@@ -84,27 +84,46 @@ fn content<T: DeserializeOwned>(json: &str, event_type: &str) -> Option<T> {
 }
 
 impl MatrixMeetingInviteContent {
-    /// The fallback body is suitable for notifications and contains no credentials.
+    /// Share the participant passcode in the card and its fallback text only.
     pub fn from_meeting(info: &MeetingInfo) -> Option<Self> {
         let code = MeetingCode::parse(&info.meeting_code).ok()?;
         let (join_url, _) = invite_links(info, &code);
+        let passcode = info
+            .passcode
+            .as_deref()
+            .filter(|p| crate::validate_passcode(p))
+            .map(str::to_owned);
+        let body = match &passcode {
+            Some(p) => format!("{} · 会议号 {code} · 密码 {p}", info.title),
+            None => format!("{} · 会议号 {code}", info.title),
+        };
         Some(Self {
             meeting_id: info.meeting_id.clone(),
             meeting_code: code.digits().to_owned(),
             title: info.title.clone(),
-            host_user_id: info.host_user_id.clone()?,
+            host_user_id: info.host_user_id.clone().unwrap_or_default(),
             host_display_name: info.host_display_name.clone(),
             scheduled_start_ts: info.scheduled_start_ms,
             scheduled_end_ts: info.scheduled_end_ms,
             has_passcode: info.has_passcode,
+            passcode,
             pwd_token: None,
             join_url,
-            body: format!("{} · {} · {code}", info.host_display_name, info.title),
+            body,
         })
     }
 
     pub fn parse(json: &str) -> Option<Self> {
         let mut invite: Self = content(json, MATRIX_MEETING_INVITE_EVENT)?;
+        if let Some(raw) = &mut invite.passcode {
+            let trimmed = raw.trim();
+            if !crate::validate_passcode(trimmed) {
+                return None;
+            }
+            if trimmed.len() != raw.len() {
+                *raw = trimmed.to_owned();
+            }
+        }
         let code = MeetingCode::parse(&invite.meeting_code).ok()?;
         let link = parse_web_link(&invite.join_url)?;
         if link.meeting_code != code
