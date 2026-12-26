@@ -7,6 +7,8 @@ repository.workspace = true
 description = "Cross-platform client WebRTC session, H.264 RTP packetizer, lock-free audio jitter buffer, and desktop hardware media backends"
 
 [dependencies]
+fluxrtc-proto = { git = "https://github.com/tyreseluo/fluxrtc.git", rev = "5b65c33e1526b9307918e8126e3ad7b93f542d4b" }
+fluxrtc-client = { git = "https://github.com/tyreseluo/fluxrtc.git", rev = "5b65c33e1526b9307918e8126e3ad7b93f542d4b" }
 arc-swap = "1.8"
 hagency-meet-proto = { path = "../hagency-meet-proto" }
 serde = { version = "1", features = ["derive"] }

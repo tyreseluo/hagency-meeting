@@ -19,6 +19,11 @@ pub const MAX_PACKET: usize = 1275;
 pub trait ExternalOpusCodec: Send {
     fn encode(&mut self, pcm: &[f32; SAMPLES], out: &mut [u8; MAX_PACKET]) -> Option<usize>;
     fn decode(&mut self, data: &[u8], pcm: &mut [f32; SAMPLES]) -> bool;
+    /// Decode the missing predecessor without consuming the following frame.
+    /// Existing platform codecs without in-band FEC fall through to PLC.
+    fn decode_fec(&mut self, _next: &[u8], _pcm: &mut [f32; SAMPLES]) -> bool {
+        false
+    }
 }
 pub type OpusFactory = fn() -> Box<dyn ExternalOpusCodec>;
 
@@ -181,7 +186,7 @@ pub struct JitterBuffer {
 impl Default for JitterBuffer {
     fn default() -> Self {
         Self {
-            slots: [const { None }; DEPTH],
+            slots: std::array::from_fn(|_| None),
             head: None,
             target: 2,
             delay: 2,
