@@ -9,6 +9,7 @@ use makepad_widgets::*;
 
 mod board;
 mod common;
+mod dialogs;
 mod hub;
 mod lobby;
 mod pip;
@@ -17,6 +18,7 @@ mod stage_style;
 mod timeline;
 mod video;
 
+pub use dialogs::*;
 pub use hub::*;
 pub use lobby::*;
 pub use pip::*;
@@ -42,6 +44,28 @@ pub struct ScreenShareSource {
 /// Actions emitted by `hagency-meet-ui` widgets for host app coordination.
 #[derive(Clone, Debug, Default)]
 pub enum MeetUiAction {
+    OpenJoinDialog {
+        share_screen_immediately: bool,
+    },
+    JoinDirect {
+        meeting_code: String,
+        display_name: String,
+        passcode: Option<String>,
+        connect_audio: bool,
+        microphone: bool,
+        camera: bool,
+        share_screen_immediately: bool,
+    },
+    CloseModalDialog,
+    PickDevice {
+        kind: DeviceKind,
+        index: usize,
+    },
+    RespondScreenShareTakeover {
+        request_id: String,
+        approved: bool,
+    },
+    ToggleRecording,
     OpenPreJoin {
         meeting_code: Option<String>,
         passcode: Option<String>,
@@ -101,6 +125,7 @@ pub fn script_mod(vm: &mut ScriptVm) {
     video::script_mod(vm);
     board::script_mod(vm);
     hub::script_mod(vm);
+    dialogs::script_mod(vm);
     lobby::script_mod(vm);
     stage_style::script_mod(vm);
     stage::script_mod(vm);

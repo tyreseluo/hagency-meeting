@@ -25,147 +25,166 @@ script_mod! {
     }
     mod.widgets.MeetingStageViewBase = #(MeetingStageView::register_widget(vm))
     mod.widgets.MeetingStageView = set_type_default() do mod.widgets.MeetingStageViewBase {
-        width: Fill height: Fill flow: Down padding: 12 spacing: 10 show_bg: true
+        width: Fill height: Fill flow: Overlay padding: 12 show_bg: true
         draw_bg +: {pixel: fn(){return #x101722}}
-        header := RoundedView{
-            width: Fill height: 44 padding: Inset{left: 14 right: 14} align: Align{y: 0.5} spacing: 8
-            draw_bg +: {color: #x1B2636 border_radius: 5.0}
-            info := View{
-                width: Fill height: Fit spacing: 10 align: Align{y: 0.5}
-                title_group := View{width: Fit height: Fit align: Align{y: 0.5} spacing: 8
-                    shield := View{
-                        width: 26 height: 34 show_bg: true visible: false
-                        draw_bg +: {
-                            pixel: fn() {
-                                let g = Sdf2d.viewport(self.pos * self.rect_size)
-                                g.move_to(13.,4.) g.line_to(23.,8.) g.line_to(23.,18.)
-                                g.line_to(19.,25.) g.line_to(13.,29.) g.line_to(7.,25.)
-                                g.line_to(3.,18.) g.line_to(3.,8.) g.close_path()
-                                g.fill(#x059669)
-                                g.move_to(8.,16.) g.line_to(12.,20.) g.line_to(18.,13.) g.stroke(#fff,2.)
-                                return g.result
+        stage_content := View{width: Fill height: Fill flow: Down spacing: 10
+            header := RoundedView{
+                width: Fill height: 44 padding: Inset{left: 14 right: 14} align: Align{y: 0.5} spacing: 8
+                draw_bg +: {color: #x1B2636 border_radius: 5.0}
+                info := View{
+                    width: Fill height: Fit spacing: 10 align: Align{y: 0.5}
+                    title_group := View{width: Fit height: Fit align: Align{y: 0.5} spacing: 8
+                        shield := View{
+                            width: 26 height: 34 show_bg: true visible: false
+                            draw_bg +: {
+                                pixel: fn() {
+                                    let g = Sdf2d.viewport(self.pos * self.rect_size)
+                                    g.move_to(13.,4.) g.line_to(23.,8.) g.line_to(23.,18.)
+                                    g.line_to(19.,25.) g.line_to(13.,29.) g.line_to(7.,25.)
+                                    g.line_to(3.,18.) g.line_to(3.,8.) g.close_path()
+                                    g.fill(#x059669)
+                                    g.move_to(8.,16.) g.line_to(12.,20.) g.line_to(18.,13.) g.stroke(#fff,2.)
+                                    return g.result
+                                }
                             }
                         }
+                        subject := MeetTitle{width: Fit text: "会议" draw_text +: {color: #xEDF2FA text_style +: {font_size: 14}}}
                     }
-                    subject := MeetTitle{width: Fit text: "会议" draw_text +: {color: #xEDF2FA text_style +: {font_size: 14}}}
+                    metadata := View{width: Fit height: Fit spacing: 10 align: Align{y: 0.5}
+                        code_pill := StagePill {
+                            code := Caption{text: "连接中" draw_text +: {color: #x94A3B8}}
+                        }
+                        time_pill := StagePill {
+                            RoundedView{width: 7 height: 7 draw_bg +: {color: #x10B981 border_radius: 2.0}}
+                            clock := Caption{text: "00:00"}
+                        }
+                        rec_pill := StagePill{visible: false draw_bg +: {color: #x7F1D1D}
+                            RoundedView{width: 7 height: 7 draw_bg +: {color: #xEF4444 border_radius: 2.0}}
+                            rec_text := Caption{text: "录制中" max_lines: 1 text_overflow: TextOverflow.Ellipsis}
+                        }
+                        copy := StageButton{height: 28 padding: Inset{left: 10 right: 10} text: "复制邀请"}
+                    }
                 }
-                metadata := View{width: Fit height: Fit spacing: 10 align: Align{y: 0.5}
-                    StagePill {
-                        code := Caption{text: "连接中" draw_text +: {color: #x94A3B8}}
-                    }
-                    StagePill {
-                        RoundedView{width: 7 height: 7 draw_bg +: {color: #x10B981 border_radius: 2.0}}
-                        clock := Caption{text: "00:00"}
-                    }
-                    copy := StageButton{height: 28 padding: Inset{left: 10 right: 10} text: "复制邀请"}
+                tools := View {
+                    width: Fit height: Fit spacing: 8 align: Align{y: 0.5}
+                    mode := StageButton{text: "演讲者视图"}
+                    route := StageButton{text: "扬声器" visible: false}
+                    flip := StageButton{text: "翻转镜头" visible: false}
+                    mini := StageButton{text: "小窗"}
                 }
             }
-            tools := View {
-                width: Fit height: Fit spacing: 8 align: Align{y: 0.5}
-                mode := StageButton{text: "演讲者视图"}
-                route := StageButton{text: "扬声器" visible: false}
-                flip := StageButton{text: "翻转镜头" visible: false}
-                mini := StageButton{text: "小窗"}
+            share_banner := RoundedView{
+                visible: false width: Fill height: 44 padding: Inset{left: 14 right: 8} align: Align{y: 0.5} spacing: 8
+                draw_bg +: {color: #x064E3B border_color: #x10B981 border_size: 1 border_radius: 5.0}
+                RoundedView{width: 8 height: 8 draw_bg +: {color: #x34D399 border_radius: 2.0}}
+                sharing_label := Caption{width: Fill text: "您正在共享屏幕（参会成员均可实时查看）"}
+                stop_share_banner_btn := EndButton{height: 30 text: "停止共享"}
             }
-        }
-        share_banner := RoundedView{
-            visible: false width: Fill height: 44 padding: Inset{left: 14 right: 8} align: Align{y: 0.5} spacing: 8
-            draw_bg +: {color: #x064E3B border_color: #x10B981 border_size: 1 border_radius: 5.0}
-            RoundedView{width: 8 height: 8 draw_bg +: {color: #x34D399 border_radius: 2.0}}
-            sharing_label := Caption{width: Fill text: "您正在共享屏幕（参会成员均可实时查看）"}
-            stop_share_banner_btn := EndButton{height: 30 text: "停止共享"}
-        }
-        center := View{
-            width: Fill height: Fill spacing: 6
-            canvas := View {
-                width: Fill height: Fill flow: Down
-                empty_stage := View{width: Fill height: Fill align: Center
-                    Caption{text: "等待成员加入"}
+            center := View{
+                width: Fill height: Fill spacing: 6
+                canvas := View {
+                    width: Fill height: Fill flow: Down
+                    empty_stage := View{width: Fill height: Fill align: Center
+                        Caption{text: "等待成员加入"}
+                    }
+                    board := MeetBoard{}
+                    pager := View{visible: false height: Fit align: Center spacing: 12
+                        previous := StageButton{text: "上一页"}
+                        page := Caption{text: "1 / 1"}
+                        next := StageButton{text: "下一页"}
+                    }
                 }
-                board := MeetBoard{}
-                pager := View{visible: false height: Fit align: Center spacing: 12
-                    previous := StageButton{text: "上一页"}
-                    page := Caption{text: "1 / 1"}
-                    next := StageButton{text: "下一页"}
-                }
-            }
-            drawer := MeetPanel{
-                visible: false height: Fill width: 308 padding: 14
-                draw_bg +: {color: #x1B2636 border_color: #x334257}
-                View{height: Fit align: Align{y: 0.5}
-                    panel_title := MeetTitle{text: "参会成员 (0)" draw_text +: {color: #xEDF2FA text_style +: {font_size: 13}}}
-                    close_panel := StageButton{text: "收起"}
-                }
-                members_panel := View{
-                    width: Fill height: Fill flow: Down spacing: 6
-                    member_search := StageInput{empty_text: "搜索参会成员..."}
-                    roster := ScrollYView{
+                drawer := MeetPanel{
+                    visible: false height: Fill width: 308 padding: 14
+                    draw_bg +: {color: #x1B2636 border_color: #x334257}
+                    View{height: Fit align: Align{y: 0.5}
+                        panel_title := MeetTitle{text: "参会成员 (0)" draw_text +: {color: #xEDF2FA text_style +: {font_size: 13}}}
+                        close_panel := StageButton{text: "收起"}
+                    }
+                    members_panel := View{
                         width: Fill height: Fill flow: Down spacing: 6
-                        waiting_section := View{visible: false height: Fit flow: Down spacing: 4
-                            View{height: Fit align: Align{y: 0.5}
-                                waiting_title := StageNote{text: "等候室 (0)"}
-                                admit_all := StageButton{text: "全部准入" draw_text +: {color: #x72D3DF}}
+                        member_search := StageInput{empty_text: "搜索参会成员..."}
+                        roster := ScrollYView{
+                            width: Fill height: Fill flow: Down spacing: 6
+                            waiting_section := View{visible: false height: Fit flow: Down spacing: 4
+                                View{height: Fit align: Align{y: 0.5}
+                                    waiting_title := StageNote{text: "等候室 (0)"}
+                                    admit_all := StageButton{text: "全部准入" draw_text +: {color: #x72D3DF}}
+                                }
+                                waiting_list := View{height: Fit flow: Down spacing: 4}
                             }
-                            waiting_list := View{height: Fit flow: Down spacing: 4}
+                            people := View{height: Fit flow: Down spacing: 4}
+                            no_matches := StageNote{visible: false text: "未找到匹配的参会成员"}
                         }
-                        people := View{height: Fit flow: Down spacing: 4}
-                        no_matches := StageNote{visible: false text: "未找到匹配的参会成员"}
+                        host_controls := View{height: Fit spacing: 4 visible: false
+                            mute_all := Key{text: "全员静音"}
+                            lock := Key{text: "锁定会议"}
+                            guest_share := Key{width: 100 text: "允许访客共享"}
+                        }
                     }
-                    host_controls := View{height: Fit spacing: 4 visible: false
-                        mute_all := Key{text: "全员静音"}
-                        lock := Key{text: "锁定会议"}
-                        guest_share := Key{width: 100 text: "允许访客共享"}
+                    chat_panel := View{
+                        visible: false width: Fill height: Fill flow: Down spacing: 8
+                        messages_scroll := ScrollYView{width: Fill height: Fill flow: Down
+                            chat_empty := StageNote{text: "暂无聊天消息，发送消息与参会者交流"}
+                            messages := View{width: Fill height: Fit spacing: 8 flow: Down}
+                        }
+                        View{height: Fit spacing: 4
+                            draft := StageInput{empty_text: "发送消息"}
+                            send := StagePrimary{height: 36 text: "发送"}
+                        }
+                    }
+                    sources_panel := View{visible: false width: Fill height: Fill flow: Down spacing: 10
+                        ScrollYView{width: Fill height: Fill flow: Down spacing: 8
+                            displays_title := StageNote{text: "桌面屏幕"}
+                            displays := View{height: Fit flow: Down spacing: 6}
+                            windows_title := StageNote{text: "应用窗口"}
+                            windows := View{height: Fit flow: Down spacing: 6}
+                        }
+                        start_share := StagePrimary{width: Fill height: 42 text: "开始共享"}
+                    }
+                    leave_panel := View{visible: false height: Fit flow: Down spacing: 10
+                        end_all := MeetDanger{width: Fill text: "结束全员会议"}
+                        leave_only := StageButton{width: Fill text: "仅自己离开"}
                     }
                 }
-                chat_panel := View{
-                    visible: false width: Fill height: Fill flow: Down spacing: 8
-                    messages_scroll := ScrollYView{width: Fill height: Fill flow: Down
-                        chat_empty := StageNote{text: "暂无聊天消息，发送消息与参会者交流"}
-                        messages := View{width: Fill height: Fit spacing: 8 flow: Down}
+            }
+            footer := View{width: Fill height: Fit align: Center
+                dock := RoundedView{
+                    width: Fit height: 64 align: Center padding: Inset{left: 14 right: 14 top: 6 bottom: 6} spacing: 6
+                    draw_bg +: {color: #x1B2636F2 border_color: #x334257 border_size: 1 border_radius: 5.0}
+                    media := View{width: Fit height: 50 spacing: 6 align: Center
+                        mute := StageToolBtn{text: "解除静音" draw_bg +: {off_state: 1.}}
+                        camera := StageToolBtn{text: "开启视频" draw_bg +: {kind: 1. off_state: 1.}}
+                        share := StageToolBtn{text: "共享屏幕" draw_bg +: {kind: 2.}}
+                        record_btn := StageToolBtn{text: "录制" draw_bg +: {kind: 7.}}
+                        hand := StageToolBtn{text: "举手" draw_bg +: {kind: 6.}}
                     }
-                    View{height: Fit spacing: 4
-                        draft := StageInput{empty_text: "发送消息"}
-                        send := StagePrimary{height: 36 text: "发送"}
+                    divider := StageRule{}
+                    session := View{width: Fit height: 50 spacing: 6 align: Center
+                        invite := StageToolBtn{text: "邀请" draw_bg +: {kind: 3.}}
+                        View{width: Fit height: 50 flow: Overlay align: Align{x: 1.}
+                            members := StageToolBtn{text: "成员(0)" draw_bg +: {kind: 4.}}
+                            waiting_dot := StageIndicator{draw_bg +: {color: #xFBBF24}}
+                        }
+                        View{width: Fit height: 50 flow: Overlay align: Align{x: 1.}
+                            chat := StageToolBtn{text: "聊天" draw_bg +: {kind: 5.}}
+                            unread_dot := StageIndicator{}
+                        }
+                        StageRule{}
+                        leave := EndButton{text: "离开"}
                     }
-                }
-                sources_panel := View{visible: false width: Fill height: Fill flow: Down spacing: 10
-                    ScrollYView{width: Fill height: Fill flow: Down spacing: 8
-                        displays_title := StageNote{text: "桌面屏幕"}
-                        displays := View{height: Fit flow: Down spacing: 6}
-                        windows_title := StageNote{text: "应用窗口"}
-                        windows := View{height: Fit flow: Down spacing: 6}
-                    }
-                    start_share := StagePrimary{width: Fill height: 42 text: "开始共享"}
-                }
-                leave_panel := View{visible: false height: Fit flow: Down spacing: 10
-                    end_all := MeetDanger{width: Fill text: "结束全员会议"}
-                    leave_only := StageButton{width: Fill text: "仅自己离开"}
                 }
             }
         }
-        footer := View{width: Fill height: Fit align: Center
-            dock := RoundedView{
-                width: Fit height: 64 align: Center padding: Inset{left: 14 right: 14 top: 6 bottom: 6} spacing: 6
-                draw_bg +: {color: #x1B2636F2 border_color: #x334257 border_size: 1 border_radius: 5.0}
-                media := View{width: Fit height: 50 spacing: 6 align: Center
-                    mute := StageToolBtn{text: "解除静音" draw_bg +: {off_state: 1.}}
-                    camera := StageToolBtn{text: "开启视频" draw_bg +: {kind: 1. off_state: 1.}}
-                    share := StageToolBtn{text: "共享屏幕" draw_bg +: {kind: 2.}}
-                    hand := StageToolBtn{text: "举手" draw_bg +: {kind: 6.}}
-                }
-                divider := StageRule{}
-                session := View{width: Fit height: 50 spacing: 6 align: Center
-                    invite := StageToolBtn{text: "邀请" draw_bg +: {kind: 3.}}
-                    View{width: Fit height: 50 flow: Overlay align: Align{x: 1.}
-                        members := StageToolBtn{text: "成员(0)" draw_bg +: {kind: 4.}}
-                        waiting_dot := StageIndicator{draw_bg +: {color: #xFBBF24}}
-                    }
-                    View{width: Fit height: 50 flow: Overlay align: Align{x: 1.}
-                        chat := StageToolBtn{text: "聊天" draw_bg +: {kind: 5.}}
-                        unread_dot := StageIndicator{}
-                    }
-                    StageRule{}
-                    leave := EndButton{text: "离开"}
+        toast := MeetToast{}
+        takeover := SolidView{visible: false width: Fill height: Fill align: Center draw_bg +: {color: #x050B16AA}
+            request_card := MeetPanel{width: 380 padding: 20 spacing: 16
+                draw_bg +: {color: #x1B2636 border_radius: 5.0 border_color: #x334257}
+                MeetTitle{text: "共享屏幕申请" draw_text +: {color: #xEDF2FA}}
+                request_message := StageNote{max_lines: 4 text_overflow: TextOverflow.Ellipsis}
+                View{height: Fit spacing: 8 align: Align{x: 1.}
+                    reject := StageButton{height: 38 width: 84 text: "拒绝"}
+                    approve := StagePrimary{height: 38 width: 110 text: "同意让出"}
                 }
             }
         }
@@ -278,9 +297,56 @@ pub struct MeetingStageView {
     view: View,
     #[rust]
     state: Stage,
+    #[rust]
+    toast: ToastState,
+    #[rust]
+    request: Takeover,
+    #[rust]
+    local_recording: bool,
+    #[rust]
+    recording: Option<String>,
 }
 
 impl MeetingStageView {
+    pub fn show_toast(&mut self, cx: &mut Cx, message: &str, is_error: bool) {
+        self.toast.show(cx, &mut self.view, message, is_error);
+    }
+    pub fn set_screen_share_request(&mut self, cx: &mut Cx, request: Option<(String, String)>) {
+        self.request.set(cx, &mut self.view, request, false);
+    }
+    pub fn set_recording_state(
+        &mut self,
+        cx: &mut Cx,
+        local_recording: bool,
+        room_recording_active: bool,
+        recorder_name: Option<&str>,
+    ) {
+        self.local_recording = local_recording;
+        self.recording = (local_recording || room_recording_active).then(|| {
+            match recorder_name.map(str::trim).filter(|n| !n.is_empty()) {
+                Some(name) if !local_recording => format!("录制中 · {name}"),
+                _ => "录制中".to_owned(),
+            }
+        });
+        self.widget(cx, ids!(rec_pill))
+            .set_visible(cx, self.recording.is_some());
+        self.widget(cx, ids!(record_btn)).set_text(
+            cx,
+            if local_recording {
+                "停止录制"
+            } else {
+                "录制"
+            },
+        );
+        if let Some(mut b) = self.button(cx, ids!(record_btn)).borrow_mut() {
+            b.draw_bg.set_dyn_instance(
+                cx,
+                id!(off_state),
+                &[if local_recording { 1. } else { 0. }],
+            );
+        }
+        self.redraw(cx);
+    }
     pub fn set_meeting(&mut self, cx: &mut Cx, meeting: MeetingInfo) {
         if self
             .state
@@ -292,6 +358,9 @@ impl MeetingStageView {
                 if self.state.timer.0 != 0 {
                     cx.stop_timer(self.state.timer);
                 }
+                self.set_screen_share_request(cx, None);
+                self.show_toast(cx, "", false);
+                self.local_recording = false;
                 self.state = Stage {
                     flip: self.state.flip,
                     sources: std::mem::take(&mut self.state.sources),
@@ -309,29 +378,45 @@ impl MeetingStageView {
                 self.set_media(cx, false, false, false);
                 self.set_audio_route(cx, AudioOutputRoute::Speaker);
             }
-            self.set_elapsed(cx, 0);
+            let elapsed = meeting
+                .server_now_ms
+                .zip(meeting.live_started_at_ms)
+                .map_or(0, |(now, start)| {
+                    (now.saturating_sub(start).max(0) / 1000) as u64
+                });
+            self.set_elapsed(cx, elapsed);
         }
         self.widget(cx, ids!(subject)).set_text(cx, &meeting.title);
         self.set_locked(cx, meeting.locked);
         self.set_guest_screen_share_allowed(cx, meeting.guest_screen_share_allowed);
+        self.set_recording_state(
+            cx,
+            self.local_recording,
+            meeting.recording_active,
+            meeting.recording_by_name.as_deref(),
+        );
         self.state.meeting = Some(meeting);
         self.set_security(cx, self.state.security);
     }
     /// Show a security badge only for the transport verified by the session.
     pub fn set_security(&mut self, cx: &mut Cx, security: MeetingSecurity) {
         self.state.security = security;
-        let prefix = match security {
+        self.widget(cx, ids!(shield))
+            .set_visible(cx, security != MeetingSecurity::Unknown);
+        self.display_code(cx, false);
+        self.redraw(cx);
+    }
+    fn display_code(&self, cx: &mut Cx, short: bool) {
+        let prefix = match self.state.security {
+            _ if short => "",
             MeetingSecurity::Unknown => "",
             MeetingSecurity::Tls => "TLS · ",
             MeetingSecurity::EndToEnd => "E2E · ",
         };
-        self.widget(cx, ids!(shield))
-            .set_visible(cx, !prefix.is_empty());
         if let Some(m) = &self.state.meeting {
             self.widget(cx, ids!(code))
                 .set_text(cx, &format!("{prefix}{}", m.formatted_code));
         }
-        self.redraw(cx);
     }
     pub fn set_elapsed(&mut self, cx: &mut Cx, seconds: u64) {
         self.state.start = Some(Instant::now());
@@ -815,6 +900,7 @@ impl MeetingStageView {
         } else if clicked(id!(copy)) {
             if let Some(m) = &self.state.meeting {
                 copy_invite(cx, m);
+                self.show_toast(cx, "会议邀请已复制到剪贴板。", false);
             }
         } else if clicked(id!(invite)) {
             if let Some(m) = &self.state.meeting {
@@ -861,6 +947,8 @@ impl MeetingStageView {
                     }
                 }
             }
+        } else if clicked(id!(record_btn)) {
+            cx.action(MeetUiAction::ToggleRecording);
         } else if clicked(id!(hand)) {
             self.set_hand_raised(cx, !self.state.hand_raised);
             cx.action(MeetUiAction::SetHandRaised(self.state.hand_raised));
@@ -922,12 +1010,36 @@ impl MeetingStageView {
         };
         let w = size.x - safe.left - safe.right;
         let h = size.y - safe.top - safe.bottom;
+        self.toast.layout(cx, &self.view, w - 24.);
+        if let Some(mut card) = self.view(cx, ids!(request_card)).borrow_mut() {
+            card.walk.width = Size::Fixed((w - 24.).clamp(0., 380.));
+        }
         let compact = w < WIDE;
         self.state.compact = compact;
-        self.widget(cx, ids!(route)).set_visible(cx, MOBILE);
+        self.widget(cx, ids!(route))
+            .set_visible(cx, is_mobile_width(w));
         self.widget(cx, ids!(flip)).set_visible(cx, self.state.flip);
         let narrow = w < 680.;
-        let tight = w < 365.;
+        let tight = w < 440.;
+        self.display_code(cx, self.recording.is_some() && w < 370.);
+        if let Some(text) = &self.recording {
+            self.widget(cx, ids!(rec_text))
+                .set_text(cx, if w < 980. { "录制中" } else { text });
+            if let Some(mut label) = self.label(cx, ids!(rec_text)).borrow_mut() {
+                label.walk.max_width = Some(FitBound::Abs(130.));
+            }
+        }
+        for key in [id!(code_pill), id!(time_pill), id!(rec_pill)] {
+            if let Some(mut pill) = self.view(cx, &[key]).borrow_mut() {
+                let pad = if tight { 3. } else { 10. };
+                pill.layout.padding = Inset {
+                    left: pad,
+                    right: pad,
+                    ..Default::default()
+                };
+                pill.layout.spacing = if tight { 3. } else { 6. };
+            }
+        }
         self.widget(cx, ids!(copy))
             .set_text(cx, if tight { "复制" } else { "复制邀请" });
         if let Some(mut meta) = self.view(cx, ids!(metadata)).borrow_mut() {
@@ -971,7 +1083,9 @@ impl MeetingStageView {
             } else if compact {
                 300.
             } else {
-                565. + if self.state.flip { 90. } else { 0. } + if MOBILE { 76. } else { 0. }
+                565. + if self.recording.is_some() { 165. } else { 0. }
+                    + if self.state.flip { 90. } else { 0. }
+                    + if MOBILE { 76. } else { 0. }
             };
             label.walk.max_width = Some(FitBound::Abs((w - reserve).max(62.)));
         }
@@ -987,17 +1101,32 @@ impl MeetingStageView {
             };
         }
         self.widget(cx, ids!(divider)).set_visible(cx, !narrow);
-        if self.state.narrow_dock != Some(tight) {
-            self.state.narrow_dock = Some(tight);
-            let width = if tight { 56. } else { 68. };
+        if self.state.narrow_dock != Some(compact) {
+            self.state.narrow_dock = Some(compact);
+            let width = if compact { 52. } else { 68. };
+            let font = if compact { 9. } else { 10. };
+            for row in [id!(media), id!(session)] {
+                if let Some(mut v) = self.view(cx, &[row]).borrow_mut() {
+                    v.layout.spacing = if compact { 3. } else { 6. };
+                }
+            }
             for id in [id!(mode), id!(route), id!(flip), id!(mini)] {
                 let mut b = self.widget(cx, &[id]);
-                let side = if tight { 6. } else { 12. };
+                let side = if compact { 6. } else { 12. };
                 script_apply_eval!(cx,b,{padding: mod.turtle.Inset{left: #(side) right: #(side)}});
             }
-            for id in [id!(invite), id!(members), id!(chat), id!(hand)] {
+            for id in [
+                id!(mute),
+                id!(camera),
+                id!(share),
+                id!(record_btn),
+                id!(invite),
+                id!(members),
+                id!(chat),
+                id!(hand),
+            ] {
                 let mut b = self.widget(cx, &[id]);
-                script_apply_eval!(cx,b,{width: #(width)});
+                script_apply_eval!(cx,b,{width: #(width) draw_text +: {text_style +: {font_size: #(font)}}});
             }
         }
         self.widget(cx, ids!(sharing_label)).set_text(
@@ -1012,7 +1141,7 @@ impl MeetingStageView {
             v.layout.flow = if compact { Flow::Down } else { Flow::right() };
         }
         let drawer = self.state.drawer != Drawer::Closed;
-        let replace = drawer && compact && h < 650.;
+        let replace = drawer && (narrow || compact && h < 650.);
         self.widget(cx, ids!(canvas)).set_visible(cx, !replace);
         let empty = self.state.participants.is_empty() && self.state.early_share.is_none();
         self.widget(cx, ids!(empty_stage)).set_visible(cx, empty);
@@ -1111,6 +1240,14 @@ impl MeetingStageView {
 
 impl Widget for MeetingStageView {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        self.toast.event(cx, &mut self.view, event);
+        if self.state.timer.is_event(event).is_some() {
+            self.state.timer = Timer::default();
+            self.redraw(cx);
+        }
+        if self.request.handle(cx, &mut self.view, event, scope) {
+            return;
+        }
         if self.state.gallery && self.pages() > 1 && self.widget(cx, ids!(canvas)).visible() {
             let board = self.widget(cx, ids!(board)).area();
             if let Hit::FingerUp(e) = event.hits(cx, board) {
@@ -1121,10 +1258,6 @@ impl Widget for MeetingStageView {
             }
         }
         self.view.handle_event(cx, event, scope);
-        if self.state.timer.is_event(event).is_some() {
-            self.state.timer = Timer::default();
-            self.redraw(cx);
-        }
         if self.state.animation.is_event(event).is_some()
             || matches!(event, Event::WindowGeomChange(_))
         {

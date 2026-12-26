@@ -1,4 +1,8 @@
-use crate::{video::tile, DeviceKind, FrameError, MeetUiAction, VideoTexture};
+use crate::{
+    common::{is_mobile_width, ToastState},
+    video::tile,
+    DeviceKind, FrameError, MeetUiAction, VideoTexture,
+};
 use hagency_rtc::DecodedVideoFrame;
 use makepad_widgets::*;
 
@@ -6,17 +10,21 @@ script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
     let Device = MeetButton {
-        width: Fill height: 36 padding: Inset{left: 22}
-        draw_text +: {text_style +: {font_size: 10.5}}
+        width: Fill height: 36 padding: Inset{left: 25 right: 20}
+        label_walk: Walk{width: Fill height: Fit}
+        label_align: Align{x: 0.5}
+        draw_text +: {max_lines: 1 text_overflow: TextOverflow.Ellipsis text_style +: {font_size: 10.5}}
         draw_bg +: {
-            kind: instance(0.)
+            kind: instance(0.) opened: instance(0.)
             pixel: fn(){
                 let size = self.rect_size
                 let g = Sdf2d.viewport(self.pos * size)
                 g.box(0.5,0.5,size.x-1.,size.y-1.,3.)
                 g.fill_keep(#xE3EAF3.mix(#xD7E0EC,self.hover))
-                g.stroke(#xC9D3E0.mix(#x09616F,self.hover),1.)
-                let x = size.x*0.5-29.
+                g.stroke(#xC9D3E0.mix(#x09616F,max(self.hover,self.opened)),1.+self.opened*0.5)
+                let y = 16.+4.*self.opened
+                g.move_to(size.x-16.,y) g.line_to(size.x-12.,36.-y) g.line_to(size.x-8.,y) g.stroke(#x09616F,1.6)
+                let x = 14.
                 let ink = #x09616F
                 if self.kind < 0.5 {
                     g.box(x-3.,10.,6.,10.,3.) g.stroke(ink,1.5)
@@ -34,16 +42,47 @@ script_mod! {
             }
         }
     }
+    mod.widgets.MeetDeviceChoice = MeetButton{
+        width: Fill height: 36 align: Align{x: 0. y: 0.5}
+        label_walk: Walk{width: Fill height: Fit}
+        draw_text +: {max_lines: 1 text_overflow: TextOverflow.Ellipsis}
+        draw_bg +: {
+            selected: instance(0.)
+            pixel: fn(){
+                let g = Sdf2d.viewport(self.pos*self.rect_size)
+                g.box(0.,0.,self.rect_size.x,self.rect_size.y,3.)
+                g.fill(#fff.mix(#xEEF2F7,self.hover).mix(#xDDF0F2,self.selected))
+                return g.result
+            }
+        }
+    }
+    mod.widgets.MeetSelectedChoice = mod.widgets.MeetDeviceChoice {
+        draw_text +: {color: #x09616F text_style: theme.font_bold{font_size: 11}}
+        draw_bg +: {selected: 1.}
+    }
     mod.widgets.PreJoinLobbyViewBase = #(PreJoinLobbyView::register_widget(vm))
     mod.widgets.PreJoinLobbyView = set_type_default() do mod.widgets.PreJoinLobbyViewBase {
-        width: Fill height: Fill show_bg: true
+        width: Fill height: Fill flow: Overlay show_bg: true
         draw_bg +: {pixel: fn(){return #xEEF2F7}}
         viewport := ScrollYView{width: Fill height: Fill flow: Down align: Align{x: 0.5}
             columns := View{
                 width: Fill height: Fit spacing: 32
                 studio := View{
                     width: Fill height: Fit flow: Down spacing: 16
-                    preview := MeetTile{draw_bg +: {corner: 4.}}
+                    preview_layer := View{width: Fill height: 300 flow: Overlay align: Align{x: 0.5 y: 1.}
+                        preview := MeetTile{}
+                        device_menu := MeetPanel{
+                            visible: false width: Fill height: 140 padding: 10 spacing: 6
+                            draw_bg +: {border_radius: 3.0}
+                            View{height: Fit align: Align{y: 0.5}
+                                device_title := MeetTitle{draw_text +: {text_style +: {font_size: 12}}}
+                                close_devices := MeetButton{height: 28 text: "关闭"}
+                            }
+                            device_scroll := ScrollYView{height: Fill
+                                device_rows := View{height: Fit flow: Down spacing: 3}
+                            }
+                        }
+                    }
                     View{height: Fit spacing: 14 align: Align{y: 0.5}
                         MeetNote{width: Fit text: "麦克风音量"}
                         meter := View {
@@ -59,9 +98,11 @@ script_mod! {
                             }
                         }
                     }
-                    View{height: Fit spacing: 8
-                        mic := Device{text: "麦克风"}
-                        speaker := Device{text: "扬声器" draw_bg +: {kind: 1.}}
+                    devices := View{height: Fit spacing: 8
+                        audio_devices := View{height: Fit spacing: 8
+                            mic := Device{text: "麦克风"}
+                            speaker := Device{text: "扬声器" draw_bg +: {kind: 1.}}
+                        }
                         camera := Device{text: "摄像头" draw_bg +: {kind: 2.}}
                     }
                 }
@@ -88,9 +129,24 @@ script_mod! {
                 }
             }
         }
+        toast := MeetToast{}
     }
 }
 
+#[derive(Default)]
+struct Devices {
+    choices: [Vec<String>; 3],
+    selected: [usize; 3],
+    open: Option<DeviceKind>,
+    rows: Vec<WidgetRef>,
+}
+fn device(kind: DeviceKind) -> (LiveId, &'static str) {
+    match kind {
+        DeviceKind::Microphone => (id!(mic), "麦克风"),
+        DeviceKind::Speaker => (id!(speaker), "扬声器"),
+        DeviceKind::Camera => (id!(camera), "摄像头"),
+    }
+}
 #[derive(Script, ScriptHook, Widget)]
 pub struct PreJoinLobbyView {
     #[source]
@@ -105,8 +161,116 @@ pub struct PreJoinLobbyView {
     target: f32,
     #[rust]
     animation: NextFrame,
+    #[rust]
+    devices: Devices,
+    #[rust]
+    toast: ToastState,
 }
 impl PreJoinLobbyView {
+    pub fn show_toast(&mut self, cx: &mut Cx, message: &str, is_error: bool) {
+        self.toast.show(cx, &mut self.view, message, is_error);
+    }
+    pub fn set_device_options(
+        &mut self,
+        cx: &mut Cx,
+        kind: DeviceKind,
+        mut options: Vec<String>,
+        selected: usize,
+    ) {
+        let i = kind as usize;
+        if options.is_empty() {
+            options.push(format!("系统默认{}", device(kind).1));
+        }
+        let selected = selected.min(options.len() - 1);
+        self.set_device_label(cx, kind, &options[selected]);
+        if self.devices.choices[i] == options && self.devices.selected[i] == selected {
+            return;
+        }
+        self.devices.choices[i] = options;
+        self.devices.selected[i] = selected;
+        if self.devices.open == Some(kind) {
+            self.menu(cx, Some(kind));
+        }
+    }
+    fn menu(&mut self, cx: &mut Cx, open: Option<DeviceKind>) {
+        self.devices.open = open;
+        self.widget(cx, ids!(device_menu))
+            .set_visible(cx, open.is_some());
+        for kind in [
+            DeviceKind::Microphone,
+            DeviceKind::Speaker,
+            DeviceKind::Camera,
+        ] {
+            if let Some(mut button) = self.button(cx, &[device(kind).0]).borrow_mut() {
+                button.draw_bg.set_dyn_instance(
+                    cx,
+                    id!(opened),
+                    &[if open == Some(kind) { 1. } else { 0. }],
+                );
+            }
+        }
+        self.devices.rows.clear();
+        if let Some(kind) = open {
+            let i = kind as usize;
+            let title = device(kind).1;
+            self.widget(cx, ids!(device_title))
+                .set_text(cx, &format!("选择{title}"));
+            if self.devices.choices[i].is_empty() {
+                self.devices.choices[i].push(format!("系统默认{title}"));
+            }
+            for (idx, name) in self.devices.choices[i].iter().enumerate() {
+                let selected = self.devices.selected[i] == idx;
+                let row = cx.with_vm(|vm| {
+                    let value = if selected {
+                        script_eval!(vm,{use mod.widgets.* MeetSelectedChoice{}})
+                    } else {
+                        script_eval!(vm,{use mod.widgets.* MeetDeviceChoice{}})
+                    };
+                    WidgetRef::script_from_value(vm, value)
+                });
+                row.set_text(cx, &format!("{}{name}", if selected { "✓  " } else { "" }));
+                self.devices.rows.push(row);
+            }
+            self.view(cx, ids!(device_scroll))
+                .set_scroll_pos(cx, dvec2(0., 0.));
+        }
+        crate::common::replace_rows(
+            cx,
+            self.view(cx, ids!(device_rows)),
+            self.devices.rows.clone(),
+        );
+        self.redraw(cx);
+    }
+    fn device_actions(&mut self, cx: &mut Cx, a: &Actions) {
+        for kind in [
+            DeviceKind::Microphone,
+            DeviceKind::Speaker,
+            DeviceKind::Camera,
+        ] {
+            if self.button(cx, &[device(kind).0]).clicked(a) {
+                self.menu(cx, (self.devices.open != Some(kind)).then_some(kind));
+                return;
+            }
+        }
+        let Some(kind) = self.devices.open else {
+            return;
+        };
+        if self.button(cx, ids!(close_devices)).clicked(a) {
+            self.menu(cx, None);
+        } else if let Some(index) = self
+            .devices
+            .rows
+            .iter()
+            .position(|row| row.as_button().clicked(a))
+        {
+            let name = self.devices.choices[kind as usize][index].clone();
+            self.devices.selected[kind as usize] = index;
+            self.set_device_label(cx, kind, &name);
+            self.menu(cx, None);
+            self.show_toast(cx, &format!("已切换至：{name}"), false);
+            cx.action(MeetUiAction::PickDevice { kind, index });
+        }
+    }
     pub fn set_devices_enabled(&mut self, cx: &mut Cx, microphone: bool, camera: bool) {
         self.check_box(cx, ids!(audio_on))
             .set_active(cx, microphone, Animate::No);
@@ -115,11 +279,7 @@ impl PreJoinLobbyView {
         self.redraw(cx);
     }
     pub fn set_device_label(&mut self, cx: &mut Cx, kind: DeviceKind, name: &str) {
-        let id = match kind {
-            DeviceKind::Microphone => id!(mic),
-            DeviceKind::Speaker => id!(speaker),
-            DeviceKind::Camera => id!(camera),
-        };
+        let id = device(kind).0;
         self.widget(cx, &[id]).set_text(cx, name);
     }
     pub fn set_meeting_code(&mut self, cx: &mut Cx, code: &str) {
@@ -179,6 +339,7 @@ impl PreJoinLobbyView {
 }
 impl Widget for PreJoinLobbyView {
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
+        self.toast.event(cx, &mut self.view, event);
         self.view.handle_event(cx, event, scope);
         if self.animation.is_event(event).is_some() {
             self.level += (self.target - self.level) * 0.35;
@@ -205,15 +366,7 @@ impl Widget for PreJoinLobbyView {
                 self.redraw(cx);
                 cx.action(MeetUiAction::SetCamera(on));
             }
-            for (id, kind) in [
-                (id!(mic), DeviceKind::Microphone),
-                (id!(speaker), DeviceKind::Speaker),
-                (id!(camera), DeviceKind::Camera),
-            ] {
-                if self.button(cx, &[id]).clicked(a) {
-                    cx.action(MeetUiAction::SelectDevice(kind));
-                }
-            }
+            self.device_actions(cx, a);
             if self.button(cx, ids!(enter)).clicked(a) {
                 cx.action(MeetUiAction::Join {
                     microphone: audio.active(cx),
@@ -251,11 +404,33 @@ impl Widget for PreJoinLobbyView {
                 Size::fill()
             };
         }
-        let preview = self.view(cx, ids!(preview));
-        if let Some(mut v) = preview.borrow_mut() {
-            let col_w = if wide { width - 372. } else { width };
-            v.walk.height = Size::Fixed((col_w * 9. / 16.).min(340.));
+        self.toast.layout(cx, &self.view, size.x);
+        let col_w = if wide { width - 372. } else { width };
+        let preview_h = if wide {
+            (col_w * 9. / 16.).min(340.)
+        } else {
+            (col_w * 9. / 16.).clamp(168., 300.)
+        };
+        if let Some(mut layer) = self.view(cx, ids!(preview_layer)).borrow_mut() {
+            layer.walk.height = Size::Fixed(preview_h);
         }
+        if let Some(mut menu) = self.view(cx, ids!(device_menu)).borrow_mut() {
+            menu.walk.height =
+                Size::Fixed((56. + self.devices.rows.len() as f64 * 39.).min(preview_h));
+            menu.walk.width = Size::Fixed(col_w.min(390.));
+        }
+        let wrap = is_mobile_width(size.x) && size.x < 420.;
+        if let Some(mut devices) = self.view(cx, ids!(devices)).borrow_mut() {
+            devices.layout.flow = if wrap { Flow::Down } else { Flow::right() };
+        }
+        if let Some(mut audio) = self.view(cx, ids!(audio_devices)).borrow_mut() {
+            audio.walk.width = if wrap {
+                Size::fill()
+            } else {
+                Size::Fixed((col_w * 2. - 8.) / 3.)
+            };
+        }
+        let preview = self.view(cx, ids!(preview));
         let camera = self
             .check_box(cx, ids!(video_on))
             .active(cx)

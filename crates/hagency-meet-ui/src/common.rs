@@ -8,8 +8,21 @@ pub const MOBILE: bool = cfg!(any(
     target_env = "ohos"
 ));
 
+pub fn is_mobile_width(width: f64) -> bool {
+    MOBILE || width < 640.
+}
+
 script_mod! {
     use mod.prelude.widgets.*
+    mod.widgets.MeetToast = View {
+        width: Fill height: Fill visible: false align: Align{x: 0.5} padding: Inset{top: 12 left: 12 right: 12}
+        RoundedView{width: Fit height: Fit padding: 12 spacing: 8 align: Align{y: 0.5}
+            draw_bg +: {color: #x1B2636F5 border_radius: 3.0 border_size: 1 border_color: #x45546B}
+            success := Label{padding: 0 text: "✓" draw_text +: {color: #x34D399}}
+            warning := Label{padding: 0 text: "!" visible: false draw_text +: {color: #xFBBF24}}
+            toast_text := Label{padding: 0 max_lines: 3 text_overflow: TextOverflow.Ellipsis draw_text +: {color: #xEDF2FA text_style +: {font_size: 11}}}
+        }
+    }
     mod.widgets.MeetButton = ButtonFlat{
         height: 48 margin: 0 padding: Inset{left: 8 right: 8}
         draw_text +: {
@@ -96,15 +109,21 @@ pub fn status(cx: &mut Cx, row: &WidgetRef, state: MeetingStatus, count: usize) 
     row.widget(cx, ids!(status)).set_text(cx, &caption);
 }
 
-pub fn copy_invite(cx: &mut Cx, meeting: &MeetingInfo) {
+pub fn invite_text(meeting: &MeetingInfo) -> String {
     let mut text = format!(
         "{}\n会议号 {}\n{}",
-        meeting.title, meeting.formatted_code, meeting.join_url
+        meeting.title,
+        meeting.formatted_code,
+        hagency_meet_proto::strip_pwd_from_join_url(&meeting.join_url)
     );
     if let Some(pass) = &meeting.passcode {
         text.push_str(&format!("\n入会密码 {pass}"));
     }
-    cx.copy_to_clipboard(&text);
+    text
+}
+
+pub fn copy_invite(cx: &mut Cx, meeting: &MeetingInfo) {
+    cx.copy_to_clipboard(&invite_text(meeting));
 }
 
 pub fn replace_rows(cx: &mut Cx, parent: ViewRef, rows: Vec<WidgetRef>) {
@@ -117,5 +136,93 @@ pub fn replace_rows(cx: &mut Cx, parent: ViewRef, rows: Vec<WidgetRef>) {
         );
         cx.widget_tree_mark_dirty(v.widget_uid());
         v.redraw(cx);
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ToastState {
+    timer: Timer,
+}
+impl ToastState {
+    pub fn show(&mut self, cx: &mut Cx, view: &mut View, message: &str, error: bool) {
+        if self.timer.0 != 0 {
+            cx.stop_timer(self.timer);
+            self.timer = Timer::default();
+        }
+        let toast = view.widget(cx, ids!(toast));
+        toast.set_visible(cx, !message.is_empty());
+        toast.widget(cx, ids!(toast_text)).set_text(cx, message);
+        toast.widget(cx, ids!(warning)).set_visible(cx, error);
+        toast.widget(cx, ids!(success)).set_visible(cx, !error);
+        if !message.is_empty() {
+            self.timer = cx.start_timeout(3.2);
+        }
+        view.redraw(cx);
+    }
+    pub fn event(&mut self, cx: &mut Cx, view: &mut View, event: &Event) {
+        if self.timer.is_event(event).is_some() {
+            self.timer = Timer::default();
+            view.widget(cx, ids!(toast)).set_visible(cx, false);
+            view.redraw(cx);
+        }
+    }
+    pub fn layout(&self, cx: &Cx, view: &View, width: f64) {
+        if let Some(mut label) = view.label(cx, ids!(toast_text)).borrow_mut() {
+            label.walk.max_width = Some(FitBound::Abs((width - 80.).clamp(80., 460.)));
+        }
+    }
+}
+
+/// Both window sizes must answer exactly the currently displayed request.
+/// Dispatch pointer and keyboard events only to the modal while it is open.
+#[derive(Default)]
+pub(crate) struct Takeover(Option<String>);
+impl Takeover {
+    pub fn set(
+        &mut self,
+        cx: &mut Cx,
+        view: &mut View,
+        request: Option<(String, String)>,
+        mini: bool,
+    ) {
+        self.0 = request.map(|(id, name)| {
+            let prompt = if mini {
+                format!("{name} 申请共享")
+            } else {
+                format!("「{name}」申请共享屏幕，是否让出当前共享？")
+            };
+            view.widget(cx, ids!(request_message)).set_text(cx, &prompt);
+            id
+        });
+        view.widget(cx, ids!(takeover))
+            .set_visible(cx, self.0.is_some());
+        view.redraw(cx);
+    }
+    pub fn handle(
+        &mut self,
+        cx: &mut Cx,
+        view: &mut View,
+        event: &Event,
+        scope: &mut Scope,
+    ) -> bool {
+        if self.0.is_none() {
+            return false;
+        }
+        let modal = view.widget(cx, ids!(takeover));
+        modal.handle_event(cx, event, scope);
+        if let Event::Actions(a) = event {
+            let approved = modal.button(cx, ids!(approve)).clicked(a);
+            if approved || modal.button(cx, ids!(reject)).clicked(a) {
+                if let Some(request_id) = self.0.take() {
+                    cx.action(crate::MeetUiAction::RespondScreenShareTakeover {
+                        request_id,
+                        approved,
+                    });
+                    modal.set_visible(cx, false);
+                    view.redraw(cx);
+                }
+            }
+        }
+        true
     }
 }

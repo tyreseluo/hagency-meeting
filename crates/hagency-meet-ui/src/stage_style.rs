@@ -96,13 +96,19 @@ script_mod! {
                     g.circle(-4.,-1.,1.) g.fill(ink)
                     g.circle(0.,-1.,1.) g.fill(ink)
                     g.circle(4.,-1.,1.) g.fill(ink)
-                } else {
+                } else if self.kind < 6.5 {
                     g.move_to(-5.,1.) g.line_to(-5.,-6.) g.line_to(-4.,-8.) g.line_to(-2.,-8.)
                     g.line_to(-2.,-2.) g.line_to(-2.,-10.) g.line_to(1.,-10.) g.line_to(1.,-2.)
                     g.line_to(1.,-9.) g.line_to(4.,-9.) g.line_to(4.,-1.) g.line_to(4.,-6.)
                     g.line_to(7.,-6.) g.line_to(7.,4.) g.line_to(6.,7.) g.line_to(3.,10.)
                     g.line_to(-3.,10.) g.line_to(-10.,1.) g.line_to(-9.,-1.) g.line_to(-7.,-1.)
                     g.close_path() g.stroke(ink.mix(#xFBBF24,self.off_state),1.65)
+                } else {
+                    let record = ink.mix(#xEF4444,self.off_state)
+                    g.circle(0.,0.,9.5) g.stroke(record,1.7)
+                    if self.off_state > 0.5 {g.box(-4.,-4.,8.,8.,1.)}
+                    else {g.circle(0.,0.,4.5)}
+                    g.fill(record)
                 }
                 if self.kind < 1.5 && self.off_state > 0.5 {
                     g.move_to(-10.,-10.) g.line_to(10.,10.) g.stroke(#x1B2636,4.5)
