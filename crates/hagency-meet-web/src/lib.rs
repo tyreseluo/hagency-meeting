@@ -1,4 +1,6 @@
 //! Embedded `<50 KB` zero-framework responsive Web guest frontend for `meet.hagency.org`.
+//! Edit `src/app.js` and run `sh bundle.sh` in this crate to refresh the shipped script.
+//! Building and serving a checkout requires no JavaScript tooling.
 
 pub const INDEX_HTML: &str = include_str!("../assets/index.html");
 pub const STYLES_CSS: &str = include_str!("../assets/styles.css");
@@ -12,7 +14,7 @@ mod tests {
     #[test]
     fn embedded_bundle_fits_without_compression() {
         let bytes = INDEX_HTML.len() + STYLES_CSS.len() + APP_JS.len();
-        assert!(bytes < 50 * 1024, "guest assets total {bytes} bytes");
+        assert!(bytes < 50_000, "guest assets total {bytes} bytes");
     }
 
     #[test]
@@ -41,6 +43,13 @@ mod tests {
             "meeting_ended",
             "RTCPeerConnection",
             "getDisplayMedia",
+            "captureStream(15)",
+            "captureStream(10)",
+            "simcam",
+            "-screen",
+            "a=content:slides",
+            "host_control",
+            "request_unmute",
             "facingMode",
         ] {
             assert!(APP_JS.contains(marker), "missing {marker}");
@@ -78,7 +87,8 @@ mod tests {
             }
         }
         assert!(stack.is_empty(), "unclosed tags {stack:?}");
-        for fragment in APP_JS.split("$('").skip(1) {
+        // Minification changes the helper name and quote style, so inspect its source.
+        for fragment in include_str!("app.js").split("$('").skip(1) {
             let (id, _) = fragment.split_once('\'').unwrap();
             assert!(ids.contains(id), "missing HTML control {id}");
         }

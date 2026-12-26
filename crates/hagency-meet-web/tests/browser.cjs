@@ -7,6 +7,8 @@ const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const path = name=>join(__dirname,'../assets/',name);
 const html = readFileSync(path('index.html'),'utf8');
+const hash = require('node:crypto').createHash('sha256').update(readFileSync(join(__dirname,'../src/app.js'))).digest('hex');
+assert(readFileSync(path('app.js'),'utf8').split('\n')[0].includes(hash),'Rebuild assets/app.js with sh bundle.sh');
 const meeting = {title:'Engineering weekly',host_display_name:'Anna Lee',participant_count:2,
   has_passcode:true,guest_screen_share_allowed:true,status:'live',locked:false};
 const person = {peer_id:'self',display_name:'Guest',audio_muted:false,video_muted:false};
@@ -113,10 +115,25 @@ let browser;
     assert.equal(state.video_muted,mobile);
     assert.equal(state.audio_muted,mobile);
     await size('stage');
+    const gallery = async (count,columns)=>{
+      await page.waitForFunction(n=>document.querySelectorAll('#grid .tile').length===n,count);
+      const boxes=await page.locator('#grid .tile').evaluateAll(tiles=>tiles.map(t=>t.getBoundingClientRect()));
+      assert.equal(boxes.filter(b=>b.top===boxes[0].top).length,columns);
+      for (const b of boxes) assert(Math.abs(b.width/b.height-16/9)<0.01);
+    };
+    await gallery(2,mobile?1:2);
+    assert.equal(await page.isVisible('#shield'),!mobile);
+    assert.match(await page.textContent('#clock'),/^\d+:\d{2}$/);
+    if (!mobile) {
+      await page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>window.copied=text}}));
+      await click('invite');
+      assert.match(await page.evaluate(()=>window.copied),/839-204-518/);
+    }
     if (!mobile) {
       // Answer the initial browser offer, then offer the host downlinks as the SFU would.
       const {sdp} = await expectEvent('sdp_offer');
       assert.match(sdp,/a=content:slides/);
+      assert(sdp.includes('a=msid:self-screen '));
       const answer = await page.evaluate(async sdp=>{
         window.rtc = new RTCPeerConnection();
         await rtc.setRemoteDescription({type:'offer',sdp});
@@ -148,15 +165,31 @@ let browser;
       await page.locator('.screen video').dispatchEvent('wheel',{deltaY:-150});
       assert.match(await page.locator('.screen video').getAttribute('style'),/scale\(1\./);
       await size('share');
-      await click('share');
+      await page.locator('.screen video').dispatchEvent('wheel',{deltaY:-3000});
+      assert.match(await page.locator('.screen video').getAttribute('style'),/scale\(5\)/);
+      await click('view');
+      await gallery(3,2);
+      await click('view');
+      await page.waitForSelector('.screen.focus video');
+      await check('sharing');
+      await page.evaluate(()=>document.querySelector('.screen video').srcObject.getVideoTracks()[0].dispatchEvent(new Event('ended')));
+      await check('sharing',false);
       event({type:'host_control_applied',command:{action:'mute_peer',peer_id:'self'}});
       await expectEvent('update_media_state',m=>m.audio_muted);
       await click('mic');
       await click('flip');
     } else {
       await click('share');
-      await check('toast');
+      await check('sharing');
+      await page.waitForFunction(()=>document.querySelector('.screen video')?.videoWidth===640);
+      await click('stopShare');
+      await check('sharing',false);
     }
+    await page.waitForFunction(()=>!document.querySelector('.screen'));
+    if (await page.isVisible('.spot')) await click('view');
+    assert.equal(events.filter(m=>m.type==='update_media_state').at(-1).screen_sharing,false);
+    await click('view');
+    await page.waitForSelector('.spot .focus');
     await click('view');
     await page.waitForSelector('.spot',{state:'detached'});
     await click('hand');
@@ -164,9 +197,24 @@ let browser;
     event({type:'peer_joined',participant:{peer_id:'other',display_name:'Chris'}});
     event({type:'peer_media_updated',peer_id:'host',speaking_level:.9,audio_muted:false,video_muted:true,screen_sharing:false});
     await page.waitForSelector('#tiles .active');
+    await gallery(3,2);
+    for(let i=4;i<=9;i++){
+      event({type:'peer_joined',participant:{peer_id:'p'+i,display_name:'Guest '+i,audio_muted:true}});
+      await gallery(i,i<=4?2:3);
+    }
+    await size('nine');
+    for(let i=4;i<=9;i++)event({type:'peer_left',peer_id:'p'+i});
     await click('people');
     await page.waitForSelector('#roster p:nth-child(3)');
     await size('people');
+    await check('hostShare',false);
+    assert.equal(await page.locator('#roster button').count(),0);
+    event({type:'host_control_applied',command:{action:'set_co_host',peer_id:'self',is_cohost:true}});
+    await check('hostShare');
+    await click('hostShare');
+    await expectEvent('host_control',m=>m.command.action==='set_guest_screen_share' && !m.command.allowed);
+    await page.locator('#roster button').first().click();
+    await expectEvent('host_control',m=>m.command.action==='mute_peer' && m.command.peer_id==='other');
     event({type:'peer_left',peer_id:'other'});
     event({type:'chat_broadcast',sender_peer_id:'host',sender_name:'Host',text:'<img src=x onerror=alert(1)>'});
     await check('chat.dot');
@@ -190,8 +238,17 @@ let browser;
     assert.equal(await page.locator('audio').count(),0);
     await click('back');
     await check('lobby');
-    await page.reload();
+    await page.goto(origin+'/j/839204518?simcam=1');
     await check('lobby');
+    await page.waitForFunction(()=>document.querySelector('#preview video').videoWidth===320);
+    await size('demo');
+    assert(await page.isChecked('#sim'));
+    await click('videoOff');
+    await check('preview video',false);
+    await click('videoOff');
+    await page.waitForFunction(()=>document.querySelector('#preview video').videoHeight===180);
+    await click('sim');
+    await check('preview video',false);
     assert.equal(await page.inputValue('#name'),'Guest');
     assert.deepEqual(errors,[]);
     await page.close();
