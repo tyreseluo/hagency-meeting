@@ -16,14 +16,9 @@ script_mod! {
         card := MeetPanel {
             padding: 14
             View{height: Fit spacing: 7 align: Align{y: 0.5}
-                View{width: 28 height: 28 show_bg: true
-                    draw_bg +: {pixel: fn(){
-                        let g = Sdf2d.viewport(self.pos*self.rect_size)
-                        g.box(0.,0.,28.,28.,3.) g.fill(#xDDF0F2)
-                        g.box(5.,8.,12.,12.,1.5) g.stroke(#x09616F,1.6)
-                        g.move_to(17.,12.) g.line_to(23.,9.) g.line_to(23.,19.) g.line_to(17.,16.) g.stroke(#x09616F,1.6)
-                        return g.result
-                    }}
+                RoundedView{width: 28 height: 28 align: Center
+                    draw_bg +: {color: #xDDF0F2 border_radius: 3.0}
+                    Icon{icon_walk: Walk{width: 18 height: 18} draw_icon +: {svg: MeetGlyph.video color: #x09616F}}
                 }
                 MeetNote{text: "Hagency 视频会议" max_lines: 2}
                 state := MeetStatus{}
@@ -63,8 +58,23 @@ pub struct TimelineMeetingCard {
     passcode: Option<String>,
     #[rust]
     status: MeetingStatus,
+    #[rust]
+    joining: bool,
 }
 impl TimelineMeetingCard {
+    pub fn set_joining(&mut self, cx: &mut Cx, joining: bool) {
+        self.joining = joining;
+        self.widget(cx, ids!(join)).set_text(
+            cx,
+            if joining {
+                "正在加入…"
+            } else {
+                "立即加入"
+            },
+        );
+        self.button(cx, ids!(join)).set_enabled(cx, !joining);
+        self.redraw(cx);
+    }
     pub fn meeting_code(&self) -> Option<&MeetingCode> {
         self.code.as_ref()
     }
@@ -130,6 +140,7 @@ impl TimelineMeetingCard {
         true
     }
     fn update(&mut self, cx: &mut Cx, state: MeetingStatus, count: usize) {
+        self.set_joining(cx, false);
         self.status = state;
         let row = self.widget(cx, ids!(state));
         status(cx, &row, state, count);
@@ -151,7 +162,10 @@ impl Widget for TimelineMeetingCard {
             };
             cx.copy_to_clipboard(&text);
         }
-        if self.status != MeetingStatus::Ended && self.button(cx, ids!(join)).clicked(a) {
+        if !self.joining
+            && self.status != MeetingStatus::Ended
+            && self.button(cx, ids!(join)).clicked(a)
+        {
             cx.action(MeetUiAction::JoinFromTimelineCard {
                 meeting_code: code.digits().into(),
                 passcode: self.passcode.clone(),

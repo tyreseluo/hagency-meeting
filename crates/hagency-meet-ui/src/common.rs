@@ -18,7 +18,7 @@ script_mod! {
         width: Fill height: Fill visible: false align: Align{x: 0.5} padding: Inset{top: 12 left: 12 right: 12}
         RoundedView{width: Fit height: Fit padding: 12 spacing: 8 align: Align{y: 0.5}
             draw_bg +: {color: #x1B2636F5 border_radius: 3.0 border_size: 1 border_color: #x45546B}
-            success := Label{padding: 0 text: "✓" draw_text +: {color: #x34D399}}
+            success := mod.widgets.Icon{icon_walk: Walk{width: 16 height: 16} draw_icon +: {svg: mod.widgets.MeetGlyph.check color: #x34D399}}
             warning := Label{padding: 0 text: "!" visible: false draw_text +: {color: #xFBBF24}}
             toast_text := Label{padding: 0 max_lines: 3 text_overflow: TextOverflow.Ellipsis draw_text +: {color: #xEDF2FA text_style +: {font_size: 11}}}
         }

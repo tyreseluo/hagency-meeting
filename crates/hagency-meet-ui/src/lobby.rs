@@ -11,37 +11,26 @@ script_mod! {
     use mod.widgets.*
     let PreviewTool = StageToolBtn {
         width: 36 height: 36 padding: 0 text: ""
+        draw_icon +: {color: #xF87171}
         draw_bg +: {preview: 1. off_state: 1.}
     }
     let Device = MeetButton {
-        width: Fill height: 36 padding: Inset{left: 28 right: 22}
+        width: Fill height: 36 padding: Inset{left: 7 right: 6} spacing: 5
+        icon_walk: Walk{width: 16 height: 16}
+        icon_end_walk: Walk{width: 12 height: 12}
+        draw_icon +: {color: #x09616F}
+        draw_icon_end +: {svg: MeetGlyph.chevron_down color: #x09616F}
         label_walk: Walk{width: Fill height: Fit}
         label_align: Align{x: 0.0 y: 0.5}
         draw_text +: {max_lines: 1 text_overflow: TextOverflow.Ellipsis text_style +: {font_size: 10.5}}
         draw_bg +: {
-            kind: instance(0.) opened: instance(0.)
+            opened: instance(0.)
             pixel: fn(){
                 let size = self.rect_size
                 let g = Sdf2d.viewport(self.pos * size)
                 g.box(0.5,0.5,size.x-1.,size.y-1.,3.)
                 g.fill_keep(#xE3EAF3.mix(#xD7E0EC,self.hover))
                 g.stroke(#xC9D3E0.mix(#x09616F,max(self.hover,self.opened)),1.+self.opened*0.5)
-                let y = 16.+4.*self.opened
-                g.move_to(size.x-16.,y) g.line_to(size.x-12.,36.-y) g.line_to(size.x-8.,y) g.stroke(#x09616F,1.6)
-                let x = 14.
-                let ink = #x09616F
-                if self.kind < 0.5 {
-                    g.box(x-3.,10.,6.,10.,3.) g.stroke(ink,1.5)
-                    g.move_to(x-6.,17.) g.line_to(x-5.,21.) g.line_to(x,23.) g.line_to(x+5.,21.) g.line_to(x+6.,17.) g.stroke(ink,1.5)
-                    g.move_to(x,23.) g.line_to(x,26.) g.stroke(ink,1.5)
-                } else if self.kind < 1.5 {
-                    g.move_to(x-7.,15.) g.line_to(x-4.,15.) g.line_to(x+1.,11.) g.line_to(x+1.,25.)
-                    g.line_to(x-4.,21.) g.line_to(x-7.,21.) g.close_path() g.stroke(ink,1.5)
-                    g.move_to(x+4.,14.) g.line_to(x+6.,18.) g.line_to(x+4.,22.) g.stroke(ink,1.5)
-                } else {
-                    g.box(x-8.,13.,11.,10.,2.) g.stroke(ink,1.5)
-                    g.move_to(x+3.,16.) g.line_to(x+8.,13.) g.line_to(x+8.,23.) g.line_to(x+3.,20.) g.stroke(ink,1.5)
-                }
                 return g.result
             }
         }
@@ -61,6 +50,7 @@ script_mod! {
         }
     }
     mod.widgets.MeetSelectedChoice = mod.widgets.MeetDeviceChoice {
+        icon_walk: Walk{width: 15 height: 15} draw_icon +: {svg: MeetGlyph.check color: #x09616F}
         draw_text +: {color: #x09616F text_style: theme.font_bold{font_size: 11}}
         draw_bg +: {selected: 1.}
     }
@@ -77,8 +67,8 @@ script_mod! {
                         preview := MeetTile{caption +: {padding: Inset{left: 9 right: 100 top: 9 bottom: 9}}}
                         preview_controls := View{
                             width: Fill height: Fill align: Align{x: 1.0 y: 1.0} padding: 10 spacing: 8
-                            preview_mic := PreviewTool{}
-                            preview_cam := PreviewTool{draw_bg +: {kind: 1.}}
+                            preview_mic := PreviewTool{draw_icon.svg: MeetGlyph.mic_off}
+                            preview_cam := PreviewTool{draw_icon.svg: MeetGlyph.video_off}
                         }
                         device_menu := MeetPanel{
                             visible: false width: Fill height: 140 padding: 10 spacing: 6
@@ -109,10 +99,10 @@ script_mod! {
                     }
                     devices := View{height: Fit spacing: 8
                         audio_devices := View{height: Fit spacing: 8
-                            mic := Device{text: "麦克风"}
-                            speaker := Device{text: "扬声器" draw_bg +: {kind: 1.}}
+                            mic := Device{text: "麦克风" draw_icon.svg: MeetGlyph.mic}
+                            speaker := Device{text: "扬声器" draw_icon.svg: MeetGlyph.volume_2}
                         }
-                        camera := Device{text: "摄像头" draw_bg +: {kind: 2.}}
+                        camera := Device{text: "摄像头" draw_icon.svg: MeetGlyph.video}
                     }
                 }
                 form := MeetPanel {
@@ -212,6 +202,12 @@ impl PreJoinLobbyView {
             DeviceKind::Speaker,
             DeviceKind::Camera,
         ] {
+            let mut pill = self.widget(cx, &[device(kind).0]);
+            if open == Some(kind) {
+                script_apply_eval!(cx,pill,{draw_icon_end.svg: mod.widgets.MeetGlyph.chevron_up});
+            } else {
+                script_apply_eval!(cx,pill,{draw_icon_end.svg: mod.widgets.MeetGlyph.chevron_down});
+            }
             if let Some(mut button) = self.button(cx, &[device(kind).0]).borrow_mut() {
                 button.draw_bg.set_dyn_instance(
                     cx,
@@ -239,7 +235,7 @@ impl PreJoinLobbyView {
                     };
                     WidgetRef::script_from_value(vm, value)
                 });
-                row.set_text(cx, &format!("{}{name}", if selected { "✓  " } else { "" }));
+                row.set_text(cx, name);
                 self.devices.rows.push(row);
             }
             self.view(cx, ids!(device_scroll))
@@ -282,7 +278,8 @@ impl PreJoinLobbyView {
             cx.action(MeetUiAction::PickDevice { kind, index });
         }
     }
-    fn sync_preview_tool(&self, cx: &Cx, id: LiveId, on: bool) {
+    fn sync_preview_tool(&self, cx: &mut Cx, id: LiveId, on: bool) {
+        crate::icons::media(cx, self.widget(cx, &[id]), id == id!(preview_cam), !on);
         if let Some(mut button) = self.button(cx, &[id]).borrow_mut() {
             button
                 .draw_bg

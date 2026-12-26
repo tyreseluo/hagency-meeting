@@ -386,11 +386,18 @@ fn timeline_state_is_scoped_and_ended_cards_cannot_join() {
         s.root
             .borrow_mut::<TimelineMeetingCard>()
             .unwrap()
+            .set_joining(&mut s.cx, true);
+        assert_eq!(s.root.widget(&s.cx, ids!(join)).text(), "正在加入…");
+        assert!(emitted(&s.click(id!(join))).is_none());
+        s.root
+            .borrow_mut::<TimelineMeetingCard>()
+            .unwrap()
             .set_live_status(&mut s.cx, MeetingStatus::Live, 5);
         assert_eq!(
             s.root.widget(&s.cx, ids!(status)).text(),
             "进行中 · 5 人在会"
         );
+        assert_eq!(s.root.widget(&s.cx, ids!(join)).text(), "立即加入");
         for width in [800., 375.] {
             s.draw(width, 812.);
             assert_eq!(
@@ -2284,5 +2291,295 @@ fn advisor_dock_and_drawer_fit_phone_and_desktop() {
                 }
             }
         }
+    });
+}
+
+impl Scene {
+    fn button_icon(&self, id: LiveId) -> String {
+        let button = self.root.button(&self.cx, &[id]);
+        let button = button.borrow().unwrap();
+        let svg = button.draw_icon.svg.as_ref().unwrap();
+        let resources = self.cx.script_data.resources.resources.borrow();
+        let r = resources
+            .iter()
+            .find(|r| r.has_handle(svg.heap_key(), svg.as_handle()))
+            .unwrap();
+        assert!(r.loaded_len() > 0);
+        r.dependency_path
+            .as_ref()
+            .unwrap()
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .into()
+    }
+}
+
+#[test]
+fn lucide_assets_are_embedded_and_render_on_mobile_and_desktop() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingHubView{}}));
+        {
+            use makepad_widgets::makepad_platform::script::res::CxScriptResourceData;
+            let resources = s.cx.script_data.resources.resources.borrow();
+            let icons = resources
+                .iter()
+                .filter(|r| {
+                    r.dependency_path
+                        .as_deref()
+                        .is_some_and(|s| s.starts_with("hagency_meet_ui/resources/icons/"))
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(icons.len(), crate::icons::ICONS.len());
+            for (name, bytes) in crate::icons::ICONS {
+                let r = icons
+                    .iter()
+                    .find(|r| r.abs_path.ends_with(&format!("/{name}")))
+                    .unwrap();
+                assert!(!r.is_error(), "{name}");
+                assert!(
+                    matches!(&r.data,CxScriptResourceData::Loaded(data) if data.as_slice()==*bytes),
+                    "{name}"
+                );
+                let svg = std::str::from_utf8(bytes).unwrap();
+                assert!(
+                    svg.contains("viewBox=\"0 0 24 24\"") && svg.contains("stroke-width=\"1.75\"")
+                );
+                assert!(svg.lines().nth(1).unwrap().contains("M1 1M23 23"));
+            }
+        }
+        for w in [320., 375., 1280.] {
+            s.draw(w, 800.);
+        }
+        for (id, name) in [
+            (id!(quick), "video.svg"),
+            (id!(join), "square-plus.svg"),
+            (id!(schedule), "calendar-plus.svg"),
+            (id!(share), "monitor-up.svg"),
+        ] {
+            assert_eq!(s.button_icon(id), name);
+        }
+        drop(s);
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* PreJoinLobbyView{}}));
+        for w in [320., 375., 1280.] {
+            s.draw(w, 800.);
+        }
+        assert_eq!(s.button_icon(id!(speaker)), "volume-2.svg");
+        s.root
+            .borrow_mut::<PreJoinLobbyView>()
+            .unwrap()
+            .set_devices_enabled(&mut s.cx, false, true);
+        assert_eq!(s.button_icon(id!(preview_mic)), "mic-off.svg");
+        assert_eq!(s.button_icon(id!(preview_cam)), "video.svg");
+        drop(s);
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingStageView{}}));
+        for w in [320., 375., 1280.] {
+            s.draw(w, 800.);
+        }
+        assert_eq!(s.button_icon(id!(mute)), "mic-off.svg");
+        {
+            let mut stage = s.root.borrow_mut::<MeetingStageView>().unwrap();
+            stage.set_media(&mut s.cx, true, false, true);
+            stage.set_recording_state(&mut s.cx, true, true, None);
+        }
+        s.draw(375., 812.);
+        assert_eq!(s.button_icon(id!(mute)), "mic.svg");
+        assert_eq!(s.button_icon(id!(camera)), "video-off.svg");
+        assert_eq!(s.button_icon(id!(record_btn)), "square.svg");
+        assert_eq!(s.button_icon(id!(share)), "monitor-off.svg");
+        drop(s);
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingMiniPipView{}}));
+        {
+            let mut pip = s.root.borrow_mut::<MeetingMiniPipView>().unwrap();
+            pip.set_controls_hovered(&mut s.cx, true);
+            pip.set_screen_sharing(&mut s.cx, true);
+            pip.set_muted(&mut s.cx, true);
+        }
+        for w in [320., 375., 1280.] {
+            s.draw(w, 800.);
+        }
+        assert_eq!(s.button_icon(id!(mute)), "mic-off.svg");
+        assert_eq!(s.button_icon(id!(restore)), "maximize-2.svg");
+        assert_eq!(s.button_icon(id!(hangup)), "phone-off.svg");
+    });
+}
+
+#[test]
+fn hub_busy_guard_survives_feed_refresh_and_clears() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingHubView{}}));
+        let m = meeting(MeetingStatus::Live, "12345678");
+        let busy = |s: &mut Scene, action: Option<&str>| {
+            s.root
+                .borrow_mut::<MeetingHubView>()
+                .unwrap()
+                .set_busy_action(&mut s.cx, action)
+        };
+        busy(&mut s, Some("quick"));
+        s.draw(375., 812.);
+        assert_eq!(s.root.widget(&s.cx, ids!(quick)).text(), "正在创建…");
+        assert!(emitted(&s.click(id!(quick))).is_none());
+        busy(&mut s, Some(&m.meeting_code));
+        s.root
+            .borrow_mut::<MeetingHubView>()
+            .unwrap()
+            .set_meetings(&mut s.cx, vec![m]);
+        s.draw(1280., 840.);
+        assert_eq!(s.root.widget(&s.cx, ids!(quick)).text(), "快速会议");
+        assert_eq!(s.root.widget(&s.cx, ids!(join_now)).text(), "正在入会…");
+        assert!(emitted(&s.click(id!(join_now))).is_none());
+        busy(&mut s, None);
+        assert_eq!(s.root.widget(&s.cx, ids!(join_now)).text(), "立即加入");
+        assert!(matches!(
+            emitted(&s.click(id!(join_now))),
+            Some(MeetUiAction::EnterActiveMeeting(_))
+        ));
+    });
+}
+
+#[test]
+fn connecting_card_shows_context_and_restores_board() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingStageView{}}));
+        let m = meeting(MeetingStatus::Live, "12345678");
+        {
+            let mut stage = s.root.borrow_mut::<MeetingStageView>().unwrap();
+            stage.set_meeting(&mut s.cx, m.clone());
+            stage.set_connecting_state(&mut s.cx, true, "正在连接…");
+        }
+        for w in [320., 375., 1180.] {
+            s.draw(w, 720.);
+            let r = s.rect(id!(connecting_card));
+            assert!(
+                r.pos.x >= 12. && r.pos.x + r.size.x <= w - 12. && r.size.y > 100.,
+                "{r:?}"
+            );
+            assert!(!s.root.widget(&s.cx, ids!(empty_stage)).visible());
+            assert!(!s.root.widget(&s.cx, ids!(board)).visible());
+            assert_eq!(
+                s.root.widget(&s.cx, ids!(connecting_code)).text(),
+                m.formatted_code
+            );
+            assert_eq!(s.root.widget(&s.cx, ids!(connecting_title)).text(), m.title);
+            assert_eq!(
+                s.root.widget(&s.cx, ids!(connecting_detail)).text(),
+                "正在连接…"
+            );
+        }
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_connecting_state(&mut s.cx, false, "");
+        s.draw(375., 812.);
+        assert!(!s.root.widget(&s.cx, ids!(connecting_layer)).visible());
+        assert!(!s.root.widget(&s.cx, ids!(connecting_card)).visible());
+        assert!(s.root.widget(&s.cx, ids!(empty_stage)).visible());
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_participants(&mut s.cx, vec![peer(0)]);
+        s.draw(375., 812.);
+        assert!(s.root.widget(&s.cx, ids!(board)).visible());
+    });
+}
+
+#[test]
+fn network_hud_updates_while_open_and_fits_narrow_header() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingStageView{}}));
+        let mut q = UiNetworkQuality {
+            bars: 4,
+            rtt_ms: Some(18),
+            jitter_ms: Some(2),
+            loss_up_pct: 0.,
+            loss_down_pct: 0.4,
+            bitrate_up_kbps: 1800,
+            bitrate_down_kbps: 2400,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            transport: "UDP".into(),
+        };
+        {
+            let mut stage = s.root.borrow_mut::<MeetingStageView>().unwrap();
+            stage.set_meeting(&mut s.cx, meeting(MeetingStatus::Live, "12345678"));
+            stage.set_security(&mut s.cx, MeetingSecurity::Tls);
+            stage.set_recording_state(&mut s.cx, false, true, Some("Alice"));
+            stage.set_supports_camera_flip(&mut s.cx, true);
+            stage.set_network_quality(&mut s.cx, q.clone());
+        }
+        s.draw(1180., 760.);
+        assert_eq!(s.root.widget(&s.cx, ids!(net_pill)).text(), "18 ms");
+        assert!(!s.root.widget(&s.cx, ids!(net_popover)).visible());
+        s.pointer_click(s.rect(id!(net_pill)).center());
+        for w in [320., 375., 680., 760., 820., 1180.] {
+            s.draw(w, 760.);
+            let r = s.rect(id!(net_popover));
+            let header = s.rect(id!(header));
+            assert!(
+                r.pos.x >= 12.
+                    && r.pos.x + r.size.x <= w - 12.
+                    && r.pos.y >= header.pos.y + header.size.y
+                    && r.pos.y + r.size.y <= 760.,
+                "{r:?} {header:?}"
+            );
+            for id in [
+                id!(net_pill),
+                id!(copy),
+                id!(time_pill),
+                id!(code_pill),
+                id!(rec_pill),
+            ] {
+                let a = s.rect(id);
+                assert!(
+                    a.pos.x >= header.pos.x && a.pos.x + a.size.x <= header.pos.x + header.size.x,
+                    "{w} {id} {a:?} {header:?}"
+                );
+            }
+        }
+        for (id, txt) in [
+            (id!(net_latency), "18 ms  ·  抖动 2 ms"),
+            (id!(net_rate), "↑ 1.8 Mbps  /  ↓ 2.4 Mbps"),
+            (id!(net_loss), "↑ 0.0%  /  ↓ 0.4%"),
+            (id!(net_media), "1280×720 @ 30fps  ·  UDP"),
+        ] {
+            assert_eq!(s.root.widget(&s.cx, &[id]).text(), txt);
+        }
+        for (bars, label) in [
+            (4, "极佳"),
+            (3, "良好"),
+            (2, "一般"),
+            (1, "较差"),
+            (0, "测速中"),
+        ] {
+            q.bars = bars;
+            q.bitrate_up_kbps = 890;
+            s.root
+                .borrow_mut::<MeetingStageView>()
+                .unwrap()
+                .set_network_quality(&mut s.cx, q.clone());
+            s.draw(320., 640.);
+            assert!(s.root.widget(&s.cx, ids!(net_popover)).visible());
+            assert_eq!(s.root.widget(&s.cx, ids!(net_status)).text(), label);
+            let mut value = [-1.];
+            s.root
+                .button(&s.cx, ids!(net_pill))
+                .borrow()
+                .unwrap()
+                .draw_bg
+                .get_instance(&mut s.cx, id!(bars), &mut value);
+            assert_eq!(value[0], bars as f32);
+        }
+        assert_eq!(
+            s.root.widget(&s.cx, ids!(net_rate)).text(),
+            "↑ 890 kbps  /  ↓ 2.4 Mbps"
+        );
+        s.click(id!(net_pill));
+        assert!(!s.root.widget(&s.cx, ids!(net_popover)).visible());
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_network_quality(&mut s.cx, UiNetworkQuality::default());
+        assert_eq!(s.root.widget(&s.cx, ids!(net_pill)).text(), "检测中");
     });
 }

@@ -10,7 +10,8 @@ use makepad_widgets::*;
 script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
-    let Icon = ButtonFlat{
+    let PipTool = ButtonFlat{
+        icon_walk: Walk{width: 17 height: 17} draw_icon +: {color: #fff}
         width: 32 height: 32 padding: 0 margin: 0 text: ""
         draw_bg +: {
             kind: instance(0.) muted: instance(0.)
@@ -22,29 +23,6 @@ script_mod! {
                 else if self.kind > 0.5 {face = #x1E293B.mix(#x09616F,active)}
                 else if self.muted > 0.5 {face = #x7F1D1DCC.mix(#x991B1B,active)}
                 g.circle(16.,16.,16.) g.fill(face)
-                if self.kind < 0.5 {
-                    let ink = #xEDF2FA.mix(#xFCA5A5,self.muted)
-                    g.box(13.,7.,6.,12.,1.5) g.stroke(ink,1.6)
-                    g.move_to(9.,15.) g.line_to(10.,19.) g.line_to(13.,22.)
-                    g.line_to(19.,22.) g.line_to(22.,19.) g.line_to(23.,15.) g.stroke(ink,1.6)
-                    g.move_to(16.,22.) g.line_to(16.,25.) g.stroke(ink,1.6)
-                    if self.muted > 0.5 {
-                        g.move_to(7.,7.) g.line_to(25.,25.) g.stroke(face,4.)
-                        g.move_to(7.,7.) g.line_to(25.,25.) g.stroke(#xEF4444,2.)
-                    }
-                } else if self.kind < 1.5 {
-                    let ink = #xEDF2FA.mix(#fff,active)
-                    g.move_to(17.,8.) g.line_to(24.,8.) g.line_to(24.,15.) g.stroke(ink,1.8)
-                    g.move_to(24.,8.) g.line_to(18.,14.) g.stroke(ink,1.8)
-                    g.move_to(15.,24.) g.line_to(8.,24.) g.line_to(8.,17.) g.stroke(ink,1.8)
-                    g.move_to(8.,24.) g.line_to(14.,18.) g.stroke(ink,1.8)
-                } else {
-                    g.move_to(5.,18.) g.line_to(6.,15.) g.line_to(10.,12.)
-                    g.line_to(16.,11.) g.line_to(22.,12.) g.line_to(26.,15.)
-                    g.line_to(27.,18.) g.line_to(25.,20.) g.line_to(21.,18.)
-                    g.line_to(21.,15.) g.line_to(16.,14.) g.line_to(11.,15.)
-                    g.line_to(11.,18.) g.line_to(7.,20.) g.close_path() g.fill(#fff)
-                }
                 return g.result
             }
         }
@@ -64,16 +42,16 @@ script_mod! {
                 draw_bg +: {color: #x064E3BEB border_color: #x10B981 border_size: 1 border_radius: 3.0}
                 RoundedView{width: 7 height: 7 draw_bg +: {color: #x34D399 border_radius: 2.0}}
                 StageNote{width: Fit text: "共享中" draw_text +: {color: #fff text_style +: {font_size: 9}}}
-                stop_share := MeetDanger{height: 22 width: 60 padding: 0 text: "停止共享" draw_text +: {text_style +: {font_size: 9}}}
+                stop_share := MeetDanger{spacing: 2 icon_walk: Walk{width: 11 height: 11} draw_icon +: {svg: MeetGlyph.square color: #fff} height: 22 width: 66 padding: 0 text: "停止共享" draw_text +: {text_style +: {font_size: 9}}}
             }
         }
         View{align: Align{x: 0.5 y: 0.88}
             hover_dock := RoundedView{
                 visible: false width: Fit height: 44 spacing: 12 padding: Inset{left: 10 right: 10} align: Align{y: 0.5}
                 draw_bg +: {color: #x0F172AE6 border_color: #x334257 border_size: 1 border_radius: 5.0}
-                mute := Icon{}
-                restore := Icon{draw_bg +: {kind: 1.}}
-                hangup := Icon{draw_bg +: {kind: 2.}}
+                mute := PipTool{draw_icon.svg: MeetGlyph.mic}
+                restore := PipTool{draw_icon.svg: MeetGlyph.maximize_2 draw_bg +: {kind: 1.}}
+                hangup := PipTool{draw_icon.svg: MeetGlyph.phone_off draw_bg +: {kind: 2.}}
             }
         }
         takeover := SolidView{visible: false align: Center draw_bg +: {color: #x050B16B0}
@@ -199,6 +177,7 @@ impl MeetingMiniPipView {
         Ok(())
     }
     pub fn set_muted(&mut self, cx: &mut Cx, muted: bool) {
+        crate::icons::media(cx, self.widget(cx, ids!(mute)), false, muted);
         self.muted = muted;
         if let Some(mut button) = self.button(cx, ids!(mute)).borrow_mut() {
             button

@@ -8,14 +8,16 @@ script_mod! {
     use mod.widgets.*
     // Button owns the description and hover cursor, so the full card shares one hit area.
     let ActionCard = MeetButton {
-        width: Fill height: 118 padding: Inset{top: 54}
+        width: Fill height: 118 flow: Down padding: Inset{top: 23} spacing: 15
+        align: Align{x: 0.5}
+        icon_walk: Walk{width: 22 height: 22}
+        draw_icon +: {color: #fff}
         draw_description +: {color: #x5A677A text_style +: {font_size: 10}}
         label_walk: Walk{width: 110 height: Fit}
         label_align: Align{x: 0.5}
         draw_text +: {color: #x202B3C text_style: theme.font_bold{font_size: 14}}
 
         draw_bg +: {
-            glyph: instance(0.0)
             badge: instance(#x09616F)
             pixel: fn() {
                 let s = self.rect_size
@@ -24,31 +26,9 @@ script_mod! {
                 bg.box(0.5,0.5,s.x-1.,s.y-1.,4.)
                 bg.fill_keep(#fff.mix(#xDDF0F2,self.down))
                 bg.stroke(#xC9D3E0.mix(#x09616F,max(self.hover,self.focus)),1.)
-                let g = Sdf2d.viewport(p - vec2(s.x * 0.5,36.))
-                g.box(-22.,-22.,44.,44.,4.)
+                let g = Sdf2d.viewport(p)
+                g.box(s.x*0.5-22.,12.,44.,44.,6.)
                 g.fill(self.badge)
-                let ink = #fff
-                if self.glyph < 0.5 {
-                    g.box(-15.,-9.,19.,18.,4.)
-                    g.stroke(ink,2.)
-                    g.move_to(4.,-3.) g.line_to(14.,-9.) g.line_to(14.,9.) g.line_to(4.,3.)
-                    g.stroke(ink,2.)
-                } else if self.glyph < 1.5 {
-                    g.box(-12.,-12.,24.,24.,2.) g.stroke(ink,2.)
-                    g.move_to(-6.,0.) g.line_to(6.,0.) g.stroke(ink,2.)
-                    g.move_to(0.,-6.) g.line_to(0.,6.) g.stroke(ink,2.)
-                } else if self.glyph < 2.5 {
-                    g.box(-12.,-10.,24.,22.,4.) g.stroke(ink,2.)
-                    g.move_to(-12.,-3.) g.line_to(12.,-3.) g.stroke(ink,2.)
-                    g.move_to(-6.,-13.) g.line_to(-6.,-7.) g.stroke(ink,2.)
-                    g.move_to(6.,-13.) g.line_to(6.,-7.) g.stroke(ink,2.)
-                    g.circle(-5.,4.,2.) g.fill(ink)
-                } else {
-                    g.box(-14.,-11.,28.,19.,3.) g.stroke(ink,2.)
-                    g.move_to(-7.,13.) g.line_to(7.,13.) g.stroke(ink,2.)
-                    g.move_to(0.,4.) g.line_to(0.,-6.) g.stroke(ink,2.)
-                    g.move_to(-5.,-1.) g.line_to(0.,-6.) g.line_to(5.,-1.) g.stroke(ink,2.)
-                }
                 return g.result + bg.result * (1.0 - g.result.a)
             }
         }
@@ -88,12 +68,12 @@ script_mod! {
                     launch := View {
                         width: Fill height: Fit flow: Down spacing: 14
                         View{height: Fit spacing: 14
-                            quick := ActionCard{text: "快速会议" description: "即刻开启多人会议"}
-                            join := ActionCard{text: "加入会议" description: "输入 9 位会议号入会" draw_bg +: {glyph: 1.0 badge: #x1E5AA8}}
+                            quick := ActionCard{text: "快速会议" description: "即刻开启多人会议" draw_icon.svg: MeetGlyph.video}
+                            join := ActionCard{text: "加入会议" description: "输入 9 位会议号入会" draw_icon.svg: MeetGlyph.square_plus draw_bg +: {badge: #x1E5AA8}}
                         }
                         View{height: Fit spacing: 14
-                            schedule := ActionCard{text: "预定会议" description: "安排时间与入会密码" draw_bg +: {glyph: 2.0 badge: #x5746AF}}
-                            share := ActionCard{text: "共享屏幕" description: "快速投屏至会议室" draw_bg +: {glyph: 3.0 badge: #x0E7460}}
+                            schedule := ActionCard{text: "预定会议" description: "安排时间与入会密码" draw_icon.svg: MeetGlyph.calendar_plus draw_bg +: {badge: #x5746AF}}
+                            share := ActionCard{text: "共享屏幕" description: "快速投屏至会议室" draw_icon.svg: MeetGlyph.monitor_up draw_bg +: {badge: #x0E7460}}
                         }
                         MeetPanel{
                             View{height: Fit align: Align{y: 0.5}
@@ -112,20 +92,9 @@ script_mod! {
                         MeetTitle{text: "进行中与待办会议"}
                         empty_card := MeetPanel {
                             height: 226 align: Center spacing: 12
-                            View{
-                                width: 56 height: 56 show_bg: true
-                                draw_bg +: {
-                                    pixel: fn(){
-                                        let g = Sdf2d.viewport(self.pos*self.rect_size)
-                                        g.box(0.,0.,56.,56.,4.) g.fill(#xEEF2F7)
-                                        g.box(16.,18.,24.,22.,5.) g.stroke(#x5A677A,2.)
-                                        g.move_to(16.,25.) g.line_to(40.,25.) g.stroke(#x5A677A,2.)
-                                        g.move_to(22.,15.) g.line_to(22.,21.) g.stroke(#x5A677A,2.)
-                                        g.move_to(34.,15.) g.line_to(34.,21.) g.stroke(#x5A677A,2.)
-                                        g.circle(23.,32.,2.) g.fill(#x09616F)
-                                        return g.result
-                                    }
-                                }
+                            RoundedView{width: 52 height: 52 align: Center
+                                draw_bg +: {color: #xEEF3F8 border_radius: 6.0}
+                                Icon{icon_walk: Walk{width: 24 height: 24} draw_icon +: {svg: MeetGlyph.calendar color: #x64748B}}
                             }
                             empty := MeetTitle{width: Fit text: "暂无进行中或预定的会议" draw_text +: {text_style +: {font_size: 12}}}
                             suggestion := MeetNote{width: Fit text: "点击左侧「快速会议」或「加入会议」开始"}
@@ -152,6 +121,8 @@ pub struct MeetingHubView {
     feed: Vec<(MeetingInfo, WidgetRef)>,
     #[rust]
     matrix_room: Option<String>,
+    #[rust]
+    busy: Option<String>,
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -187,6 +158,40 @@ impl MeetingHubView {
     pub fn set_server_url(&mut self, cx: &mut Cx, url: &str) {
         self.widget(cx, ids!(server)).set_text(cx, url);
     }
+    /// Use "quick" or the agenda meeting code. Pass None on completion or failure.
+    pub fn set_busy_action(&mut self, cx: &mut Cx, action: Option<&str>) {
+        self.busy = action
+            .map(|id| id.trim().replace('-', ""))
+            .filter(|id| !id.is_empty());
+        self.refresh_busy(cx);
+    }
+    fn refresh_busy(&mut self, cx: &mut Cx) {
+        let quick = self.busy.as_deref() == Some("quick");
+        self.widget(cx, ids!(quick)).set_text(
+            cx,
+            if quick {
+                "正在创建…"
+            } else {
+                "快速会议"
+            },
+        );
+        self.button(cx, ids!(quick)).set_enabled(cx, !quick);
+        for (meeting, row) in &self.feed {
+            let joining = self.busy.as_ref() == Some(&meeting.meeting_code);
+            row.widget(cx, ids!(join_now)).set_text(
+                cx,
+                if joining {
+                    "正在入会…"
+                } else if meeting.status == MeetingStatus::Scheduled {
+                    "加入"
+                } else {
+                    "立即加入"
+                },
+            );
+            row.button(cx, ids!(join_now)).set_enabled(cx, !joining);
+        }
+        self.redraw(cx);
+    }
     pub fn set_meetings(&mut self, cx: &mut Cx, mut meetings: Vec<MeetingInfo>) {
         meetings.retain(|m| m.status != MeetingStatus::Ended);
         meetings.sort_by_key(|m| (m.status != MeetingStatus::Live, m.scheduled_start_ms));
@@ -202,7 +207,6 @@ impl MeetingHubView {
             status(cx, &row, m.status, m.participant_count);
             let mut details = m.formatted_code.clone();
             if m.status == MeetingStatus::Scheduled {
-                row.widget(cx, ids!(join_now)).set_text(cx, "加入");
                 if let Some(ms) = m.scheduled_start_ms {
                     details.push_str(&format!(
                         " · {} 分钟后开始",
@@ -213,6 +217,7 @@ impl MeetingHubView {
             row.widget(cx, ids!(details)).set_text(cx, &details);
             self.feed.push((m, row));
         }
+        self.refresh_busy(cx);
         replace_rows(
             cx,
             self.view(cx, ids!(feed)),
@@ -221,7 +226,9 @@ impl MeetingHubView {
     }
     fn actions(&mut self, cx: &mut Cx, a: &Actions) {
         for (meeting, row) in &self.feed {
-            if row.button(cx, ids!(join_now)).clicked(a) {
+            if row.button(cx, ids!(join_now)).clicked(a)
+                && self.busy.as_ref() != Some(&meeting.meeting_code)
+            {
                 cx.action(MeetUiAction::EnterActiveMeeting(meeting.clone()));
                 return;
             }
@@ -235,7 +242,7 @@ impl MeetingHubView {
                 cx.copy_to_clipboard(&pmi.formatted());
             }
         }
-        if self.button(cx, ids!(quick)).clicked(a) {
+        if self.button(cx, ids!(quick)).clicked(a) && self.busy.as_deref() != Some("quick") {
             cx.action(MeetUiAction::StartQuickMeeting {
                 use_pmi: self.check_box(cx, ids!(use_pmi)).active(cx),
                 with_video: false,

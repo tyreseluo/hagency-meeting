@@ -11,6 +11,7 @@ mod board;
 mod common;
 mod dialogs;
 mod hub;
+mod icons;
 mod lobby;
 mod pip;
 mod stage;
@@ -31,6 +32,23 @@ pub enum DeviceKind {
     Microphone,
     Speaker,
     Camera,
+}
+
+/// Latest host telemetry. Values are rendered in the stage header and details card.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UiNetworkQuality {
+    /// 0 = measuring/disconnected, 1 = poor, 2 = fair, 3 = good, 4 = excellent.
+    pub bars: u8,
+    pub rtt_ms: Option<u32>,
+    pub jitter_ms: Option<u32>,
+    pub loss_up_pct: f32,
+    pub loss_down_pct: f32,
+    pub bitrate_up_kbps: u32,
+    pub bitrate_down_kbps: u32,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub transport: String,
 }
 
 /// An opaque, host-provided capture target. The UI never opens a device.
@@ -168,6 +186,8 @@ pub enum MeetUiAction {
 /// Register after `makepad_widgets::script_mod`. The host receives actions via
 /// `cx.action` and owns navigation, session lifetime, device access and signaling.
 pub fn script_mod(vm: &mut ScriptVm) {
+    icons::script_mod(vm);
+    icons::preload(vm);
     common::script_mod(vm);
     video::script_mod(vm);
     board::script_mod(vm);

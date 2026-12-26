@@ -63,15 +63,14 @@ fn participant_row(cx: &mut Cx, row: &WidgetRef, peer: &ParticipantSummary, loca
         .set_visible(cx, peer.hand_raised);
     row.widget(cx, ids!(screen_signal))
         .set_visible(cx, peer.screen_sharing);
-    if let Some(mut v) = row.view(cx, ids!(signals)).borrow_mut() {
-        for (id, flag) in [
-            (id!(muted), peer.audio_muted),
-            (id!(camera_off), peer.video_muted),
-        ] {
-            v.draw_bg
-                .set_dyn_instance(cx, id, &[if flag { 1. } else { 0. }]);
-        }
-    }
+    row.widget(cx, ids!(mic_live))
+        .set_visible(cx, !peer.audio_muted);
+    row.widget(cx, ids!(mic_off))
+        .set_visible(cx, peer.audio_muted);
+    row.widget(cx, ids!(cam_live))
+        .set_visible(cx, !peer.video_muted);
+    row.widget(cx, ids!(cam_off))
+        .set_visible(cx, peer.video_muted);
 }
 
 impl MeetingStageView {

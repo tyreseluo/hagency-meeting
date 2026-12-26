@@ -62,3 +62,12 @@ The AI 参谋 drawer belongs to `MeetingStageView`. Bind it after `set_meeting`.
 - Map `AskMeetingAdvisor { prompt }` to `GiveOpinion`. Map `RequestAdvisorCatchUp` to `CatchMeUp` with the authenticated local peer ID. Call `push_advisor_reply(cx, title, body, is_private)` on the UI thread. Only send private replies to the requester's stage. The drawer shows the latest 50 replies as text.
 - For each non-dismissed task supply `UiAgentTaskProposal { proposal_id, target_label, title, detail, meta, dispatched }` using the target's label, full instruction, timestamp and speaker from `meta()`, and confirmed delivery status. Call `set_task_proposals(cx, proposals)` with the room snapshot.
 - Route `ApproveAdvisorTask { proposal_id }` and `DismissAdvisorTask { proposal_id }` to the matching session. Resubmit a snapshot when the action completes, including on error to enable retry. Use `show_toast` to surface delivery failures. The widget never calls a model or sends tasks itself.
+
+## Joining and network feedback
+
+- Call `MeetingHubView::set_busy_action(cx, Some("quick"))` or pass the selected meeting code before starting an asynchronous request. The selected action stays disabled across agenda refreshes. Pass `None` on success, failure or cancellation.
+- On timeline join, call `TimelineMeetingCard::set_joining(cx, true)` and clear it on completion. A new invitation or status update also resets the button.
+- Supply the meeting to `MeetingStageView::set_meeting`, then call `set_connecting_state(cx, true, detail)` as connection phases change. Pass `false` when media is ready or connection ends. An empty detail selects the default connecting message.
+- Feed `set_network_quality(cx, UiNetworkQuality)` with the latest room snapshot. Loss is in percentage points, bitrates in decimal kbps and delays in milliseconds. Unknown timings use `None`. Bars run from 0 (measuring) to 4 (excellent). The header opens a live details card. The widget does not initiate network probes.
+
+The SVGs in `resources/icons` are embedded during registration. They use Hagency Desktop's video, mic, mic-off and user-plus assets and matching Lucide icons from `lucide-static` 0.545.0. See [the included license](resources/icons/LICENSE). Keep the invisible first path and the 1.75-unit stroke when updating artwork. Register each new icon in both `MeetGlyph` and `ICONS` in `src/icons.rs`.

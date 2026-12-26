@@ -44,19 +44,56 @@ script_mod! {
             }
         }
     }
+    mod.widgets.StageSignal = mod.widgets.StageButton {
+        height: 28 width: 78 text: "检测中" padding: Inset{left: 26 right: 4}
+        draw_text +: {text_style +: {font_size: 9.5}}
+        draw_bg +: {
+            bars: instance(0.)
+            pixel: fn(){
+                let g = Sdf2d.viewport(self.pos*self.rect_size)
+                g.box(0.,0.,self.rect_size.x,self.rect_size.y,3.)
+                g.fill(#x253348.mix(#x2F415A,max(self.hover,self.down)))
+                let dim = #x64748B
+                let mut tint = dim
+                if self.bars >= 3. { tint = #x10B981 }
+                else if self.bars >= 2. { tint = #xF59E0B }
+                else if self.bars >= 1. { tint = #xEF4444 }
+                g.box(6.,16.,3.,4.,0.5) g.fill(tint)
+                g.box(11.,13.,3.,7.,0.5) g.fill(dim.mix(tint,clamp(self.bars-1.,0.,1.)))
+                g.box(16.,10.,3.,10.,0.5) g.fill(dim.mix(tint,clamp(self.bars-2.,0.,1.)))
+                g.box(21.,7.,3.,13.,0.5) g.fill(dim.mix(tint,clamp(self.bars-3.,0.,1.)))
+                return g.result
+            }
+        }
+    }
+    mod.widgets.StageSpinner = View {
+        width: 44 height: 44 show_bg: true
+        draw_bg +: {
+            phase: instance(0.)
+            pixel: fn(){
+                let p = self.pos*self.rect_size - vec2(22.,22.)
+                let g = Sdf2d.viewport(p)
+                let axis = vec2(cos(self.phase),sin(self.phase))
+                let arc = smoothstep(-0.65,0.95,dot(p,axis)/17.)
+                g.circle(0.,0.,17.) g.stroke(#x334257.mix(#x72D3DF,arc),3.)
+                g.circle(axis.x*17.,axis.y*17.,2.) g.fill(#xA7F3D0)
+                return g.result
+            }
+        }
+    }
     mod.widgets.StageToolBtn = mod.widgets.StageButton {
-        width: 68 height: 50 padding: Inset{top: 28}
+        width: 68 height: 50 padding: 0 flow: Down spacing: 3 align: Center
+        icon_walk: Walk{width: 20 height: 20}
+        draw_icon +: {color: #xEDF2FA}
         draw_text +: {text_style +: {font_size: 10}}
         draw_bg +: {
-            kind: instance(0.)
             off_state: instance(0.)
             preview: instance(0.)
+            highlight: instance(0.)
             pixel: fn(){
                 let s = self.rect_size
-                let p = self.pos*s
-                let bg = Sdf2d.viewport(p)
-                let mut tint = #x25334800.mix(#x2F415A,max(self.hover,self.focus)).mix(#x163B44,self.down)
-                if self.kind > 1.5 && self.off_state > 0.5 {tint = #x163B44}
+                let bg = Sdf2d.viewport(self.pos*s)
+                let tint = #x25334800.mix(#x2F415A,max(self.hover,self.focus)).mix(#x163B44,max(self.down,self.highlight*self.off_state))
                 if self.preview > 0.5 {
                     bg.box(0.5,0.5,s.x-1.,s.y-1.,3.)
                     bg.fill_keep(#x101722D9.mix(#x253348,max(self.hover,self.down)))
@@ -65,70 +102,7 @@ script_mod! {
                     bg.box(0.,0.,s.x,s.y,3.)
                     bg.fill(tint)
                 }
-                let g = Sdf2d.viewport(p-vec2(s.x*0.5,16.+2.*self.preview))
-                let ink = #xEDF2FA
-                let device = ink.mix(#xF87171,self.off_state)
-                if self.kind < 0.5 {
-                    g.box(-3.5,-10.,7.,13.,3.5) g.stroke(device,1.8)
-                    g.move_to(-7.,-1.) g.line_to(-6.5,2.5) g.line_to(-4.,5.5)
-                    g.line_to(0.,7.) g.line_to(4.,5.5) g.line_to(6.5,2.5) g.line_to(7.,-1.)
-                    g.stroke(device,1.8)
-                    g.move_to(0.,7.) g.line_to(0.,10.) g.stroke(device,1.8)
-                } else if self.kind < 1.5 {
-                    g.box(-10.,-7.,14.,14.,3.) g.stroke(device,1.8)
-                    g.move_to(4.,-2.) g.line_to(10.,-6.) g.line_to(10.,6.) g.line_to(4.,2.) g.stroke(device,1.8)
-                } else if self.kind < 2.5 {
-                    let screen = ink.mix(#x72D3DF,self.off_state)
-                    g.box(-10.,-8.,20.,14.,2.5) g.stroke(screen,1.7)
-                    g.move_to(-5.,10.) g.line_to(5.,10.) g.stroke(screen,1.8)
-                    g.move_to(0.,3.) g.line_to(0.,-4.) g.stroke(screen,1.7)
-                    g.move_to(-3.5,-1.) g.line_to(0.,-4.5) g.line_to(3.5,-1.) g.stroke(screen,1.7)
-                } else if self.kind < 4.5 {
-                    g.circle(-3.,-5.,4.) g.stroke(ink,1.8)
-                    g.move_to(-10.,9.) g.line_to(-10.,7.) g.line_to(-9.,4.)
-                    g.line_to(-6.,2.5) g.line_to(0.,2.5) g.line_to(3.,4.) g.line_to(4.,7.) g.line_to(4.,9.)
-                    g.stroke(ink,1.8)
-                    if self.kind < 3.5 {
-                        g.move_to(7.,-5.) g.line_to(7.,2.) g.stroke(ink,1.8)
-                        g.move_to(3.5,-1.5) g.line_to(10.5,-1.5) g.stroke(ink,1.8)
-                    } else {
-                        g.move_to(4.,-8.5) g.line_to(6.5,-7.) g.line_to(7.5,-5.)
-                        g.line_to(6.5,-2.5) g.line_to(4.,-1.) g.stroke(ink,1.8)
-                        g.move_to(6.,3.) g.line_to(9.,5.) g.line_to(10.,9.) g.stroke(ink,1.8)
-                    }
-                } else if self.kind < 5.5 {
-                    g.move_to(-9.,10.) g.line_to(-9.,-6.) g.line_to(-7.,-8.) g.line_to(7.,-8.)
-                    g.line_to(9.,-6.) g.line_to(9.,4.) g.line_to(7.,6.) g.line_to(-4.,6.)
-                    g.close_path() g.stroke(ink,1.8)
-                    g.circle(-4.,-1.,1.) g.fill(ink)
-                    g.circle(0.,-1.,1.) g.fill(ink)
-                    g.circle(4.,-1.,1.) g.fill(ink)
-                } else if self.kind < 6.5 {
-                    g.move_to(-5.,1.) g.line_to(-5.,-6.) g.line_to(-4.,-8.) g.line_to(-2.,-8.)
-                    g.line_to(-2.,-2.) g.line_to(-2.,-10.) g.line_to(1.,-10.) g.line_to(1.,-2.)
-                    g.line_to(1.,-9.) g.line_to(4.,-9.) g.line_to(4.,-1.) g.line_to(4.,-6.)
-                    g.line_to(7.,-6.) g.line_to(7.,4.) g.line_to(6.,7.) g.line_to(3.,10.)
-                    g.line_to(-3.,10.) g.line_to(-10.,1.) g.line_to(-9.,-1.) g.line_to(-7.,-1.)
-                    g.close_path() g.stroke(ink.mix(#xFBBF24,self.off_state),1.65)
-                } else if self.kind < 7.5 {
-                    let record = ink.mix(#xEF4444,self.off_state)
-                    g.circle(0.,0.,9.5) g.stroke(record,1.7)
-                    if self.off_state > 0.5 {g.box(-4.,-4.,8.,8.,1.)}
-                    else {g.circle(0.,0.,4.5)}
-                    g.fill(record)
-                } else {
-                    g.move_to(-2.,-9.) g.line_to(0.5,-1.) g.line_to(8.,1.5)
-                    g.line_to(0.5,4.) g.line_to(-2.,11.) g.line_to(-4.5,4.)
-                    g.line_to(-11.,1.5) g.line_to(-4.5,-1.) g.close_path()
-                    g.stroke(#x72D3DF,1.7)
-                    g.move_to(7.,-10.) g.line_to(7.,-4.) g.stroke(ink,1.6)
-                    g.move_to(4.,-7.) g.line_to(10.,-7.) g.stroke(ink,1.6)
-                }
-                if self.kind < 1.5 && self.off_state > 0.5 {
-                    g.move_to(-10.,-10.) g.line_to(10.,10.) g.stroke(#x1B2636,4.5)
-                    g.move_to(-10.,-10.) g.line_to(10.,10.) g.stroke(#xF87171,2.)
-                }
-                return g.result + bg.result*(1.-g.result.a)
+                return bg.result
             }
         }
     }
@@ -210,33 +184,12 @@ script_mod! {
                 }
             }
             hand_signal := MeetHand{}
-            screen_signal := View{width: 16 height: 16 show_bg: true visible: false
-                draw_bg +: {pixel: fn(){
-                    let g = Sdf2d.viewport(self.pos*self.rect_size)
-                    g.box(1.,2.,14.,10.,1.) g.stroke(#x72D3DF,1.5)
-                    g.move_to(5.,15.) g.line_to(11.,15.) g.stroke(#x72D3DF,1.5)
-                    return g.result
-                }}
-            }
-            signals := View{width: 36 height: 18 show_bg: true
-                draw_bg +: {
-                    muted: instance(0.) camera_off: instance(0.)
-                    pixel: fn(){
-                        let g = Sdf2d.viewport(self.pos*self.rect_size)
-                        let red = #xF87171
-                        let mic = #x10B981.mix(red,self.muted)
-                        let cam = #xEDF2FA.mix(red,self.camera_off)
-                        g.box(5.,1.,5.,10.,1.25) g.stroke(mic,1.5)
-                        g.move_to(2.,8.) g.line_to(3.,12.) g.line_to(7.5,14.)
-                        g.line_to(12.,12.) g.line_to(13.,8.) g.stroke(mic,1.5)
-                        g.move_to(7.5,14.) g.line_to(7.5,17.) g.stroke(mic,1.5)
-                        g.box(20.,4.,10.,10.,1.) g.stroke(cam,1.5)
-                        g.move_to(30.,8.) g.line_to(35.,5.) g.line_to(35.,13.) g.line_to(30.,10.) g.stroke(cam,1.5)
-                        if self.muted > 0.5 {g.move_to(1.,2.) g.line_to(14.,15.) g.stroke(red,1.7)}
-                        if self.camera_off > 0.5 {g.move_to(20.,2.) g.line_to(35.,16.) g.stroke(red,1.7)}
-                        return g.result
-                    }
-                }
+            screen_signal := Icon{visible: false icon_walk: Walk{width: 16 height: 16} draw_icon +: {svg: MeetGlyph.monitor_up color: #x72D3DF}}
+            signals := View{width: Fit height: Fit spacing: 4
+                mic_live := Icon{icon_walk: Walk{width: 16 height: 16} draw_icon +: {svg: MeetGlyph.mic color: #x10B981}}
+                mic_off := Icon{icon_walk: Walk{width: 16 height: 16} draw_icon +: {svg: MeetGlyph.mic_off color: #xF87171}}
+                cam_live := Icon{icon_walk: Walk{width: 16 height: 16} draw_icon +: {svg: MeetGlyph.video color: #xEDF2FA}}
+                cam_off := Icon{icon_walk: Walk{width: 16 height: 16} draw_icon +: {svg: MeetGlyph.video_off color: #xF87171}}
             }
         }
         member_actions := View{height: Fit spacing: 5 align: Align{x: 1.} visible: false
@@ -253,30 +206,22 @@ script_mod! {
             width: Fill height: Fill text: ""
             draw_bg +: {
                 chosen: instance(0.)
-                display: instance(1.)
                 pixel: fn(){
                     let s = self.rect_size
                     let g = Sdf2d.viewport(self.pos*s)
-                    let tint = #x94A3B8.mix(#x72D3DF,self.chosen)
                     g.box(0.5,0.5,s.x-1.,s.y-1.,3.)
                     g.fill_keep(#x253348.mix(#x2F415A,self.hover).mix(#x163B44,self.chosen))
                     g.stroke(#x45546B.mix(#x72D3DF,self.chosen),1.)
-                    g.box(12.,17.,22.,15.,3.) g.stroke(tint,1.6)
-                    if self.display > 0.5 {
-                        g.move_to(18.,36.) g.line_to(28.,36.) g.stroke(tint,1.6)
-                    } else {
-                        g.move_to(12.,22.) g.line_to(34.,22.) g.stroke(tint,1.6)
-                    }
-                    g.box(s.x-25.,19.,14.,14.,2.) g.stroke(tint,1.4)
-                    if self.chosen > 0.5 {
-                        g.move_to(s.x-22.,26.) g.line_to(s.x-19.,29.) g.line_to(s.x-14.,23.) g.stroke(tint,1.6)
-                    }
                     return g.result
                 }
             }
         }
-        View{align: Align{y: 0.5} padding: Inset{left: 46 right: 34}
+        View{align: Align{y: 0.5} padding: Inset{left: 12 right: 10} spacing: 10
+            display_icon := Icon{icon_walk: Walk{width: 22 height: 22} draw_icon +: {svg: MeetGlyph.monitor color: #x72D3DF}}
+            window_icon := Icon{icon_walk: Walk{width: 22 height: 22} draw_icon +: {svg: MeetGlyph.app_window color: #x72D3DF}}
             source_title := Label{padding: 0 width: Fill max_lines: 1 flow: Right text_overflow: TextOverflow.Ellipsis draw_text +: {color: #xEDF2FA}}
+            selected_icon := Icon{icon_walk: Walk{width: 16 height: 16} draw_icon +: {svg: MeetGlyph.square_check color: #x72D3DF}}
+            unselected_icon := Icon{icon_walk: Walk{width: 16 height: 16} draw_icon +: {svg: MeetGlyph.square color: #x94A3B8}}
         }
     }
 }

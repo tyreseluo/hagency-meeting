@@ -33,20 +33,9 @@ script_mod! {
         }
         initial := Label {padding: 0 text: "我" draw_text +: {color: #fff text_style: theme.font_bold{font_size: 22}}}
     }
-    mod.widgets.MeetHand = View {
-        width: 16 height: 16 show_bg: true visible: false
-        draw_bg +: {
-            pixel: fn(){
-                let g = Sdf2d.viewport(self.pos * self.rect_size - vec2(8.,8.))
-                g.move_to(-3.5,0.7) g.line_to(-3.5,-4.2) g.line_to(-2.8,-5.6) g.line_to(-1.4,-5.6)
-                g.line_to(-1.4,-1.4) g.line_to(-1.4,-7.) g.line_to(0.7,-7.) g.line_to(0.7,-1.4)
-                g.line_to(0.7,-6.3) g.line_to(2.8,-6.3) g.line_to(2.8,-0.7) g.line_to(2.8,-4.2)
-                g.line_to(4.9,-4.2) g.line_to(4.9,2.8) g.line_to(4.2,4.9) g.line_to(2.1,7.)
-                g.line_to(-2.1,7.) g.line_to(-7.,0.7) g.line_to(-6.3,-0.7) g.line_to(-4.9,-0.7)
-                g.close_path() g.stroke(#xFBBF24,1.35)
-                return g.result
-            }
-        }
+    mod.widgets.MeetHand = mod.widgets.Icon {
+        visible: false icon_walk: Walk{width: 16 height: 16}
+        draw_icon +: {svg: mod.widgets.MeetGlyph.hand color: #xFBBF24}
     }
     mod.widgets.MeetTile = View {
         width: Fill height: Fill flow: Overlay show_bg: true
@@ -105,16 +94,7 @@ script_mod! {
                     }
                 }
                 raised_hand := mod.widgets.MeetHand{}
-                monitor := View{width: 17 height: 16 visible: false show_bg: true
-                    draw_bg +: {
-                        pixel: fn(){
-                            let g = Sdf2d.viewport(self.pos * self.rect_size)
-                            g.box(1.,1.,15.,10.,2.) g.stroke(#x72D3DF,1.5)
-                            g.move_to(5.,14.) g.line_to(12.,14.) g.stroke(#x72D3DF,1.5)
-                            return g.result
-                        }
-                    }
-                }
+                monitor := mod.widgets.Icon{visible: false icon_walk: Walk{width: 16 height: 16} draw_icon +: {svg: mod.widgets.MeetGlyph.monitor_up color: #x72D3DF}}
                 name := Label{padding: 0 max_lines: 1 flow: Right text_overflow: TextOverflow.Ellipsis text: "我" draw_text +: {color: #fff text_style +: {font_size: 11}}}
             }
         }
