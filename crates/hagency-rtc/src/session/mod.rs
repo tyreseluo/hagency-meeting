@@ -84,6 +84,14 @@ impl RtcSessionController {
     pub fn send(&self, msg: Client) -> std::result::Result<(), String> {
         self.commands.try_send(msg).map_err(|e| e.to_string())
     }
+    /// Submit the separate host passcode. Read the private HostClaimResult with
+    /// `pop_signal`; role changes arrive independently as PeerRoleUpdated.
+    pub fn claim_host(&self, host_passcode: impl Into<String>) -> Result<()> {
+        self.send(Client::ClaimHost {
+            host_passcode: host_passcode.into(),
+        })?;
+        Ok(())
+    }
     /// Request the active presenter's permission. Read the result with `pop_signal`.
     pub fn request_screen_share(&self) -> std::result::Result<(), String> {
         self.send(Client::RequestScreenShare)
@@ -354,9 +362,17 @@ impl Roster {
                 peers.retain(|p| p.peer_id != peer_id);
                 ui.emit(Event::ParticipantsChanged(peers.clone()));
             }
+            Server::PeerRoleUpdated { ref peer_id, role } => {
+                if let Some(p) = peers.iter_mut().find(|p| &p.peer_id == peer_id) {
+                    p.role = role;
+                    ui.emit(Event::ParticipantsChanged(peers.clone()));
+                }
+                ui.signals.force_push(msg);
+            }
             Server::PeerMediaUpdated {
                 ref peer_id,
                 audio_muted,
+                unmute_blocked,
                 video_muted,
                 screen_sharing,
                 hand_raised,
@@ -368,6 +384,7 @@ impl Roster {
                 }
                 if let Some(p) = peers.iter_mut().find(|p| &p.peer_id == peer_id) {
                     p.audio_muted = audio_muted;
+                    p.unmute_blocked = unmute_blocked;
                     p.video_muted = video_muted;
                     p.screen_sharing = screen_sharing;
                     p.hand_raised = hand_raised;
@@ -385,7 +402,8 @@ impl Roster {
                 return Err(reason.into());
             }
             Server::Error { message, .. } if own.is_empty() => return Err(message.into()),
-            Server::ScreenShareRequested { .. }
+            Server::HostClaimResult { .. }
+            | Server::ScreenShareRequested { .. }
             | Server::ScreenShareRequestResult { .. }
             | Server::RecordingStateChanged { .. }
             | Server::WaitingGuestArrived { .. }

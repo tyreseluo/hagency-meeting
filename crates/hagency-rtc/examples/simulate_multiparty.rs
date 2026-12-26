@@ -4,7 +4,7 @@
 mod scene;
 
 use hagency_meet_proto::{
-    ClientSignalMsg as Client, HostControlCommand, JoinGuestRequest, MeetingCode,
+    ClientSignalMsg as Client, HostControlCommand as Control, JoinGuestRequest, MeetingCode,
     ServerSignalMsg as Server,
 };
 use hagency_rtc::{
@@ -96,21 +96,80 @@ struct PendingTakeover {
     deadline: Instant,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mic {
+    Idle,
+    Speaking,
+    MutedByHost,
+    Blocked,
+}
+
+impl Mic {
+    fn media_updated(&mut self, audio_muted: bool, unmute_blocked: bool) {
+        // A muted echo between turns is normal. An unexpected mute during
+        // speech must stop this guest until the moderator allows them back.
+        if unmute_blocked {
+            *self = Self::Blocked;
+        } else if *self == Self::Blocked || (*self == Self::MutedByHost && !audio_muted) {
+            *self = Self::Idle;
+        } else if audio_muted && *self == Self::Speaking {
+            *self = Self::MutedByHost;
+        }
+    }
+
+    fn moderate(&mut self, own: &str, command: &Control) {
+        match command {
+            Control::SetPeerUnmuteAllowed {
+                peer_id,
+                allow_self_unmute,
+            } if peer_id == own => {
+                if !allow_self_unmute {
+                    *self = Self::Blocked;
+                } else if *self != Self::Speaking {
+                    *self = Self::Idle;
+                }
+            }
+            Control::MutePeer { peer_id } if peer_id == own && *self != Self::Blocked => {
+                *self = Self::MutedByHost;
+            }
+            Control::RequestUnmute { peer_id } if peer_id == own && *self == Self::MutedByHost => {
+                *self = Self::Idle;
+            }
+            Control::MuteAll { allow_self_unmute } => {
+                *self = if *allow_self_unmute {
+                    Self::MutedByHost
+                } else {
+                    Self::Blocked
+                };
+            }
+            _ => {}
+        }
+    }
+
+    fn scheduled(self, in_turn: bool) -> Self {
+        match self {
+            Self::Idle if in_turn => Self::Speaking,
+            Self::Speaking if !in_turn => Self::Idle,
+            _ => self,
+        }
+    }
+}
+
 struct Guest {
     index: usize,
     rtc: RtcSessionController,
     bridge: Arc<MediaBridge>,
-    connected: bool,
-    speaking: bool,
+    self_id: Option<String>,
+    mic: Mic,
     presenter: bool,
     sharing: bool,
     yielded: bool,
     decline_takeover: bool,
     pending: Option<PendingTakeover>,
 }
-fn media_state(speaking: bool, sharing: bool) -> Client {
+fn media_state(mic: Mic, sharing: bool) -> Client {
     Client::UpdateMediaState {
-        audio_muted: !speaking,
+        audio_muted: mic != Mic::Speaking,
         video_muted: false,
         screen_sharing: sharing,
     }
@@ -135,8 +194,8 @@ impl Guest {
             index,
             rtc,
             bridge,
-            connected: false,
-            speaking: false,
+            self_id: None,
+            mic: Mic::Idle,
             presenter: opts.presenter == Some(index),
             sharing: false,
             yielded: false,
@@ -158,7 +217,7 @@ impl Guest {
             };
             println!("{} {state}", PEOPLE[self.index].name);
         }
-        self.rtc.send(media_state(self.speaking, self.sharing))
+        self.rtc.send(media_state(self.mic, self.sharing))
     }
 
     fn respond_if_due(&mut self, now: Instant) -> Result<(), String> {
@@ -189,8 +248,15 @@ impl Guest {
         while let Some(event) = self.rtc.pop_event() {
             match event {
                 Event::WaitingForHost { .. } => println!("{} waiting for host", person.name),
-                Event::Connected { meeting, .. } => {
-                    self.connected = true;
+                Event::Connected {
+                    meeting,
+                    self_participant,
+                } => {
+                    self.self_id = Some(self_participant.peer_id);
+                    self.mic.media_updated(
+                        self_participant.audio_muted,
+                        self_participant.unmute_blocked,
+                    );
                     self.set_sharing(meeting.guest_screen_share_allowed)?;
                     self.rtc.send(Client::ChatMessage {
                         text: person.greeting.into(),
@@ -201,6 +267,7 @@ impl Guest {
                 _ => {}
             }
         }
+        let was_speaking = self.mic == Mic::Speaking;
         while let Some(msg) = self.rtc.pop_signal() {
             match msg {
                 Server::MeetingEnded { reason } => {
@@ -227,16 +294,27 @@ impl Guest {
                 }
                 // The controller forwards only our own media updates here.
                 Server::PeerMediaUpdated {
-                    screen_sharing: false,
+                    audio_muted,
+                    unmute_blocked,
+                    screen_sharing,
                     ..
                 } => {
-                    self.sharing = false;
-                    self.pending = None;
+                    self.mic.media_updated(audio_muted, unmute_blocked);
+                    if !screen_sharing {
+                        self.sharing = false;
+                        self.pending = None;
+                    }
                 }
-                Server::HostControlApplied {
-                    command: HostControlCommand::SetGuestScreenShare { allowed },
-                    ..
-                } if self.presenter && !self.yielded => self.set_sharing(allowed)?,
+                Server::HostControlApplied { command, .. } => {
+                    if let Some(id) = &self.self_id {
+                        self.mic.moderate(id, &command);
+                    }
+                    if let Control::SetGuestScreenShare { allowed } = command {
+                        if self.presenter && !self.yielded {
+                            self.set_sharing(allowed)?;
+                        }
+                    }
+                }
                 Server::Error { code, .. } => eprintln!("{} signaling error {code}", person.name),
                 _ => {}
             }
@@ -244,26 +322,30 @@ impl Guest {
         if let Some(reason) = disconnected {
             return Err(format!("{} disconnected ({reason})", person.name));
         }
-        if !self.connected {
+        if self.self_id.is_none() {
             return Ok(true);
         }
-        self.respond_if_due(Instant::now())?;
-        if self.speaking != turn.is_some() {
-            self.speaking = turn.is_some();
+        if was_speaking && self.mic != Mic::Speaking {
             self.bridge.audio.clear_mic();
-            self.rtc.send(media_state(self.speaking, self.sharing))?;
-            if self.speaking {
+        }
+        self.respond_if_due(Instant::now())?;
+        let next = self.mic.scheduled(turn.is_some());
+        if self.mic != next {
+            self.mic = next;
+            self.bridge.audio.clear_mic();
+            self.rtc.send(media_state(self.mic, self.sharing))?;
+            if self.mic == Mic::Speaking {
                 println!("{} speaking", person.name);
             }
         }
-        if let Some(block) = turn {
+        if let Some(block) = turn.filter(|_| self.mic == Mic::Speaking) {
             self.bridge.audio.push_mic_pcm_f32(&person.voice(block));
         }
         Ok(true)
     }
 
     fn video(&self, frame: u64, screen: bool) {
-        if self.connected && (!screen || self.sharing) {
+        if self.self_id.is_some() && (!screen || self.sharing) {
             self.bridge.push_encoded(VideoAccessUnit {
                 peer_id: String::new(),
                 is_screen_share: screen,
@@ -271,7 +353,7 @@ impl Guest {
                 annex_b: if screen {
                     scene::dashboard(frame)
                 } else {
-                    PEOPLE[self.index].frame(frame, self.speaking)
+                    PEOPLE[self.index].frame(frame, self.mic == Mic::Speaking)
                 },
             });
         }
@@ -408,6 +490,55 @@ mod tests {
         assert!(opts.decline_takeover);
         assert_eq!(opts.presenter, Some(1));
         assert_eq!(opts.pin.as_deref(), Some("001234"));
+    }
+
+    #[test]
+    fn blocked_mic_skips_turns_and_stays_muted_while_sharing() {
+        for initial in [Mic::Idle, Mic::Speaking] {
+            let mut mic = initial;
+            mic.media_updated(true, true);
+            for active in [true, false, true] {
+                mic = mic.scheduled(active);
+                assert_eq!(mic, Mic::Blocked);
+                assert!(matches!(
+                    media_state(mic, true),
+                    Client::UpdateMediaState {
+                        audio_muted: true,
+                        screen_sharing: true,
+                        ..
+                    }
+                ));
+            }
+            mic.media_updated(true, false);
+            assert_eq!(mic, Mic::Idle);
+            assert_eq!(mic.scheduled(true), Mic::Speaking);
+        }
+    }
+
+    #[test]
+    fn distinguish_turn_end_from_host_mute_and_targeted_permissions() {
+        let mut mic = Mic::Speaking.scheduled(false);
+        mic.media_updated(true, false);
+        mic = mic.scheduled(true);
+        assert_eq!(mic, Mic::Speaking);
+
+        mic.media_updated(true, false);
+        assert_eq!(mic.scheduled(true), Mic::MutedByHost);
+        let permission = |peer: &str, allow| Control::SetPeerUnmuteAllowed {
+            peer_id: peer.into(),
+            allow_self_unmute: allow,
+        };
+        mic.moderate("bob", &permission("bob", false));
+        mic.moderate("bob", &permission("alice", true));
+        mic.moderate(
+            "bob",
+            &Control::RequestUnmute {
+                peer_id: "bob".into(),
+            },
+        );
+        assert_eq!(mic.scheduled(true), Mic::Blocked);
+        mic.moderate("bob", &permission("bob", true));
+        assert_eq!(mic.scheduled(true), Mic::Speaking);
     }
 
     #[test]

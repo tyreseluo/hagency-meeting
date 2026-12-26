@@ -3,6 +3,7 @@ use crate::{
     audio::rms,
     synthetic::{pattern, PatternCodec},
 };
+use hagency_meet_proto::{HostControlCommand, ParticipantRole};
 use str0m::net::Protocol;
 
 #[tokio::test]
@@ -128,7 +129,16 @@ async fn send_event(ws: &mut TestSocket, event: &Server) {
         .unwrap();
 }
 
-async fn admitted_session() -> (RtcSessionController, TestSocket) {
+async fn next_signal(session: &RtcSessionController) -> Server {
+    loop {
+        if let Some(signal) = session.pop_signal() {
+            return signal;
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn admitted_session() -> (RtcSessionController, TestSocket, String) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let join = JoinMeetingOutcome::Waiting {
         wait_id: "bob".into(),
@@ -165,6 +175,7 @@ async fn admitted_session() -> (RtcSessionController, TestSocket) {
         "meeting":{
             "meeting_id":"1","meeting_code":"123456782","formatted_code":"123-456-782","title":"Test","host_display_name":"host",
             "status":"live","guest_join_policy":"passcode_direct","locked":false,"guest_screen_share_allowed":true,"has_passcode":false,
+            "has_host_passcode":true,
             "join_url":"https://example.test","deep_link_url":"hagency://meet/123456782","participant_count":1
         },
         "participants":[{"peer_id":"bob","display_name":"Bob","role":"guest","audio_muted":true,"video_muted":true,"screen_sharing":false,"hand_raised":false,"speaking_level":0.0}]
@@ -172,16 +183,17 @@ async fn admitted_session() -> (RtcSessionController, TestSocket) {
     ws.send(Message::Text(welcome.to_string().into()))
         .await
         .unwrap();
-    assert!(
-        matches!(read_command(&mut ws).await, Client::SdpOffer {sdp} if sdp.contains("a=candidate:"))
-    );
-    (session, ws)
+    let Client::SdpOffer { sdp } = read_command(&mut ws).await else {
+        panic!("expected SDP offer");
+    };
+    assert!(sdp.contains("a=candidate:"));
+    (session, ws, sdp)
 }
 
 #[tokio::test]
 async fn waiting_room_heartbeat_admission_and_chat() {
     let server = async {
-        let (session, mut ws) = admitted_session().await;
+        let (session, mut ws, _) = admitted_session().await;
         for event in [
             Server::ChatBroadcast {
                 sender_peer_id: "bob".into(),
@@ -222,7 +234,7 @@ async fn waiting_room_heartbeat_admission_and_chat() {
 #[tokio::test]
 async fn screen_takeover_and_recording_signals() {
     let server = async {
-        let (session, mut ws) = admitted_session().await;
+        let (session, mut ws, _) = admitted_session().await;
         session.request_screen_share().unwrap();
         assert_eq!(read_command(&mut ws).await, Client::RequestScreenShare);
         let result = Server::ScreenShareRequestResult {
@@ -233,6 +245,7 @@ async fn screen_takeover_and_recording_signals() {
         let media = |id: &str, screen_sharing| Server::PeerMediaUpdated {
             peer_id: id.into(),
             audio_muted: true,
+            unmute_blocked: false,
             video_muted: false,
             screen_sharing,
             hand_raised: false,
@@ -251,17 +264,9 @@ async fn screen_takeover_and_recording_signals() {
         ] {
             send_event(&mut ws, msg).await;
         }
-        let next = || async {
-            loop {
-                if let Some(signal) = session.pop_signal() {
-                    return signal;
-                }
-                tokio::task::yield_now().await;
-            }
-        };
-        assert_eq!(next().await, result);
-        assert_eq!(next().await, media("bob", true));
-        assert_eq!(next().await, request);
+        assert_eq!(next_signal(&session).await, result);
+        assert_eq!(next_signal(&session).await, media("bob", true));
+        assert_eq!(next_signal(&session).await, request);
         session
             .respond_screen_share_request("incoming".into(), true)
             .unwrap();
@@ -273,7 +278,7 @@ async fn screen_takeover_and_recording_signals() {
             }
         );
         send_event(&mut ws, &media("bob", false)).await;
-        assert_eq!(next().await, media("bob", false));
+        assert_eq!(next_signal(&session).await, media("bob", false));
         let mut sharing = Vec::new();
         while let Some(event) = session.pop_event() {
             if let Event::ParticipantsChanged(peers) = event {
@@ -294,10 +299,154 @@ async fn screen_takeover_and_recording_signals() {
                 by_name: recording.then(|| "Bob".into()),
             };
             send_event(&mut ws, &update).await;
-            assert_eq!(next().await, update);
+            assert_eq!(next_signal(&session).await, update);
         }
     };
     timeout(Duration::from_secs(5), server).await.unwrap();
+}
+
+#[tokio::test]
+async fn private_claim_result_and_broadcast_role_are_independent() {
+    let server = async {
+        let (session, mut ws, _) = admitted_session().await;
+        assert!(matches!(
+            session.pop_event(),
+            Some(Event::WaitingForHost { .. })
+        ));
+        let Some(Event::Connected {
+            meeting,
+            self_participant,
+        }) = session.pop_event()
+        else {
+            panic!("expected admission");
+        };
+        assert!(meeting.has_host_passcode && meeting.host_passcode.is_none());
+        assert_eq!(self_participant.role, ParticipantRole::Guest);
+        assert!(matches!(
+            session.pop_event(),
+            Some(Event::ParticipantsChanged(_))
+        ));
+
+        for (passcode, approved) in [("001234", false), ("886699", true)] {
+            session.claim_host(passcode).unwrap();
+            assert_eq!(
+                read_command(&mut ws).await,
+                Client::ClaimHost {
+                    host_passcode: passcode.into(),
+                }
+            );
+            let result = Server::HostClaimResult {
+                approved,
+                host_passcode: approved.then(|| passcode.into()),
+                reason: (!approved).then(|| "denied".into()),
+            };
+            send_event(&mut ws, &result).await;
+            assert_eq!(next_signal(&session).await, result);
+            assert!(session.pop_event().is_none());
+        }
+
+        for role in [
+            ParticipantRole::Host,
+            ParticipantRole::CoHost,
+            ParticipantRole::Member,
+        ] {
+            let update = Server::PeerRoleUpdated {
+                peer_id: "bob".into(),
+                role,
+            };
+            send_event(&mut ws, &update).await;
+            assert_eq!(next_signal(&session).await, update);
+            assert!(
+                matches!(session.pop_event(), Some(Event::ParticipantsChanged(peers))
+                if peers[0].peer_id == "bob" && peers[0].role == role)
+            );
+        }
+    };
+    timeout(Duration::from_secs(5), server).await.unwrap();
+}
+
+#[tokio::test]
+async fn local_moderation_updates_roster_and_stops_audio() {
+    let server = async {
+        let (session, mut ws, offer) = admitted_session().await;
+        let mut transport = Transport::bind("127.0.0.1".parse().unwrap()).await.unwrap();
+        let mut peer = Engine::new(transport.addr, Arc::new(MediaBridge::default()), None).unwrap();
+        let sdp = peer.answer(&offer).unwrap();
+        send_event(&mut ws, &Server::SdpAnswer { sdp }).await;
+        while session.pop_event().is_some() {}
+
+        // Keep supplying microphone samples through mute and unmute. Count
+        // encrypted G.722 packets at the other end of the UDP connection.
+        let (tx, mut audio) = mpsc::unbounded_channel();
+        let pump = async {
+            let mut buf = Box::new([0; 65536]);
+            let mut tick = interval(Duration::from_millis(20));
+            loop {
+                let deadline = peer.poll(&mut transport).await.unwrap();
+                tokio::select! {
+                    data = transport.recv(&mut buf) => {
+                        let (proto, src, dst, n) = data.unwrap();
+                        peer.input(proto, src, dst, &buf[..n]).unwrap();
+                        if n > 172 && buf[0] >> 6 == 2 && buf[1] & 127 == 9 {
+                            tx.send(()).unwrap();
+                        }
+                    }
+                    _ = sleep_until(deadline.into()) => peer.rtc.handle_input(Input::Timeout(Instant::now())).unwrap(),
+                    _ = tick.tick() => session.ui.media.audio.push_mic_pcm_f32(&[0.25; 960]),
+                }
+            }
+        };
+        let moderate = async {
+            for (audio_muted, unmute_blocked) in
+                [(false, false), (true, true), (true, false), (false, false)]
+            {
+                let update = Server::PeerMediaUpdated {
+                    peer_id: "bob".into(),
+                    audio_muted,
+                    unmute_blocked,
+                    video_muted: false,
+                    screen_sharing: false,
+                    hand_raised: false,
+                    speaking_level: 0.,
+                };
+                send_event(&mut ws, &update).await;
+                assert_eq!(next_signal(&session).await, update);
+                let mut snapshot = None;
+                while let Some(event) = session.pop_event() {
+                    if let Event::ParticipantsChanged(peers) = event {
+                        snapshot = Some(peers);
+                    }
+                }
+                let peers = snapshot.unwrap();
+                assert_eq!(peers[0].audio_muted, audio_muted);
+                assert_eq!(peers[0].unmute_blocked, unmute_blocked);
+                if audio_muted {
+                    let control = Server::HostControlApplied {
+                        by_peer_id: "host".into(),
+                        command: HostControlCommand::SetPeerUnmuteAllowed {
+                            peer_id: "bob".into(),
+                            allow_self_unmute: !unmute_blocked,
+                        },
+                    };
+                    send_event(&mut ws, &control).await;
+                    assert_eq!(next_signal(&session).await, control);
+                    // Discard any packets in flight before the mute arrived.
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    while audio.try_recv().is_ok() {}
+                    assert!(timeout(Duration::from_millis(160), audio.recv())
+                        .await
+                        .is_err());
+                } else {
+                    audio.recv().await.unwrap();
+                }
+            }
+        };
+        tokio::select! {
+            _ = pump => unreachable!(),
+            _ = moderate => {}
+        }
+    };
+    timeout(Duration::from_secs(6), server).await.unwrap();
 }
 
 /// Passive, ICE-lite SFU advertises only TCP. Exercise the actual active
