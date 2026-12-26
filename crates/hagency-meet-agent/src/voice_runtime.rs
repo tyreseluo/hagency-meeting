@@ -16,7 +16,7 @@ use fluxrtc_proto::{
 };
 use std::{
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::Instant,
@@ -54,10 +54,14 @@ impl<B: AdvisorBackend> FluxVoiceCompanion<B> {
         );
         let runtime = AgentSession::new(key, pacer)?;
         let live = Arc::new(AtomicBool::new(true));
+        let response = Arc::new(AtomicU64::new(0));
         Ok(Self {
             audio: FluxVoiceStream {
                 runtime,
                 input: None,
+                response: response.clone(),
+                playing: false,
+                armed: false,
                 live: live.clone(),
             },
             advisor: FluxVoiceAdvisor {
@@ -65,6 +69,7 @@ impl<B: AdvisorBackend> FluxVoiceCompanion<B> {
                 gate,
                 owner,
                 private: key.private,
+                response,
                 live,
             },
         })
@@ -107,7 +112,39 @@ impl FluxVoiceInput {
     }
 }
 
+// FluxRTC uses nonzero turn IDs. Arm only when the wake detector actually
+// requests advice. Dropping the future must not disarm a newer generation.
+struct PendingResponse<'a> {
+    active: &'a AtomicU64,
+    turn: TurnId,
+    handed_off: bool,
+}
+
+impl<'a> PendingResponse<'a> {
+    fn arm(active: &'a AtomicU64, turn: TurnId) -> Self {
+        active.store(turn.0, Ordering::Release);
+        Self {
+            active,
+            turn,
+            handed_off: false,
+        }
+    }
+}
+
+impl Drop for PendingResponse<'_> {
+    fn drop(&mut self) {
+        if !self.handed_off {
+            let _ =
+                self.active
+                    .compare_exchange(self.turn.0, 0, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
+}
+
 pub struct FluxVoiceStream {
+    response: Arc<AtomicU64>,
+    playing: bool,
+    armed: bool,
     runtime: AgentSession,
     input: Option<AudioConsumer>,
     live: Arc<AtomicBool>,
@@ -162,7 +199,32 @@ impl FluxVoiceStream {
         now: Tick,
         emit: impl FnMut(PcmFrame10ms),
     ) -> Result<CaptureStep, TurnError> {
-        self.runtime.push_frame(frame, partial, now, emit)
+        // FluxRTC uses the TTS flag for its two-frame interruption detector.
+        // Preserve the detector candidate across the model-to-audio handoff.
+        let current = self.injector().turn_id();
+        let responding = self.response.load(Ordering::Acquire) == current.0;
+        self.set_armed(self.playing || responding);
+        let result = self.runtime.push_frame(frame, partial, now, emit)?;
+        if result.notice.is_some() {
+            self.clear_response(current);
+        }
+        Ok(result)
+    }
+
+    fn set_armed(&mut self, active: bool) {
+        if self.armed != active {
+            self.runtime.set_tts_active(active);
+            self.armed = active;
+        }
+    }
+
+    // Called after FluxRTC has rotated the generation and reset its detector.
+    fn clear_response(&mut self, turn: TurnId) {
+        self.playing = false;
+        self.armed = false;
+        let _ = self
+            .response
+            .compare_exchange(turn.0, 0, Ordering::AcqRel, Ordering::Acquire);
     }
 
     pub fn injector(&self) -> &PacedAudioInjector {
@@ -182,7 +244,8 @@ impl FluxVoiceStream {
     /// Keep this generation-bound producer with its encoder until playback ends.
     pub fn start_tts(&mut self, source: &FluxVoiceTurn) -> Result<PacedProducer, TurnError> {
         self.check_turn(source)?;
-        self.runtime.set_tts_active(true);
+        self.playing = true;
+        self.set_armed(true);
         Ok(self.injector().producer())
     }
 
@@ -192,12 +255,15 @@ impl FluxVoiceStream {
 
     pub fn finish_turn(&mut self, source: &FluxVoiceTurn) -> Result<TurnId, TurnError> {
         self.check_turn(source)?;
-        Ok(self.runtime.finish_turn())
+        let next = self.runtime.finish_turn();
+        self.clear_response(source.token.id());
+        Ok(next)
     }
 
     pub fn revoke(&mut self, now: Tick) -> BargeInNotice {
         self.live.store(false, Ordering::Release);
         let notice = self.runtime.revoke(now);
+        self.clear_response(notice.cancelled_turn);
         self.input = None;
         notice
     }
@@ -229,6 +295,7 @@ pub struct FluxVoiceAdvisor<B = RuleAndContextAdvisorBackend> {
     gate: ActionGate<ApprovedTaskSink>,
     owner: String,
     private: bool,
+    response: Arc<AtomicU64>,
     live: Arc<AtomicBool>,
 }
 
@@ -255,12 +322,21 @@ impl<B: AdvisorBackend> FluxVoiceAdvisor<B> {
         {
             return Err("Transcript outside the authorized voice scope".into());
         }
+        let mut pending = None;
+        let advice = self.meeting.ingest_transcript_with_wake(transcript, || {
+            pending = Some(PendingResponse::arm(&self.response, source.token.id()));
+        });
         let mut reply = source
             .token
-            .run_until(deadline.into(), self.meeting.ingest_transcript(transcript))
+            .run_until(deadline.into(), advice)
             .await
             .map_err(|e| format!("Voice turn {e:?}"))??;
         if let Some(r) = &mut reply {
+            // Keep interruption armed until start_tts/finish_turn, even if
+            // the UI has not yet handed the reply to its encoder.
+            if let Some(guard) = &mut pending {
+                guard.handed_off = !r.spoken_brief.trim().is_empty();
+            }
             if self.private {
                 r.audience = ReplyAudience::Private {
                     peer_id: self.owner.clone(),

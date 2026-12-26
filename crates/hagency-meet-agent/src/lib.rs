@@ -141,26 +141,43 @@ impl<B: AdvisorBackend> MeetingAgentSession<B> {
         &mut self,
         t: TranscriptTurn,
     ) -> Result<Option<AdvisorReply>, String> {
-        self.ingest(MeetingTurn {
-            peer_id: t.peer_id,
-            speaker_name: t.speaker_name,
-            text: t.text,
-            elapsed_secs: t.elapsed_secs,
-            is_chat: false,
-        })
+        self.ingest_transcript_with_wake(t, || {}).await
+    }
+    async fn ingest_transcript_with_wake(
+        &mut self,
+        t: TranscriptTurn,
+        on_wake: impl FnOnce(),
+    ) -> Result<Option<AdvisorReply>, String> {
+        self.ingest(
+            MeetingTurn {
+                peer_id: t.peer_id,
+                speaker_name: t.speaker_name,
+                text: t.text,
+                elapsed_secs: t.elapsed_secs,
+                is_chat: false,
+            },
+            on_wake,
+        )
         .await
     }
     pub async fn ingest_chat(&mut self, t: ChatTurn) -> Result<Option<AdvisorReply>, String> {
-        self.ingest(MeetingTurn {
-            peer_id: t.sender_peer_id,
-            speaker_name: t.sender_name,
-            text: t.text,
-            elapsed_secs: t.elapsed_secs,
-            is_chat: true,
-        })
+        self.ingest(
+            MeetingTurn {
+                peer_id: t.sender_peer_id,
+                speaker_name: t.sender_name,
+                text: t.text,
+                elapsed_secs: t.elapsed_secs,
+                is_chat: true,
+            },
+            || {},
+        )
         .await
     }
-    async fn ingest(&mut self, mut t: MeetingTurn) -> Result<Option<AdvisorReply>, String> {
+    async fn ingest(
+        &mut self,
+        mut t: MeetingTurn,
+        on_wake: impl FnOnce(),
+    ) -> Result<Option<AdvisorReply>, String> {
         let text = t.text.trim();
         if self.ended
             || !self.listening
@@ -192,6 +209,7 @@ impl<B: AdvisorBackend> MeetingAgentSession<B> {
             format!("{:016x}-{}", self.session_nonce, self.sequence),
         );
         if let Some(request) = request {
+            on_wake();
             return self.request(request).await.map(Some);
         }
         Ok(None)

@@ -332,22 +332,33 @@ async fn scoped_final_transcripts_keep_whisper_replies_private() {
 
 struct Blocked;
 impl AdvisorBackend for Blocked {
-    async fn advise(&self, _: AdviceContext<'_>) -> Result<AdvisorText, String> {
-        std::future::pending().await
+    async fn advise(&self, context: AdviceContext<'_>) -> Result<AdvisorText, String> {
+        match context.prompt {
+            Some("Claude, any suggestions?") => RuleAndContextAdvisorBackend.advise(context).await,
+            Some("Claude, error?") => Err("offline".into()),
+            Some("Claude, text only?") => Ok(AdvisorText {
+                spoken_brief: String::new(),
+                detailed_markdown: "note".into(),
+            }),
+            _ => std::future::pending().await,
+        }
     }
 }
 
-#[tokio::test]
-async fn speech_cancels_pending_hagency_advice() {
-    let mut c = FluxVoiceCompanion::new(
+fn with_blocking_backend() -> FluxVoiceCompanion<Blocked> {
+    FluxVoiceCompanion::new(
         MeetingAgentSession::with_backend("room", "bot", Blocked),
         key(false),
         pacer(false),
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[tokio::test]
+async fn speech_cancels_pending_hagency_advice() {
+    let mut c = with_blocking_backend();
     let presence = c.advisor.presence();
     let turn = c.audio.turn();
-    let _producer = c.audio.start_tts(&turn).unwrap();
     let mut reply = Box::pin(c.advisor.ingest_transcript(
         &turn,
         transcript("Claude, what do you think?"),
@@ -356,13 +367,98 @@ async fn speech_cancels_pending_hagency_advice() {
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     assert!(std::future::Future::poll(reply.as_mut(), &mut cx).is_pending());
     assert_eq!(presence.mode(), AgentPresenceMode::AwakenedAdvisor);
+    let mut out = Vec::new();
+    let mut mic = c.audio.bind_input(2).unwrap();
     for n in 0..2 {
+        assert_eq!(
+            mic.try_push_frame(block(n, false, true)),
+            SendOutcome::Queued
+        );
+        let event = c
+            .audio
+            .process_next(None, Tick(7), |f| out.push(f))
+            .unwrap()
+            .unwrap();
+        if n == 1 {
+            assert_eq!(event.step, TurnStep::BargeInInterrupt);
+            assert_eq!(event.notice.unwrap().next_turn, TurnId(2));
+        }
+    }
+    let std::task::Poll::Ready(Err(error)) = std::future::Future::poll(reply.as_mut(), &mut cx)
+    else {
+        panic!("old advice must be cancelled on its next poll");
+    };
+    assert!(error.contains("Cancelled"));
+    drop(reply);
+    assert_eq!(presence.mode(), AgentPresenceMode::ShadowListener);
+    assert!(matches!(
+        c.audio.start_tts(&turn),
+        Err(TurnError::Cancelled)
+    ));
+    let next = c.audio.turn();
+    assert_eq!(
+        out,
+        [0, 1].map(|n| PcmFrame10ms {
+            turn_id: next.token().id(),
+            ..block(n, false, true)
+        })
+    );
+    let next_frame = |n, voiced| PcmFrame10ms {
+        turn_id: TurnId(2),
+        ..block(n, false, voiced)
+    };
+    assert_eq!(
         c.audio
-            .push_frame(block(n, false, true), None, Tick(7), |_| {})
+            .push_frame(next_frame(2, true), None, Tick(8), |f| out.push(f))
+            .unwrap()
+            .step,
+        TurnStep::SpeechContinue
+    );
+    assert_eq!(
+        c.audio
+            .push_frame(next_frame(35, false), None, Tick(9), |_| {})
+            .unwrap()
+            .step,
+        TurnStep::TurnEnd
+    );
+    assert!(c
+        .advisor
+        .ingest_transcript(&next, transcript("普通讨论"), deadline())
+        .await
+        .unwrap()
+        .is_none());
+    let mut fresh = Vec::new();
+    for n in 36..=66 {
+        c.audio
+            .push_frame(next_frame(n, n == 66), None, Tick(10), |f| fresh.push(f))
             .unwrap();
     }
-    assert!(reply.await.unwrap_err().contains("Cancelled"));
-    assert_eq!(presence.mode(), AgentPresenceMode::ShadowListener);
+    assert_eq!(
+        fresh,
+        (36..=66)
+            .map(|n| next_frame(n, n == 66))
+            .collect::<Vec<_>>()
+    );
+    let question = TranscriptTurn {
+        elapsed_secs: 100,
+        ..transcript("Claude, any suggestions?")
+    };
+    let answered = c
+        .advisor
+        .ingest_transcript(&next, question, deadline())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!answered.spoken_brief.is_empty());
+    let tx = c.audio.start_tts(&next).unwrap();
+    let response = PacedAudioChunk {
+        turn_id: TurnId(2),
+        ..chunk(4)
+    };
+    tx.try_push_chunk(response.clone()).unwrap();
+    let packet = c.audio.poll_audio(Tick(20_000)).unwrap();
+    assert_eq!(packet.playback().unwrap().0, &response);
+    assert_eq!(c.audio.finish_turn(&next), Ok(TurnId(3)));
 }
 
 #[test]
@@ -515,4 +611,119 @@ async fn dismissal_or_scope_revocation_prevents_dispatch() {
         Err(GateError::Unauthorized)
     );
     assert!(sink.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn reply_handoff_remains_interruptible_before_and_across_start_tts() {
+    for start_between_frames in [false, true] {
+        let mut c = companion(false);
+        let turn = c.audio.turn();
+        let reply = c
+            .advisor
+            .ingest_transcript(&turn, transcript("Claude, what do you think?"), deadline())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!reply.spoken_brief.is_empty());
+        let mut out = Vec::new();
+        c.audio
+            .push_frame(block(0, false, true), None, Tick(0), |f| out.push(f))
+            .unwrap();
+        if start_between_frames {
+            let tx = c.audio.start_tts(&turn).unwrap();
+            tx.try_push_chunk(chunk(1)).unwrap();
+        }
+        let cut = c
+            .audio
+            .push_frame(block(1, false, true), None, Tick(1), |f| out.push(f))
+            .unwrap();
+        assert_eq!(cut.step, TurnStep::BargeInInterrupt);
+        assert_eq!(out.len(), 2);
+        assert_eq!(c.audio.injector().queued(), 0);
+        assert!(matches!(
+            c.audio.start_tts(&turn),
+            Err(TurnError::Cancelled)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn dropping_thinking_future_preserves_candidate_and_pre_roll() {
+    let mut c = with_blocking_backend();
+    let turn = c.audio.turn();
+    let mut reply = Box::pin(c.advisor.ingest_transcript(
+        &turn,
+        transcript("Claude, what do you think?"),
+        deadline(),
+    ));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(std::future::Future::poll(reply.as_mut(), &mut cx).is_pending());
+    for n in 0..30 {
+        c.audio
+            .push_frame(block(n, false, n == 29), None, Tick(n), |_| panic!())
+            .unwrap();
+    }
+    assert_eq!(c.audio.injector().duck_gain(), 0.15);
+    drop(reply);
+    let mut out = Vec::new();
+    let event = c
+        .audio
+        .push_frame(block(30, false, true), None, Tick(30), |f| out.push(f))
+        .unwrap();
+    assert_eq!(event.step, TurnStep::SpeechStart);
+    assert_eq!(
+        out,
+        (0..=30)
+            .map(|n| block(n, false, n >= 29))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(c.audio.injector().duck_gain(), 1.0);
+    assert!(turn.token().is_current());
+}
+
+#[tokio::test]
+async fn model_failure_timeout_and_silent_reply_disarm_detection() {
+    for prompt in ["Claude, error?", "Claude, text only?", "Claude, timeout?"] {
+        let mut c = with_blocking_backend();
+        let turn = c.audio.turn();
+        let until = if prompt.contains("timeout") {
+            Instant::now() + Duration::from_millis(10)
+        } else {
+            deadline()
+        };
+        let result = c
+            .advisor
+            .ingest_transcript(&turn, transcript(prompt), until)
+            .await;
+        match prompt {
+            "Claude, error?" => assert_eq!(result.unwrap_err(), "offline"),
+            "Claude, text only?" => assert!(result.unwrap().unwrap().spoken_brief.is_empty()),
+            _ => assert!(result.unwrap_err().contains("Deadline")),
+        }
+        let event = c
+            .audio
+            .push_frame(block(0, false, true), None, Tick(0), |_| {})
+            .unwrap();
+        assert_eq!(event.step, TurnStep::SpeechStart);
+        assert!(turn.token().is_current());
+    }
+}
+
+#[tokio::test]
+async fn finish_without_playback_disarms_spoken_reply() {
+    let mut c = companion(false);
+    let turn = c.audio.turn();
+    assert!(c
+        .advisor
+        .ingest_transcript(&turn, transcript("Claude, what do you think?"), deadline())
+        .await
+        .unwrap()
+        .is_some());
+    let next = c.audio.finish_turn(&turn).unwrap();
+    let frame = PcmFrame10ms {
+        turn_id: next,
+        ..block(0, false, true)
+    };
+    let event = c.audio.push_frame(frame, None, Tick(0), |_| {}).unwrap();
+    assert_eq!(event.step, TurnStep::SpeechStart);
 }
