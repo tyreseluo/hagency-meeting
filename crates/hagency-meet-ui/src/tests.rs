@@ -81,8 +81,8 @@ fn hub_reflows_during_fold() {
             (1120., 720.),
             (390., 844.),
             (820., 1180.),
-            (719., 844.),
-            (720., 900.),
+            (759., 844.),
+            (760., 900.),
         ] {
             s.draw(w, h);
             let left = s.rect(id!(launch));
@@ -91,7 +91,16 @@ fn hub_reflows_during_fold() {
                 left.size.x > 280. && right.size.x > 280.,
                 "{left:?} {right:?}"
             );
-            if w >= 720. {
+            for id in [id!(quick), id!(join), id!(schedule), id!(share)] {
+                let card = s.rect(id);
+                assert_eq!(card.size.y, 118.);
+                assert!(
+                    card.pos.x >= left.pos.x
+                        && card.pos.x + card.size.x <= left.pos.x + left.size.x
+                );
+            }
+            if w >= 760. {
+                assert_eq!(left.size.x, 396.);
                 assert!(
                     right.pos.x >= left.pos.x + left.size.x - 1.,
                     "{left:?} {right:?}"
@@ -194,7 +203,7 @@ fn stage_layout_safe_areas_gallery_and_drag_zoom() {
             stage.set_frame(&mut s.cx, &frame()).unwrap();
             stage.set_security(&mut s.cx, MeetingSecurity::Tls);
             stage.set_elapsed(&mut s.cx, 125);
-            assert_eq!(stage.visible_tracks()[0], ("1".to_string(), false));
+            assert_eq!(stage.visible_tracks()[0], ("0".to_string(), false));
         }
         for (w, h) in [(1120., 720.), (390., 844.), (820., 1180.)] {
             s.cx.display_context.safe_area_insets.top = 44.;
@@ -208,10 +217,13 @@ fn stage_layout_safe_areas_gallery_and_drag_zoom() {
                 header.pos.y >= 44. && footer.pos.y + footer.size.y <= h - 32.,
                 "{header:?} {footer:?}"
             );
-            assert!(
-                main.size.y > strip.size.y && main.pos.y + main.size.y <= strip.pos.y,
-                "{main:?} {strip:?}"
-            );
+            assert_eq!(main.size, strip.size);
+            if w > h {
+                assert!((main.size.x / main.size.y - 16. / 9.).abs() < 0.01);
+                assert_eq!(main.pos.x + main.size.x + 8., strip.pos.x);
+            } else {
+                assert_eq!(main.pos.y + main.size.y + 8., strip.pos.y);
+            }
             for id in [
                 id!(mute),
                 id!(camera),
@@ -224,14 +236,13 @@ fn stage_layout_safe_areas_gallery_and_drag_zoom() {
                 let r = s.rect(id);
                 assert!(
                     r.size.x >= 48.
-                        && r.size.y >= 48.
+                        && r.size.y >= if id == id!(leave) { 40. } else { 48. }
                         && r.pos.x + r.size.x <= w
                         && r.pos.y + r.size.y <= h - 32.,
                     "{id} {r:?} {footer:?}"
                 );
             }
         }
-        s.click(id!(mode));
         s.draw(390., 844.);
         let main = s.rect(id!(main_tile));
         let second = s.rect(id!(tile_1));
@@ -490,7 +501,12 @@ fn stage_drawer_controls_and_host_confirmation() {
             }))
         ));
         s.click(id!(chat));
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .push_chat(&mut s.cx, "A", "Hello!");
         s.draw(1120., 720.);
+        assert_eq!(s.root.widget(&s.cx, ids!(messages.body)).text(), "Hello!");
         assert!(
             s.rect(id!(drawer)).pos.x >= s.rect(id!(canvas)).pos.x + s.rect(id!(canvas)).size.x
         );
@@ -564,6 +580,12 @@ fn live_feed_reorders_and_removes_ended_rows() {
         s.draw(390., 844.);
         let feed = s.root.view(&s.cx, ids!(feed));
         assert_eq!(feed.child_count(), 2);
+        assert!(!s.root.widget(&s.cx, ids!(empty_card)).visible());
+        s.draw(1120., 720.);
+        assert_eq!(s.rect(id!(copy)).size, dvec2(96., 36.));
+        assert_eq!(s.rect(id!(join_now)).size, dvec2(108., 36.));
+        assert!(s.rect(id!(join_now)).pos.x > 900.);
+
         let live = feed.borrow().unwrap().children[0].1.clone();
         assert_eq!(live.widget(&s.cx, ids!(status)).text(), "进行中 · 3 人在会");
         assert_eq!(
@@ -581,6 +603,7 @@ fn live_feed_reorders_and_removes_ended_rows() {
             .set_meetings(&mut s.cx, vec![]);
         s.draw(1120., 720.);
         assert_eq!(feed.child_count(), 0);
+        assert!(s.root.widget(&s.cx, ids!(empty_card)).visible());
     });
 }
 
@@ -595,7 +618,6 @@ fn stage_screen_share_preempts_gallery_and_limits_subscriptions() {
             stage.set_participants(&mut s.cx, peers.clone());
             stage.set_elapsed(&mut s.cx, 125);
         }
-        s.click(id!(mode));
         s.draw(390., 844.);
         assert_eq!(s.root.widget(&s.cx, ids!(clock)).text(), "02:05");
         assert_eq!(
@@ -756,5 +778,260 @@ fn shared_screen_pinch_tracks_both_fingers() {
         let zoom = board.borrow::<crate::board::MeetBoard>().unwrap().zoom;
         assert_eq!(zoom.scale, 2.);
         assert_eq!(zoom.offset, dvec2(12., 0.));
+    });
+}
+
+#[test]
+fn pre_join_studio_centers_and_never_clips_desktop_actions() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* PreJoinLobbyView{}}));
+        let code = MeetingCode::from_prefix8("89114293").unwrap();
+        {
+            let mut lobby = s.root.borrow_mut::<PreJoinLobbyView>().unwrap();
+            lobby.set_meeting_code(&mut s.cx, code.digits());
+            lobby.set_display_name(&mut s.cx, "Alice");
+        }
+        assert_eq!(
+            s.root.widget(&s.cx, ids!(meeting_code_badge)).text(),
+            format!("会议号：{}", code.formatted())
+        );
+        assert_eq!(s.root.widget(&s.cx, ids!(display_name)).text(), "Alice");
+        let uid = s.root.text_input(&s.cx, ids!(display_name)).widget_uid();
+        let a = s
+            .cx
+            .capture_actions(|cx| cx.widget_action(uid, TextInputAction::Changed("Tyrese".into())));
+        s.root
+            .handle_event(&mut s.cx, &Event::Actions(a), &mut Scope::empty());
+        assert_eq!(s.root.widget(&s.cx, ids!(name)).text(), "Tyrese");
+        assert_eq!(s.root.widget(&s.cx, ids!(initial)).text(), "T");
+        for (w, h) in [(1120., 720.), (1180., 760.), (760., 620.), (390., 844.)] {
+            s.draw(w, h);
+            let preview = s.rect(id!(preview));
+            let form = s.rect(id!(form));
+            let enter = s.rect(id!(enter));
+            let cancel = s.rect(id!(cancel));
+            let columns = s.rect(id!(columns));
+            assert!(
+                preview.size.y <= 340. && (preview.size.x / preview.size.y - 16. / 9.).abs() < 0.01
+            );
+            assert_eq!(cancel.size, dvec2(96., 42.));
+            assert_eq!(enter.size.y, 42.);
+            assert!(enter.pos.y + 42. <= h && cancel.pos.y + 42. <= h);
+            if w >= 760. {
+                assert!(form.pos.x >= preview.pos.x + preview.size.x && form.size.x == 340.);
+                assert!((columns.center().y - h * 0.5).abs() < 2.);
+                assert!(columns.pos.y > 0. && columns.pos.y + columns.size.y <= h);
+            } else {
+                assert!(form.pos.y >= preview.pos.y + preview.size.y);
+            }
+        }
+        s.root
+            .borrow_mut::<PreJoinLobbyView>()
+            .unwrap()
+            .set_meeting_code(&mut s.cx, "");
+        assert!(!s.root.widget(&s.cx, ids!(meeting_code_badge)).visible());
+    });
+}
+
+#[test]
+fn stage_pills_and_dock_are_compact_and_centered() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingStageView{}}));
+        {
+            let mut stage = s.root.borrow_mut::<MeetingStageView>().unwrap();
+            stage.set_meeting(&mut s.cx, meeting(MeetingStatus::Live, "12345678"));
+            stage.set_security(&mut s.cx, MeetingSecurity::Tls);
+            stage.set_participants(&mut s.cx, vec![peer(1)]);
+        }
+        for (w, h) in [
+            (1120., 720.),
+            (1180., 760.),
+            (820., 1180.),
+            (390., 844.),
+            (320., 640.),
+        ] {
+            s.draw(w, h);
+            let dock = s.rect(id!(dock));
+            let header = s.rect(id!(header));
+            let mode = s.rect(id!(mode));
+            let copy = s.rect(id!(copy));
+            let mini = s.rect(id!(mini));
+            assert!(mode.size.x < 130. && mini.size.x < 90. && mini.pos.x + mini.size.x <= w);
+            assert_eq!(mode.size.y, 30.);
+            assert_eq!(copy.size.y, 28.);
+            assert!(
+                copy.pos.x + copy.size.x <= header.pos.x + header.size.x,
+                "{w}: {copy:?} {header:?}"
+            );
+            assert_eq!(
+                s.root.widget(&s.cx, ids!(route)).visible(),
+                crate::common::MOBILE
+            );
+            assert!(!s.root.widget(&s.cx, ids!(flip)).visible());
+            assert!(dock.size.x <= w && (dock.center().x - w / 2.).abs() < 1.);
+            assert_eq!(s.rect(id!(mute)).size, dvec2(68., 50.));
+            assert_eq!(s.rect(id!(leave)).size, dvec2(84., 40.));
+            if w >= 760. {
+                assert_eq!(header.size.y, 44.);
+                assert!(
+                    copy.pos.x + copy.size.x <= mode.pos.x
+                        && mode.pos.x + mode.size.x <= mini.pos.x
+                );
+                assert_eq!(dock.size.y, 64.);
+                assert!(dock.size.x < 580.);
+            }
+        }
+        let mut hues =
+            ["Alice", "Bob", "Sarah", "Tyrese"].map(|name| crate::video::hue_index(name) as u8);
+        hues.sort();
+        assert!(hues.windows(2).all(|w| w[0] != w[1]));
+    });
+}
+
+#[test]
+fn solo_host_dissolves_and_multi_host_can_leave_without_ending() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingStageView{}}));
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_host(&mut s.cx, true);
+        for n in 0..=2 {
+            s.root
+                .borrow_mut::<MeetingStageView>()
+                .unwrap()
+                .set_participants(&mut s.cx, (0..n).map(peer).collect());
+            s.draw(1120., 720.);
+            let actions = s.click(id!(leave));
+            if n < 2 {
+                assert!(matches!(
+                    emitted(&actions),
+                    Some(MeetUiAction::LeaveOrEndMeeting { end_for_all: true })
+                ));
+                assert!(!s.root.widget(&s.cx, ids!(leave_panel)).visible());
+            } else {
+                assert!(emitted(&actions).is_none());
+                assert!(s.root.widget(&s.cx, ids!(leave_panel)).visible());
+                assert!(matches!(
+                    emitted(&s.click(id!(leave_only))),
+                    Some(MeetUiAction::LeaveOrEndMeeting { end_for_all: false })
+                ));
+            }
+        }
+    });
+}
+
+fn source(id: &str, display: bool) -> ScreenShareSource {
+    ScreenShareSource {
+        id: id.to_string(),
+        title: format!("Source {id}"),
+        is_display: display,
+    }
+}
+#[test]
+fn source_picker_selects_exact_target_and_stops_from_banner() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingStageView{}}));
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_screen_share_sources(
+                &mut s.cx,
+                vec![source("desktop", true), source("editor", false)],
+            );
+        assert!(emitted(&s.click(id!(share))).is_none());
+        s.draw(1120., 720.);
+        assert!(s.root.widget(&s.cx, ids!(sources_panel)).visible());
+        assert!(s.rect(id!(start_share)).size.y > 40.);
+        assert!(emitted(&s.click(id!(start_share))).is_none());
+        let pick_window = |s: &mut Scene| {
+            let uid = s
+                .root
+                .widget(&s.cx, ids!(windows))
+                .button(&s.cx, ids!(pick_source))
+                .widget_uid();
+            let a = s.cx.capture_actions(|cx| {
+                cx.widget_action(uid, ButtonAction::Clicked(KeyModifiers::default()))
+            });
+            s.root
+                .handle_event(&mut s.cx, &Event::Actions(a), &mut Scope::empty());
+        };
+        pick_window(&mut s);
+        // A window closing between selection and confirmation must not share a replacement.
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_screen_share_sources(
+                &mut s.cx,
+                vec![source("desktop", true), source("slides", false)],
+            );
+        s.draw(1120., 720.);
+        assert!(emitted(&s.click(id!(start_share))).is_none());
+        pick_window(&mut s);
+        let actions = s.click(id!(start_share));
+        assert!(
+            matches!(emitted(&actions),Some(MeetUiAction::StartScreenShareWithSource{source_id}) if source_id=="slides")
+        );
+        assert_eq!(actions.iter().filter(|a| a.is::<MeetUiAction>()).count(), 1);
+        assert!(!s.root.widget(&s.cx, ids!(sources_panel)).visible());
+        s.draw(390., 844.);
+        assert!(s.root.widget(&s.cx, ids!(share_banner)).visible());
+        assert!(s.rect(id!(stop_share_banner_btn)).size.x > 0.);
+        assert!(matches!(
+            emitted(&s.click(id!(stop_share_banner_btn))),
+            Some(MeetUiAction::SetScreenSharing(false))
+        ));
+        assert!(!s.root.widget(&s.cx, ids!(share_banner)).visible());
+        assert!(emitted(&s.click(id!(stop_share_banner_btn))).is_none());
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_screen_share_sources(&mut s.cx, vec![]);
+        assert!(matches!(
+            emitted(&s.click(id!(share))),
+            Some(MeetUiAction::SetScreenSharing(true))
+        ));
+        assert!(matches!(
+            emitted(&s.click(id!(share))),
+            Some(MeetUiAction::SetScreenSharing(false))
+        ));
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_screen_share_sources(&mut s.cx, vec![source("desktop", true)]);
+        assert!(
+            matches!(emitted(&s.click(id!(share))),Some(MeetUiAction::StartScreenShareWithSource{source_id}) if source_id=="desktop")
+        );
+    });
+}
+
+#[test]
+fn decoded_screen_precedes_signaling_and_preserves_gallery_choice() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingStageView{}}));
+        let mut peers = vec![peer(0), peer(1)];
+        let mut f = frame();
+        f.is_screen_share = true;
+        {
+            let mut stage = s.root.borrow_mut::<MeetingStageView>().unwrap();
+            stage.set_participants(&mut s.cx, peers.clone());
+            stage.set_frame(&mut s.cx, &f).unwrap();
+            assert_eq!(stage.visible_tracks()[0], ("1".into(), true));
+        }
+        s.draw(1120., 720.);
+        let main = s.rect(id!(main_tile));
+        let board = s.rect(id!(board));
+        assert!((main.size.y / board.size.y - 0.78).abs() < 0.03);
+        assert!(s
+            .root
+            .widget(&s.cx, ids!(main_tile.name))
+            .text()
+            .contains("正在共享屏幕"));
+        s.click(id!(mode));
+        peers[1].screen_sharing = true;
+        let mut stage = s.root.borrow_mut::<MeetingStageView>().unwrap();
+        stage.set_participants(&mut s.cx, peers);
+        stage.set_frame(&mut s.cx, &f).unwrap();
+        assert!(stage.visible_tracks().iter().all(|(_, share)| !*share));
     });
 }

@@ -38,6 +38,15 @@ fn position(rect: Rect, n: usize, i: usize, gallery: bool) -> Rect {
     let mut pos = rect.pos;
     let size = if n == 1 {
         s
+    } else if gallery && n == 2 && s.x >= s.y {
+        // The 8pt gutter remains centered even on short landscape displays.
+        let w = ((s.x - 8.) * 0.5).min(s.y * 16. / 9.).max(0.);
+        let h = w * 9. / 16.;
+        let x = if i == 0 { -w - 4. } else { 4. };
+        return Rect {
+            pos: rect.center() + dvec2(x, -h / 2.),
+            size: dvec2(w, h),
+        };
     } else if gallery {
         let (cols, rows) = match n {
             2 if s.y > s.x => (1, 2),
@@ -49,7 +58,7 @@ fn position(rect: Rect, n: usize, i: usize, gallery: bool) -> Rect {
         pos += dvec2((i % cols) as f64 * size.x, (i / cols) as f64 * size.y);
         size
     } else {
-        let h = (s.y * 0.24).min(132.);
+        let h = s.y * 0.22;
         if i == 0 {
             dvec2(s.x, s.y - h)
         } else {
@@ -59,8 +68,8 @@ fn position(rect: Rect, n: usize, i: usize, gallery: bool) -> Rect {
         }
     };
     Rect {
-        pos: pos + dvec2(3., 3.),
-        size: dvec2((size.x - 6.).max(0.), (size.y - 6.).max(0.)),
+        pos: pos + dvec2(4., 4.),
+        size: dvec2((size.x - 8.).max(0.), (size.y - 8.).max(0.)),
     }
 }
 
@@ -71,7 +80,15 @@ impl Widget for MeetBoard {
             if let Some(mut v) = tile.borrow_mut::<View>() {
                 v.visible = i < self.count;
                 if v.visible {
-                    v.walk = Walk::abs_rect(position(bounds, self.count, i, self.gallery));
+                    let cell = position(bounds, self.count, i, self.gallery);
+                    v.walk = Walk::abs_rect(cell);
+                    if let Some(mut medal) = v.view(cx, ids!(medallion)).borrow_mut() {
+                        let diameter = (cell.size.y - 52.).min(cell.size.x - 12.).clamp(36., 68.);
+                        medal.walk = Walk::fixed(diameter, diameter);
+                    }
+                    if let Some(mut badge) = v.view(cx, ids!(identity)).borrow_mut() {
+                        badge.walk.max_width = Some(FitBound::Abs((cell.size.x - 18.).max(0.)));
+                    }
                 } else {
                     v.draw_bg.empty_texture(0);
                 }

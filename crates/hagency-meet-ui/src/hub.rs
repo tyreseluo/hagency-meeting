@@ -9,18 +9,23 @@ script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
     let ActionCard = MeetButton {
-        width: Fill height: 96 padding: Inset{top: 36}
-        draw_text +: {text_style: theme.font_bold{font_size: 12}}
+        width: Fill height: 118 padding: Inset{top: 40}
+        draw_text +: {color: #x0F172A text_style: theme.font_bold{font_size: 14}}
+
         draw_bg +: {
             glyph: instance(0.0)
+            badge: instance(#x0D9488)
             pixel: fn() {
                 let s = self.rect_size
                 let p = self.pos * s
                 let bg = Sdf2d.viewport(p)
-                bg.box(0.,0.,s.x,s.y,14.)
-                bg.fill(#x0F766E15.mix(#x0F766E35, self.hover).mix(#x0F766E50,self.down))
-                let g = Sdf2d.viewport(p - vec2(s.x * 0.5,32.))
-                let ink = #x0F766E
+                bg.box(0.5,0.5,s.x-1.,s.y-1.,16.)
+                bg.fill_keep(#fff.mix(#xF0FDFA,self.down))
+                bg.stroke(#xE2E8F0.mix(#x0D9488,max(self.hover,self.focus)),1.)
+                let g = Sdf2d.viewport(p - vec2(s.x * 0.5,37.))
+                g.box(-24.,-24.,48.,48.,14.)
+                g.fill(self.badge)
+                let ink = #fff
                 if self.glyph < 0.5 {
                     g.box(-15.,-9.,19.,18.,4.)
                     g.stroke(ink,2.)
@@ -46,76 +51,128 @@ script_mod! {
             }
         }
     }
+    let Launch = View {width: Fill height: 118 flow: Overlay}
+    let Hint = View {width: Fill height: Fill align: Align{x: 0.5 y: 1.} padding: Inset{bottom: 10}}
+    let Caption = MeetNote {width: Fit max_lines: 1}
     mod.widgets.MeetFeedItem = MeetPanel {
-        subject := MeetTitle{}
         state := MeetStatus{}
-        details := MeetNote{}
-        View{height: Fit spacing: 8
-            copy := MeetButton{width: Fill text: "复制邀请"}
-            join_now := MeetPrimary{width: Fill text: "立即加入"}
+        subject := MeetTitle{draw_text +: {text_style +: {font_size: 15.5}}}
+        details := MeetNote{draw_text +: {text_style: theme.font_code{font_size: 12}}}
+        View{height: Fit spacing: 8 align: Align{x: 1.}
+            copy := MeetButton{width: 96 height: 36 text: "复制邀请"}
+            join_now := MeetPrimary{width: 108 height: 36 text: "立即加入"}
         }
     }
     mod.widgets.MeetingHubViewBase = #(MeetingHubView::register_widget(vm))
     mod.widgets.MeetingHubView = set_type_default() do mod.widgets.MeetingHubViewBase {
-        width: Fill height: Fill flow: Down
+        width: Fill height: Fill show_bg: true
+        draw_bg +: {pixel: fn(){return #xF5F7FA}}
         content_scroll := ScrollYView {
-            width: Fill height: Fill flow: Down padding: 16 spacing: 18
-            MeetTitle{text: "会议" draw_text +: {text_style +: {font_size: 21}}}
-            columns := View {
-                width: Fill height: Fit spacing: 18
-                launch := View {
-                    width: Fill height: Fit flow: Down spacing: 12
-                    View{height: Fit spacing: 10
-                        quick := ActionCard{text: "快速会议"}
-                        join := ActionCard{text: "加入会议" draw_bg +: {glyph: 1.0}}
+            width: Fill height: Fill flow: Down align: Align{x: 0.5}
+            content := View {
+                width: Fill height: Fit flow: Down padding: 16 spacing: 24
+                top_bar := View{height: Fit align: Align{y: 0.5} spacing: 8
+                    View{width: Fill height: Fit flow: Down spacing: 5
+                        MeetTitle{text: "会议" draw_text +: {text_style +: {font_size: 22}}}
+                        MeetNote{text: "高清低延迟音视频协作"}
                     }
-                    View{height: Fit spacing: 10
-                        schedule := ActionCard{text: "预定会议" draw_bg +: {glyph: 2.0}}
-                        share := ActionCard{text: "共享屏幕" draw_bg +: {glyph: 3.0}}
-                    }
-                    use_pmi := Toggle{text: "使用个人固定会议号 (PMI 9XX-XXX-XXX)"}
-                    sheet := MeetPanel {
-                        visible: false
-                        heading := MeetTitle{text: "加入会议"}
-                        join_fields := View {height: Fit flow: Down spacing: 8
-                            hint := View {visible: false height: Fit align: Align{y: 0.5}
-                                notice := MeetNote{}
-                                fill_code := MeetButton{text: "一键填入"}
-                            }
-                            code := MeetInput{empty_text: "会议号  XXX-XXX-XXX" input_mode: mod.ime.InputMode.Tel}
-                            pass := MeetInput{empty_text: "6 位入会密码（可选）" is_password: true input_mode: mod.ime.InputMode.Numeric}
-                        }
-                        schedule_fields := View {visible: false height: Fit flow: Down spacing: 8
-                            subject := MeetInput{empty_text: "会议主题"}
-                            MeetNote{text: "几分钟后开始  /  会议时长（分钟）"}
-                            View{height: Fit spacing: 8
-                                start := MeetInput{text: "15" is_numeric_only: true}
-                                duration := MeetInput{text: "60" is_numeric_only: true}
-                            }
-                            schedule_pass := MeetInput{empty_text: "设置 6 位入会密码" is_password: true input_mode: mod.ime.InputMode.Numeric}
-                            policy := MeetNote{text: "凭正确密码直接入会"}
-                            waiting := Toggle{text: "开启等候室"}
-                            matrix := Toggle{text: "分享至指定 Matrix 聊天室"}
-                        }
-                        feedback := MeetNote{text: "请输入 9 位会议号"}
-                        View{height: Fit spacing: 8
-                            cancel := MeetButton{width: Fill text: "取消"}
-                            submit := MeetPrimary{width: Fill text: "下一步"}
-                        }
+                    server_badge := RoundedView{
+                        width: Fit height: 30 padding: Inset{left: 12 right: 12} spacing: 7 align: Align{y: 0.5}
+                        draw_bg +: {color: #xECFDF5 border_color: #xA7F3D0 border_size: 1 border_radius: 15}
+                        RoundedView{width: 7 height: 7 draw_bg +: {color: #x10B981 border_radius: 3.5}}
+                        server := Caption{text: "meet.hagency.org" text_overflow: TextOverflow.Ellipsis draw_text +: {color: #x047857}}
                     }
                 }
-                agenda := View {
-                    width: Fill height: Fit flow: Down spacing: 12
-                    MeetTitle{text: "会议日程"}
-                    empty := MeetNote{text: "暂无进行中或已预定的会议"}
-                    feed := View {height: Fit flow: Down spacing: 10}
-                    MeetPanel{
-                        MeetNote{text: "个人固定会议号"}
-                        View{height: Fit align: Align{y: 0.5}
-                            personal := MeetTitle{text: "尚未分配"}
-                            copy_pmi := MeetButton{text: "复制 PMI" visible: false}
+                columns := View {
+                    width: Fill height: Fit spacing: 24
+                    launch := View {
+                        width: Fill height: Fit flow: Down spacing: 14
+                        View{height: Fit spacing: 14
+                            Launch {
+                                quick := ActionCard{text: "快速会议"}
+                                Hint{Caption{text: "即刻开启多人会议"}}
+                            }
+                            Launch {
+                                join := ActionCard{text: "加入会议" draw_bg +: {glyph: 1.0 badge: #x2563EB}}
+                                Hint{Caption{text: "输入 9 位会议号入会"}}
+                            }
                         }
-                        server := MeetNote{text: "meet.hagency.org"}
+                        View{height: Fit spacing: 14
+                            Launch {
+                                schedule := ActionCard{text: "预定会议" draw_bg +: {glyph: 2.0 badge: #x4F46E5}}
+                                Hint{Caption{text: "安排时间与入会密码"}}
+                            }
+                            Launch {
+                                share := ActionCard{text: "共享屏幕" draw_bg +: {glyph: 3.0 badge: #x059669}}
+                                Hint{Caption{text: "快速投屏至会议室"}}
+                            }
+                        }
+                        MeetPanel{
+                            View{height: Fit align: Align{y: 0.5}
+                                View{height: Fit flow: Down spacing: 6
+                                    MeetNote{text: "个人固定会议号"}
+                                    personal := MeetTitle{text: "尚未分配"}
+                                }
+                                copy_pmi := MeetButton{width: Fit height: 34 text: "复制 PMI" visible: false}
+                            }
+                            SolidView{width: Fill height: 1 draw_bg +: {color: #xE2E8F0}}
+                            use_pmi := MeetToggle{text: "快速会议使用个人固定会议号"}
+                        }
+                        sheet := MeetPanel {
+                            draw_bg +: {border_color: #xCBD5E1}
+                            visible: false
+                            heading := MeetTitle{text: "加入会议"}
+                            join_fields := View {height: Fit flow: Down spacing: 8
+                                hint := View {visible: false height: Fit align: Align{y: 0.5}
+                                    notice := MeetNote{}
+                                    fill_code := MeetButton{text: "一键填入"}
+                                }
+                                code := MeetInput{empty_text: "会议号  XXX-XXX-XXX" input_mode: mod.ime.InputMode.Tel}
+                                pass := MeetInput{empty_text: "6 位入会密码（可选）" is_password: true input_mode: mod.ime.InputMode.Numeric}
+                            }
+                            schedule_fields := View {visible: false height: Fit flow: Down spacing: 8
+                                subject := MeetInput{empty_text: "会议主题"}
+                                MeetNote{text: "几分钟后开始  /  会议时长（分钟）"}
+                                View{height: Fit spacing: 8
+                                    start := MeetInput{text: "15" is_numeric_only: true}
+                                    duration := MeetInput{text: "60" is_numeric_only: true}
+                                }
+                                schedule_pass := MeetInput{empty_text: "设置 6 位入会密码" is_password: true input_mode: mod.ime.InputMode.Numeric}
+                                policy := MeetNote{text: "凭正确密码直接入会"}
+                                waiting := MeetToggle{text: "开启等候室"}
+                                matrix := MeetToggle{text: "分享至指定 Matrix 聊天室"}
+                            }
+                            feedback := MeetNote{text: "请输入 9 位会议号"}
+                            View{height: Fit spacing: 8 align: Align{x: 1.}
+                                cancel := MeetButton{width: 88 height: 40 text: "取消"}
+                                submit := MeetPrimary{width: 120 height: 40 text: "下一步"}
+                            }
+                        }
+                    }
+                    agenda := View {
+                        width: Fill height: Fit flow: Down spacing: 14
+                        MeetTitle{text: "进行中与待办会议"}
+                        empty_card := MeetPanel {
+                            height: 226 align: Center spacing: 12
+                            View{
+                                width: 56 height: 56 show_bg: true
+                                draw_bg +: {
+                                    pixel: fn(){
+                                        let g = Sdf2d.viewport(self.pos*self.rect_size)
+                                        g.circle(28.,28.,28.) g.fill(#xF1F5F9)
+                                        g.box(16.,18.,24.,22.,5.) g.stroke(#x94A3B8,2.)
+                                        g.move_to(16.,25.) g.line_to(40.,25.) g.stroke(#x94A3B8,2.)
+                                        g.move_to(22.,15.) g.line_to(22.,21.) g.stroke(#x94A3B8,2.)
+                                        g.move_to(34.,15.) g.line_to(34.,21.) g.stroke(#x94A3B8,2.)
+                                        g.circle(23.,32.,2.) g.fill(#x0D9488)
+                                        return g.result
+                                    }
+                                }
+                            }
+                            empty := MeetTitle{width: Fit text: "暂无进行中或预定的会议" draw_text +: {text_style +: {font_size: 12}}}
+                            suggestion := MeetNote{width: Fit text: "点击左侧「快速会议」或「加入会议」开始"}
+                        }
+                        feed := View {height: Fit flow: Down spacing: 12}
                     }
                 }
             }
@@ -167,37 +224,6 @@ fn formatted(raw: &str) -> String {
     text
 }
 
-// The Wave 0 protocol only exports the DTO. The block-local protocol import
-// below takes precedence as soon as Wave 1 exports its complete parser.
-#[allow(dead_code)]
-fn parse_invite_from_text(text: &str) -> ParsedInviteClipboard {
-    let mut hint = ParsedInviteClipboard::default();
-    for word in text.split_whitespace() {
-        let raw = word
-            .strip_prefix("https://meet.hagency.org/j/")
-            .or_else(|| word.strip_prefix("hagency://meet/"))
-            .unwrap_or(word);
-        let (code, token) = raw.split_once("?pwd=").unwrap_or((raw, ""));
-        if code.chars().all(|c| c.is_ascii_digit() || c == '-') {
-            if let Ok(code) = MeetingCode::parse(code) {
-                hint.meeting_code = Some(code);
-                hint.pwd_token = (!token.is_empty()).then(|| token.to_owned());
-                break;
-            }
-        }
-    }
-    if let Some((_, pass)) = text.split_once("密码") {
-        let pass = pass
-            .trim_start_matches([':', '：', ' '])
-            .split_whitespace()
-            .next()
-            .unwrap_or("");
-        if valid_pass(pass) {
-            hint.passcode = Some(pass.to_owned())
-        }
-    }
-    hint
-}
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -207,10 +233,7 @@ fn now_ms() -> i64 {
 
 impl MeetingHubView {
     pub fn set_clipboard_hint(&mut self, cx: &mut Cx, text: &str) {
-        // Use hagency_meet_proto::parse_invite_from_text when the protocol exports it.
-        use hagency_meet_proto::*;
-        let hint: ParsedInviteClipboard = parse_invite_from_text(text);
-        self.hint = hint;
+        self.hint = hagency_meet_proto::parse_invite_from_text(text);
         self.widget(cx, ids!(hint))
             .set_visible(cx, self.hint.meeting_code.is_some());
         if let Some(code) = &self.hint.meeting_code {
@@ -226,13 +249,6 @@ impl MeetingHubView {
         self.redraw(cx);
         self.widget(cx, ids!(copy_pmi))
             .set_visible(cx, label.is_some());
-        self.widget(cx, ids!(use_pmi)).set_text(
-            cx,
-            &format!(
-                "使用个人固定会议号 (PMI {})",
-                label.as_deref().unwrap_or("9XX-XXX-XXX")
-            ),
-        );
     }
     /// Set the optional chat context. A changed destination requires a fresh
     /// opt-in, so switching rooms never reuses a previous share decision.
@@ -255,7 +271,7 @@ impl MeetingHubView {
     pub fn set_meetings(&mut self, cx: &mut Cx, mut meetings: Vec<MeetingInfo>) {
         meetings.retain(|m| m.status != MeetingStatus::Ended);
         meetings.sort_by_key(|m| (m.status != MeetingStatus::Live, m.scheduled_start_ms));
-        self.widget(cx, ids!(empty))
+        self.widget(cx, ids!(empty_card))
             .set_visible(cx, meetings.is_empty());
         self.feed.clear();
         for m in meetings {
@@ -466,7 +482,47 @@ impl Widget for MeetingHubView {
         }
     }
     fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
-        let wide = cx.peek_walk_turtle(walk).size.x >= WIDE;
+        let width = cx.peek_walk_turtle(walk).size.x.min(1180.);
+        let wide = width >= WIDE;
+        if let Some(mut content) = self.view(cx, ids!(content)).borrow_mut() {
+            content.walk.width = Size::Fixed(width);
+            let pad = if wide { 28. } else { 16. };
+            content.layout.padding = Inset {
+                left: pad,
+                right: pad,
+                top: pad,
+                bottom: pad,
+            };
+        }
+        if let Some(mut top) = self.view(cx, ids!(top_bar)).borrow_mut() {
+            top.layout.flow = if width < 410. {
+                Flow::Down
+            } else {
+                Flow::right()
+            };
+        }
+        if let Some(mut badge) = self.view(cx, ids!(server_badge)).borrow_mut() {
+            badge.walk.max_width = Some(FitBound::Abs(if width < 410. {
+                width - 32.
+            } else {
+                width * 0.48
+            }));
+        }
+        if let Some(mut left) = self.view(cx, ids!(launch)).borrow_mut() {
+            left.walk.width = if wide {
+                Size::Fixed(396.)
+            } else {
+                Size::fill()
+            };
+        }
+        self.widget(cx, ids!(suggestion)).set_text(
+            cx,
+            if wide {
+                "点击左侧「快速会议」或「加入会议」开始"
+            } else {
+                "点击上方「快速会议」或「加入会议」开始"
+            },
+        );
         if let Some(mut columns) = self.view(cx, ids!(columns)).borrow_mut() {
             columns.layout.flow = if wide { Flow::right() } else { Flow::Down };
         }
