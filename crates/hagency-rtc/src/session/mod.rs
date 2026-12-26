@@ -94,6 +94,10 @@ impl RtcSessionController {
     pub fn pop_frame(&self) -> Option<DecodedVideoFrame> {
         self.ui.media.pop_frame()
     }
+    /// Wait until the worker has dropped its media transport and WebSocket.
+    pub async fn closed(&self) {
+        self.commands.closed().await;
+    }
     pub fn stop(&mut self) {
         if let Some(stop) = self.shutdown.take() {
             let _ = stop.send(());
@@ -203,11 +207,13 @@ async fn run(
                 write(&mut ws, Client::Ping { ts_ms: elapsed.as_millis() as i64 }).await?;
             }
             _ = tick.tick() => {
-                if let Some(level) = engine.tick() {
-                    if last_level.elapsed() >= Duration::from_millis(100) {
+                let level = engine.tick();
+                if last_level.elapsed() >= Duration::from_millis(100) {
+                    if let Some(level) = level {
                         ui.emit(Event::LocalAudioLevel(level));
-                        last_level = Instant::now();
                     }
+                    roster.update_levels(&engine, ui);
+                    last_level = Instant::now();
                 }
             }
             Some(cmd) = rx.recv(), if !roster.own.is_empty() => {
@@ -232,6 +238,28 @@ struct Roster {
     peers: Vec<ParticipantSummary>,
 }
 impl Roster {
+    // The SFU forwards audio without decoding it. Use the individual
+    // pre-mix levels even when our mic is muted.
+    fn update_levels(&mut self, engine: &Engine, ui: &Ui) {
+        let mut changed = false;
+        for (id, level) in engine.remote_levels() {
+            let Some(p) = self
+                .peers
+                .iter_mut()
+                .find(|p| p.peer_id == id && !p.audio_muted)
+            else {
+                continue;
+            };
+            if (p.speaking_level - level).abs() >= 0.01 || (level == 0. && p.speaking_level != 0.) {
+                p.speaking_level = level;
+                changed = true;
+            }
+        }
+        if changed {
+            ui.emit(Event::ParticipantsChanged(self.peers.clone()));
+        }
+    }
+
     async fn apply(
         &mut self,
         msg: Server,
@@ -326,7 +354,12 @@ impl Roster {
                     ui.emit(Event::ParticipantsChanged(peers.clone()));
                 }
             }
-            Server::MeetingEnded { reason } => return Err(reason.into()),
+            Server::MeetingEnded { reason } => {
+                ui.signals.force_push(Server::MeetingEnded {
+                    reason: reason.clone(),
+                });
+                return Err(reason.into());
+            }
             Server::Error { message, .. } if own.is_empty() => return Err(message.into()),
             other => {
                 ui.signals.force_push(other);

@@ -100,6 +100,9 @@ async fn udp_loopback(drop_fragment: bool) {
         }
     }
     assert!(a.rtc.is_connected() && b.rtc.is_connected());
+    assert!(b
+        .remote_levels()
+        .any(|(peer, level)| peer == "alice" && level > 0.1));
     assert_eq!(dropped, drop_fragment);
     assert_eq!(pli, drop_fragment);
     assert!(
@@ -192,6 +195,10 @@ async fn waiting_room_heartbeat_admission_and_chat() {
                 tokio::task::yield_now().await
             }
         }
+        assert!(matches!(
+            session.pop_signal(),
+            Some(Server::MeetingEnded { .. })
+        ));
         assert!(
             matches!(&received[..],[Event::WaitingForHost{..},Event::Connected{..},Event::ParticipantsChanged(_),Event::ChatReceived{text,..},Event::Disconnected{reason}] if text=="Hello" && reason=="ended"),
             "{received:?}"
