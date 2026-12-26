@@ -37,13 +37,13 @@ script_mod! {
         width: 16 height: 16 show_bg: true visible: false
         draw_bg +: {
             pixel: fn(){
-                let g = Sdf2d.viewport(self.pos * self.rect_size)
-                g.move_to(5.,8.) g.line_to(5.,3.) g.line_to(7.,3.) g.line_to(7.,6.)
-                g.line_to(7.,1.) g.line_to(9.,1.) g.line_to(9.,6.)
-                g.line_to(9.,2.) g.line_to(11.,2.) g.line_to(11.,7.)
-                g.line_to(11.,4.) g.line_to(13.,4.) g.line_to(13.,11.)
-                g.line_to(11.,15.) g.line_to(6.,15.) g.line_to(1.,8.)
-                g.line_to(2.,7.) g.close_path() g.fill(#xFBBF24)
+                let g = Sdf2d.viewport(self.pos * self.rect_size - vec2(8.,8.))
+                g.move_to(-3.5,0.7) g.line_to(-3.5,-4.2) g.line_to(-2.8,-5.6) g.line_to(-1.4,-5.6)
+                g.line_to(-1.4,-1.4) g.line_to(-1.4,-7.) g.line_to(0.7,-7.) g.line_to(0.7,-1.4)
+                g.line_to(0.7,-6.3) g.line_to(2.8,-6.3) g.line_to(2.8,-0.7) g.line_to(2.8,-4.2)
+                g.line_to(4.9,-4.2) g.line_to(4.9,2.8) g.line_to(4.2,4.9) g.line_to(2.1,7.)
+                g.line_to(-2.1,7.) g.line_to(-7.,0.7) g.line_to(-6.3,-0.7) g.line_to(-4.9,-0.7)
+                g.close_path() g.stroke(#xFBBF24,1.35)
                 return g.result
             }
         }
