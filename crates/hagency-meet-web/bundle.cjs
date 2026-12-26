@@ -4,7 +4,9 @@ const {execFileSync} = require('node:child_process');
 const {readFileSync, writeFileSync} = require('node:fs');
 const {createHash} = require('node:crypto');
 const source = readFileSync('src/app.js', 'utf8');
-const hash = createHash('sha256').update(source).digest('hex');
+const styles = readFileSync('src/styles.css', 'utf8');
+const html = readFileSync('src/index.html', 'utf8');
+const hash = createHash('sha256').update(source+styles+html).digest('base64url');
 function run(args, input) {
   return execFileSync('npx', ['--yes', ...args], {input, encoding:'utf8', maxBuffer:8<<20});
 }
@@ -54,7 +56,11 @@ for (const {start,end,text} of edits.sort((a,b)=>b.start-a.start))
 
 // A single delimited literal avoids repeated quotes for the shared keys.
 const bindings = 'const ['+ids.join(',')+']='+JSON.stringify(names.join('~'))+'.split("~");';
-const banner = '// Generated from src/app.js by sh bundle.sh ('+hash+')';
+const banner = '// sh bundle.sh '+hash;
 const output = run(['esbuild@0.25.12','--minify','--charset=utf8','--format=iife'],
   bindings+'\n'+code);
 writeFileSync('assets/app.js', banner+'\n'+output);
+writeFileSync('assets/styles.css', run(['esbuild@0.25.12','--loader=css','--minify','--charset=utf8'],
+  styles));
+// Remove line breaks between block tags. Keep spaces inside translated labels.
+writeFileSync('assets/index.html',html.replace(/>\n</g,'><'));

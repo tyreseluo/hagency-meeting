@@ -2,6 +2,9 @@
 'use strict';
 
 const {document,navigator,Math,Date,clearTimeout,setTimeout,clearInterval,setInterval}=window;
+const {min,max,round,floor}=Math;
+const now=()=>Date.now();
+const toggle=(node,key,on)=>node?.classList.toggle(key,on);
 const $ = id => document.getElementById(id);
 const query = selector => document.querySelector(selector);
 function el(tag, text, cls) {
@@ -22,6 +25,7 @@ const nickname=$('name'),
   codeInput=$('code'),
   recordButton=$('record');
 const paths = {
+  lock:'M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 14v3',
   video:'M15 10l6-4v12l-6-4zM2 5h13v14H2z',
   mic:'M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0z M5 10v2a7 7 0 0 0 14 0v-2 M12 19v3',
   flip:'M2 6h5l2-3h6l2 3h5v15H2z M8 12a4 4 0 1 1 1 4M8 9v3h3',
@@ -33,8 +37,6 @@ const paths = {
   external:'M15 3h6v6M21 3 10 14M10 4H3v17h17v-7',
   shield:'M12 2q4 3 8 3v7q0 6-8 10-8-4-8-10V5q4 0 8-3z M9 12l2 2 4-5',
   leave:'M2 2l20 20M3 3q-2 1-1 4a21 21 0 0 0 15 15q3 1 4-1M8 8l-1 2q2 5 7 7l2-1M16 14l6 1v3M6 2h3l1 4',
-  micOff:'M9 5a3 3 0 0 1 6 0v5M9 9v3a3 3 0 0 0 5 2M5 10v2a7 7 0 0 0 12 5M19 13v-3M12 19v3M2 2l20 20',
-  videoOff:'M10 5h5v5l6-4v12l-3-2M15 15v4H2V5h3M2 2l20 20',
   grid:'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
   speaker:'M2 4h14v16H2zM20 5h2M20 12h2M20 19h2',
   send:'M3 3l19 9-19 9 3-9zM6 12h16',
@@ -52,13 +54,13 @@ let zh = /^zh/i.test(storage('lang') || navigator.language);
 const t = pair => pair.split('|')[+zh] || pair;
 function icon(node, key, pair, off=false) {
   // Only constant paths are inserted as markup. User and server text use textContent.
-  node.innerHTML = '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" width="20" height="20" stroke-linecap="round" stroke-linejoin="round"><path d="'+paths[off?key+'Off':key]+'"/></svg>';
+  node.innerHTML = '<svg aria-hidden=true viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=1.8 width=20 height=20 stroke-linecap=round stroke-linejoin=round><path d="'+paths[key]+(off?'M2 2l20 20':'')+'"/></svg>';
   if (pair) {
     node.append(el('span',t(pair)));
     node.title = t(pair);
     node.setAttribute('aria-label',t(pair));
   }
-  node.classList.toggle('off',off);
+  toggle(node,'off',off);
 }
 function translate() {
   document.documentElement.lang = zh ? 'zh-CN' : 'en';
@@ -67,9 +69,9 @@ function translate() {
     if (n.dataset.icon) icon(n,n.dataset.icon,n.dataset.t);
     else n.textContent = t(n.dataset.t);
   }
-  for (const [field,label] of [[hostPin,'Host PIN|主持人密码'],[searchBox,'Search members...|搜索参会成员...'],[composer,'Message everyone|发送给所有人']])
+  for (const [field,label] of [[hostPin,'Host PIN|主持人密码'],[searchBox,'Search members|搜索参会成员'],[composer,'Message all|发送给所有人']])
     field.setAttribute('aria-label',field.placeholder=t(label));
-  historyBox.dataset.empty=t('No messages yet|暂无聊天消息，发送消息与参会者交流');
+  historyBox.dataset.empty=t('No messages yet|暂无聊天消息');
   for (const k of kinds) {
     $(k).setAttribute('aria-label',t(labels[k]));
   }
@@ -94,7 +96,7 @@ function show(id) {
   if (id!=='lobby') attach(previewVideo,null);
   for (const n of query('main').children) n.hidden = n.id !== id;
   const live = id === 'stage';
-  document.body.classList.toggle('live',live);
+  toggle(document.body,'live',live);
   const brand = $('brand');
   (id==='lobby'?$('join'):$(id)).prepend(brand);
   brand.hidden = live;
@@ -103,7 +105,7 @@ function show(id) {
   window.scrollTo(0,0);
 }
 const parsed = new URL(location.href);
-const hash = new URLSearchParams(location.hash.replace(/^#\??/,''));
+const hash = new URLSearchParams(location.hash.slice(1));
 const raw = location.pathname.match(/^\/j\/([^/]+)\/?$/)?.[1] ||
   parsed.searchParams.get('code') || hash.get('roomId') || '';
 const code = raw.replace(/[- ]/g,'');
@@ -116,11 +118,28 @@ if (params.has('pwd') || hash.has('pwd')) {
   }
   history.replaceState(null,'',parsed);
 }
-let enteredPasscode;
+const key='hm_s_'+code;
+// Only public media preferences survive a reload. Whisper never resumes with an open mic.
+let saved, sessionTicket, agents=[], enteredPasscode;
+try {
+  saved=JSON.parse(sessionStorage.getItem(key));
+  if (!saved?.n || !saved.t) saved=null;
+} catch {}
+function remember() {
+  if (!sessionTicket) return;
+  try {
+    sessionStorage.setItem(key,JSON.stringify({t:sessionTicket,n:nickname.value.trim(),
+      m:!!local.audio?.enabled,v:!!local.video,a:agents}));
+  } catch {}
+}
+function clearSession() {
+  sessionTicket=null;
+  try { sessionStorage.removeItem(key); } catch {}
+}
 const pin=$('pin'), previewVideo=query('#preview video');
 const format = n => n.replace(/(\d{3})(?=\d)/g,'$1-');
 function luhn(n) {
-  if (!/^[1-9]\d{8}$/.test(n)) return false;
+  if (n.length!==9 || n[0]==='0') return false;
   let sum = 0;
   for (let i=0;i<9;i++) {
     const v = +n[i] * (i%2 ? 2 : 1);
@@ -137,9 +156,9 @@ function formatCode() {
   input.setSelectionRange(pos,pos);
   const valid = luhn(digits);
   $('next').disabled = !valid;
-  $('hint').classList.toggle('bad',!valid);
+  toggle($('hint'),'bad',!valid);
   $('hint').textContent = digits.length<9 ? '' :
-    t(valid?'✓ Valid ID|✓ 会议号格式正确':'Check the meeting ID|请核对会议号');
+    t(valid?'✓ Valid|✓ 有效':'Check the meeting ID|请核对会议号');
 }
 codeInput.oninput = formatCode;
 $('entry').onsubmit = e => {
@@ -152,26 +171,27 @@ const endpoint = '/api/v1/meetings/'+code+'/';
 const network = 'Disconnected|连接中断';
 const locked = 'Meeting locked|会议已锁定';
 const ended = 'Meeting ended|会议已结束';
-const wait = 'Waiting for the host|正在等候主持人准入';
-const previewUnavailable='Preview unavailable|无法加载会议预览';
+const wait = 'Waiting for host|等待准入';
+const previewUnavailable='Preview failed|预览失败';
 let meeting, blocked, error='', previewError='', offline=false, joining=false, checking=false;
 function showInfo() {
   $('number').textContent = $('room').textContent = format(code);
   $('deep').href = 'hagency://meet/'+code;
   $('title').textContent = meeting?.title || 'Hagency Meeting';
-  $('meta').textContent = !meeting && checking?t('Loading meeting…|正在加载会议…'):'';
+  $('meta').textContent = !meeting && checking?t('Loading…|加载中…'):'';
   const live = meeting?.status==='live';
-  $('state').classList.toggle('online',live);
+  toggle($('state'),'online',live);
   $('state').textContent = live ? meeting.participant_count+t(' in meeting| 人正在会中') :
     meeting?.status==='scheduled'?t('Upcoming|待开始'):'';
-  pin.disabled = $('password').hidden = meeting?.has_passcode===false;
+  pin.disabled=meeting?.has_passcode===false;
+  $('password').hidden=pin.disabled || !!saved;
   blocked = meeting?.status==='ended' ? ended : meeting?.locked ? locked : '';
   $('error').textContent = t(blocked || error || previewError);
   $('refresh').hidden = !offline;
   $('refresh').disabled = checking || joining;
-  $('enter').classList.toggle('busy',joining);
-  $('enter').disabled = !!blocked || joining;
-  $('enter').textContent = t(joining?'Joining…|正在加入…':'Join Meeting|加入会议');
+  toggle($('enter'),'busy',joining || !!saved);
+  $('enter').disabled = !!blocked || joining || !!saved;
+  $('enter').textContent = t(saved?'Rejoining…|正在恢复入会…':joining?'Joining…|正在加入…':'Join Meeting|加入会议');
 }
 async function request(route, body) {
   const controller = new AbortController();
@@ -200,6 +220,7 @@ async function refresh(auto=false) {
       previewError='';
       offline=false;
       if (error===locked && !meeting.locked) error = '';
+      if (saved && meeting.status!=='ended') return join(saved);
     }
   } catch (e) {
     if (page==='lobby') {
@@ -207,62 +228,69 @@ async function refresh(auto=false) {
       previewError=e.status===404?'Meeting not found|未找到会议':previewUnavailable;
     }
   }
+  saved=null;
   checking = false;
   if (page==='lobby') showInfo();
 }
 function lobby() {
   started=null;
   show('lobby');
-  if (sim.checked && !local.video) getDevice('video');
+  if (!saved && sim.checked && !local.video) getDevice('video');
   devices();
   refresh();
 }
 $('refresh').onclick = () => refresh();
 setInterval(()=>{ if (page==='lobby' && !document.hidden) refresh(true); },10000);
-$('join').onsubmit = async e => {
+$('join').onsubmit=e=>{
   e.preventDefault();
-  if (joining || blocked) return;
-  const name = nickname.value.trim();
+  if (!joining && !blocked && !saved) join();
+};
+async function join(previous) {
+  checking=false;
+  const name=previous?.n||nickname.value.trim();
+  nickname.value=name;
   if (!name) {
     error = 'Enter your name|请输入昵称';
     showInfo();
     return nickname.focus();
   }
-  if (!pin.disabled && !pin.validity.valid) {
+  if (!previous && !pin.disabled && !pin.validity.valid) {
     error='Enter the 6-digit passcode|请输入 6 位入会密码';
     showInfo();
     return pin.focus();
   }
-  const passcode=pin.disabled?undefined:pin.value;
+  const passcode=(previous||pin.disabled)?undefined:pin.value;
   resume();
   storage('name',name);
   joining = true;
   error = '';
   showInfo();
   try {
-    const result = await request('join-guest',{display_name:name,passcode});
+    const result=previous?
+      await request('guest-join',{display_name:name,resume_ticket:previous.t}):
+      await request('join-guest',{display_name:name,passcode});
     if (page !== 'lobby') return;
     if (result.state !== 'joined' && result.state !== 'waiting') throw result;
     // An unanswered permission prompt must never enable a device after joining.
     for (const k of kinds) if (!local[k]) stop(k);
     enteredPasscode=passcode || result.meeting?.passcode;
     pin.value='';
+    if (previous) agents=previous.a||[];
     connect(result);
+    if (previous?.m) getDevice('audio');
+    if (previous?.v) getDevice('video');
   } catch (e) {
-    if (e.status===429) error = 'Try again later|请稍后再试';
-    else if (/locked/i.test(e.info)) error = locked;
-    else if (/ended/i.test(e.info)) error = ended;
-    else if (/not_started/i.test(e.info)) error = 'Not started|会议未开始';
-    else if (/banned/i.test(e.info)) error = 'Rejoin disabled|禁止再次入会';
-    else if (/full/i.test(e.info)) error = 'Meeting is full|会议已满';
-    else if (/invalid_code/i.test(e.info)) error = 'Check the meeting ID|请核对会议号';
-    else if (e.status===404) error = 'Meeting not found|未找到会议';
-    else if ([400,401,403,422].includes(e.status) || /passcode|token|pwd/i.test(e.info)) {
-      error='Check your name and passcode|请核对昵称和密码';
+    if (previous && [401,403,404].includes(e.status)) return clearSession();
+    error=e.status===429?'Try later|稍后再试':e.status===404?'Meeting not found|未找到会议':
+      /not_started/i.test(e.info)?'Not started|未开始':/locked/i.test(e.info)?locked:/ended/i.test(e.info)?ended:/full/i.test(e.info)?'Room full|会议已满':
+      /banned/i.test(e.info)?'Rejoin disabled|禁止再次入会':network;
+    if (error===network && [400,401,403,422].includes(e.status)) {
+      error='Check name and PIN|核对昵称和密码';
       pin.value='';
       pin.focus();
-    } else error = network;
+    }
   } finally {
+    saved=null;
     joining = false;
     if (page==='lobby') showInfo();
   }
@@ -271,13 +299,13 @@ function notice(pair) {
   reason = pair;
   show('notice');
   icon(query('#notice .symbol'),pair===wait?'people':'leave');
-  $('notice').classList.toggle('waiting',pair===wait);
+  toggle($('notice'),'waiting',pair===wait);
   $('status').textContent = t(pair);
   $('subject').textContent = [meeting?.title,format(code),started && clockNode.textContent].filter(Boolean).join(' · ');
   $('back').textContent = t(pair===wait?'Cancel|取消等候':'Rejoin|重新加入');
 }
 $('back').onclick = () => {
-  if (reason===wait) finish('Left waiting room|已退出等候室');
+  if (reason===wait) finish('Left|已退出');
   else lobby();
 };
 
@@ -286,10 +314,10 @@ const kinds = ['audio','video'];
 const labels = {audio:'Microphone|麦克风',video:'Camera|摄像头'};
 const md = navigator.mediaDevices;
 const local = {}, seq = {audio:0,video:0,screen:0}, failed = {};
-const unavailable = 'Mic and camera need HTTPS|音视频采集需要 HTTPS';
+const unavailable = 'Media needs HTTPS|采集需 HTTPS';
 const unavailableRTC = 'Media unavailable|音视频不可用';
-const screenDenied = 'Screen sharing disabled by host|主持人已禁止共享屏幕';
-const retryDevice = 'Check device permissions|请检查设备权限';
+const screenDenied = 'Sharing disabled|禁止共享';
+const retryDevice = 'Check permissions|检查权限';
 let ctx, facing='user';
 const meters = new Map();
 function resume() {
@@ -314,7 +342,7 @@ function measure(track) {
         analyser.getByteTimeDomainData(buffer);
         let power = 0;
         for (const v of buffer) power += (v-128)**2;
-        return Math.min(1,Math.sqrt(power/buffer.length)/24);
+        return min(1,Math.sqrt(power/buffer.length)/24);
       }
     });
   } catch {}
@@ -339,12 +367,11 @@ listen.onclick = () => {
   listen.hidden = true;
   for (const n of document.querySelectorAll('audio,video')) if (n.srcObject) play(n);
 };
-const PALETTE=['#356cb0','#7556a8','#ad4874','#257d75','#b55a30','#b74747',
-  '#4a6b83','#515da8','#926b28','#677c32','#287c97','#905587'];
+const PALETTE='356cb0 7556a8 ad4874 257d75 b55a30 b74747 4a6b83 515da8 926b28 677c32 287c97 905587'.split(' ');
 function avatar(node,name) {
   let h=2166136261;
   for (const b of new TextEncoder().encode(name.trim())) h=Math.imul(h^b,16777619)>>>0;
-  node.style.background=PALETTE[h%12];
+  node.style.background="#"+PALETTE[h%12];
   node.textContent=Array.from(name.trim())[0]?.toUpperCase() || 'H';
 }
 const sim = $('sim');
@@ -370,27 +397,22 @@ function title(g,text,x,y,size,color='white') {
   g.fillText(text,x,y);
 }
 function demoCamera(g,t) {
-  g.fillStyle='#102c48';
+  g.fillStyle='#101722';
   g.fillRect(0,0,320,180);
-  for (let i=0;i<4;i++) {
-    g.fillStyle='#14b8a64d';
-    g.beginPath();
-    g.moveTo(0,180);
-    for (let x=0;x<=320;x+=2)
-      g.lineTo(x,118+11*i+19*Math.sin(x/61+t+i)+10*Math.cos(x/32-t));
-    g.lineTo(320,180);
-    g.fill();
+  g.fillStyle='#09616f';
+  for (let x=0;x<320;x++) {
+    g.fillRect(x,132+18*Math.sin(x/48+t),1,70);
   }
-  title(g,'Hagency Meeting',18,26,12,'#72d3df');
-  title(g,new Date().toTimeString().slice(0,8),244,26,12);
-  title(g,nickname.value.trim().slice(0,16)||'Hagency',18,83,24);
+  title(g,'Hagency Meeting',16,24,14,'#72d3df');
+  title(g,new Date().toTimeString().slice(0,8),240,24,12);
+  title(g,nickname.value.slice(0,16),16,84,24);
 }
 // The mix follows the live mic meters as tracks change.
 let recorder, mix;
 function recordingUI() {
   $('rec').hidden=!recorder && !meeting.recording_active;
   icon(recordButton,recorder?'stop':'record',recorder?'Stop recording|停止录制':'Record|录制');
-  recordButton.classList.toggle('off',!!recorder);
+  toggle(recordButton,'off',!!recorder);
 }
 function paintMeeting(g) {
   g.fillStyle='#101722';
@@ -409,18 +431,18 @@ function paintMeeting(g) {
     const [avatar,v,label]=tile.children;
     const big=tile===focus;
     const x=big?4:4+(focus?980:0)+i%cols*width;
-    const y=big?52:52+Math.floor(i++/cols)*height;
-    const w=big?972:width-8,h=big?656:Math.max(1,height-8);
+    const y=big?52:52+floor(i++/cols)*height;
+    const w=big?972:width-8,h=big?656:max(1,height-8);
     g.fillStyle='#1b2636';
     g.fillRect(x,y,w,h);
     if (!v.hidden && v.readyState>=2 && v.videoWidth) {
-      const scale=Math.min(w/v.videoWidth,h/v.videoHeight);
+      const scale=min(w/v.videoWidth,h/v.videoHeight);
       const a=v.videoWidth*scale,b=v.videoHeight*scale;
       g.drawImage(v,x+(w-a)/2,y+(h-b)/2,a,b);
     } else {
       g.fillStyle=avatar.style.background;
       g.beginPath();
-      g.arc(x+w/2,y+h/2,Math.min(38,h/4),0,7);
+      g.arc(x+w/2,y+h/2,min(38,h/4),0,7);
       g.fill();
       g.fillStyle='white';
       g.fillText(avatar.textContent,x+w/2-8,y+h/2+6);
@@ -447,8 +469,7 @@ recordButton.onclick=()=>{
   try {
     const mimeType=['video/mp4;codecs=avc1','video/webm;codecs=vp9,opus','video/webm;codecs=vp8,opus','video/webm']
       .find(m=>MediaRecorder.isTypeSupported(m));
-    const canvas=surface(1280);
-    stream=canvas.captureStream(15);
+    stream=new MediaStream([animation(1280,15,paintMeeting)]);
     resume();
     mix=ctx.createMediaStreamDestination();
     // Keep the audio timeline running even if everyone starts muted.
@@ -458,28 +479,24 @@ recordButton.onclick=()=>{
     stream.addTrack(mix.stream.getAudioTracks()[0]);
     const r=new MediaRecorder(stream,{mimeType});
     const chunks=[];
-    const draw=()=>paintMeeting(canvas.getContext('2d'));
-    let timer;
+
     r.ondataavailable=e=>{if(e.data.size) chunks.push(e.data)};
     r.onstop=()=>{
       silence.stop();
-      clearInterval(timer);
       for (const track of stream.getTracks()) track.stop();
       if (recorder===r) stopRecording();
       if (!chunks.length) return toast(unavailableRTC);
       const a=el('a');
       a.href=URL.createObjectURL(new Blob(chunks,{type:r.mimeType}));
-      a.download='Hagency-Meet-'+code+'-'+Date.now()+(r.mimeType.includes('mp4')?'.mp4':'.webm');
+      a.download='Hagency-Meet-'+code+'-'+now()+(r.mimeType.includes('mp4')?'.mp4':'.webm');
       a.click();
       setTimeout(()=>URL.revokeObjectURL(a.href),60000);
-      toast('Recording downloaded|会议录像已保存下载');
+      toast('Recording saved|录像已保存');
     };
     r.start(1000);
     silence.start();
-    timer=setInterval(draw,1000/15);
     recorder=r;
     for (const {input} of meters.values()) input.connect(mix);
-    draw();
     send('set_recording_state',{recording:true});
     recordingUI();
   } catch {
@@ -488,7 +505,7 @@ recordButton.onclick=()=>{
       mix=null;
       for (const track of stream?.getTracks()||[]) track.stop();
     }
-    toast('Recording unavailable|无法录制');
+    toast('Cannot record|无法录制');
   }
 };
 
@@ -500,7 +517,7 @@ function flipButtons() {
 }
 function preview() {
   const v = previewVideo;
-  v.classList.toggle('mirror',!sim.checked && facing==='user');
+  toggle(v,'mirror',!sim.checked && facing==='user');
   v.hidden = !local.video;
   attach(v,local.video);
   avatar(query('#preview .avatar'),nickname.value);
@@ -549,14 +566,18 @@ function setTrack(k,track) {
     $('sharing').hidden=!track;
   }
   if (old) {
-    old.onended = null;
+    old.onmute = old.onended = null;
     old.stop();
     unmeasure(old);
   }
   local[k] = track;
   if (track) {
     track.onended = () => stop(k);
-    if (k==='audio') measure(track);
+    if (k==='audio') {
+      track.enabled=!privateMode;
+      track.onmute=track.onended=health;
+      measure(track);
+    }
     if (k==='video') facing = track.getSettings?.().facingMode || facing;
   }
   if (page==='lobby') preview();
@@ -567,11 +588,21 @@ function setTrack(k,track) {
     render();
   }
 }
+function health() {
+  if (ctx) resume();
+  if (local.audio?.readyState==='ended') {
+    if (privateMode) stop('audio');
+    else getDevice('audio');
+  }
+}
+window.addEventListener('focus',health);
+document.addEventListener('visibilitychange',health);
 function stop(k) {
   ++seq[k];
   setTrack(k,null);
 }
 async function getDevice(k, flip=false) {
+  if (k==='audio' && privateMode) return;
   if (k==='audio' && me()?.unmute_blocked) return toast(noMic);
   const serial = ++seq[k];
   let id = $(k).value;
@@ -597,11 +628,16 @@ async function getDevice(k, flip=false) {
     }
     return;
   }
-  const constraints = id ? {deviceId:{exact:id}} :
-    k==='video' ? {facingMode:{ideal:facing},width:{ideal:1280},height:{ideal:720}} :
-    {echoCancellation:true,noiseSuppression:true,autoGainControl:true};
+  const audio={echoCancellation:true,noiseSuppression:true,autoGainControl:true};
+  const constraints=k==='audio' ? (id?{...audio,deviceId:{ideal:id}}:audio) :
+    id?{deviceId:{exact:id}}:{facingMode:{ideal:facing},width:{ideal:1280},height:{ideal:720}};
   try {
-    const stream = await md.getUserMedia({[k]:constraints});
+    let stream;
+    try { stream=await md.getUserMedia({[k]:constraints}); }
+    catch(e) {
+      if (k!=='audio'||!id||serial!==seq[k]) throw e;
+      stream=await md.getUserMedia({audio});
+    }
     const [track] = stream.getTracks();
     if (serial!==seq[k]) return track.stop();
     failed[k] = false;
@@ -612,11 +648,14 @@ async function getDevice(k, flip=false) {
     setTrack(k,null);
     if (page==='stage') toast(md?.getUserMedia?retryDevice:unavailable);
   }
-  if (page==='lobby' || page==='stage' && k==='video') devices();
+  devices();
 }
 for (const k of kinds) {
   $(k).onchange = () => { if (local[k]) getDevice(k); };
-  $(k+'Off').onclick = $(k==='audio'?'mic':'cam').onclick = () => local[k]?stop(k):getDevice(k);
+  $(k+'Off').onclick = $(k==='audio'?'mic':'cam').onclick = () => {
+    if (k==='audio') resume();
+    local[k]?stop(k):getDevice(k);
+  };
 }
 sim.onchange=()=>{
   if (sim.checked) getDevice('video');
@@ -632,18 +671,9 @@ function presentation(g,t) {
   g.fillStyle='#101722';
   g.fillRect(0,0,640,360);
   title(g,'Hagency Meeting · Pure-Rust SFU',30,48,23);
-  const live=Math.floor(t/6)%2;
-  const data=live?[['Guests',peers.size],['Tiles',tiles.size],['Time',clockNode.textContent]]:
-    [['Publish','WebRTC'],['Relay','Rust SFU'],['Receive','Clients']];
-  data.forEach(([label,value],i)=>{
-    const x=30+i*202;
-    g.fillStyle=i===Math.floor(t/2)%3?'#163b44':'#253348';
-    g.fillRect(x,118,176,112);
-    title(g,label,x+16,149,16,'#72d3df');
-    title(g,value,x+16,198,26);
-  });
-  title(g,'➤',75+230*(1-Math.cos(t)),235+20*Math.sin(t*3),24);
-  g.fillRect(30,306,580*(t%6)/6,3);
+  const labels=floor(t/6)%2?[peers.size+' people',tiles.size+' tiles',clockNode.textContent]:['WebRTC','Rust SFU','Clients'];
+  labels.forEach((text,i)=>title(g,text,36+196*i,180,24,'#72d3df'));
+  title(g,'➤',75+230*(1-Math.cos(t)),220,24);
 }
 $('stopShare').onclick = () => stop('screen');
 const modal=$('takeover');
@@ -666,7 +696,7 @@ $('share').onclick = () => {
   if ([...peers.values()].some(p=>p.peer_id!==self && p.screen_sharing)) {
     if (!send('request_screen_share')) return toast(network);
     sharing='pending';
-    return toast('Request sent to current presenter, waiting for approval…|已向当前共享人发送申请，等待对方确认…');
+    return toast('Awaiting approval…|等待对方确认…');
   }
   capture();
 };
@@ -677,7 +707,7 @@ async function capture(approved=false) {
   try {
     const limit=ideal=>({ideal,max:ideal});
     const track=demo ? animation(640,10,presentation) :
-      (await md.getDisplayMedia({video:{frameRate:limit(30),width:limit(1920),height:limit(1080)},audio:false})).getVideoTracks()[0];
+      (await md.getDisplayMedia({video:{cursor:'always',frameRate:limit(30),width:limit(1920),height:limit(1080)},audio:false})).getVideoTracks()[0];
     if (serial!==seq.screen) return track.stop();
     try { track.contentHint='detail'; } catch {}
     setTrack('screen',track);
@@ -685,16 +715,16 @@ async function capture(approved=false) {
   } catch (e) {
     if (serial!==seq.screen) return;
     if (approved && /NotAllowed|InvalidState/.test(e.name))
-      promptShare(t('Approved. Choose the screen to share.|对方已同意让出共享，请点击下方按钮选择要共享的屏幕'),
+      promptShare(t('Approved. Choose a screen.|已同意，请选择屏幕'),
         yes=>yes && capture(),'Choose Screen|选择共享屏幕');
-    else toast('Screen sharing cancelled|已取消屏幕共享');
+    else toast('Cancelled|已取消');
   } finally {
     if (serial===seq.screen) sharing=false;
   }
 }
 md?.addEventListener?.('devicechange',devices);
 coarse.addEventListener?.('change',flipButtons);
-document.addEventListener('pointerdown',()=>ctx?.resume().catch(()=>{}));
+document.addEventListener('pointerdown',health);
 
 let ws, pc, heartbeat, authTimeout, self, raised=false, drawer, gallery=true, started;
 const peers = new Map(), remote = new Map(), tiles = new Map();
@@ -704,22 +734,23 @@ function send(type, fields={}) {
   return true;
 }
 function updateMedia() {
-  const media = {audio_muted:!local.audio,video_muted:!local.video,screen_sharing:!!local.screen};
-  if (peers.has(self)) Object.assign(peers.get(self),media,{hand_raised:raised});
+  const media = {audio_muted:!local.audio?.enabled,video_muted:!local.video,screen_sharing:!!local.screen};
+  if (me()) Object.assign(me(),media,{hand_raised:raised});
+  remember();
   if (self) send('update_media_state',media);
 }
 function syncClock(info) {
   meeting=info;
-  const now=Date.now();
+  const current=now();
   // Translate server time into the local clock once per snapshot.
-  const offset=typeof info.server_now_ms==='number'?info.server_now_ms-now:0;
-  started=typeof info.live_started_at_ms==='number'?info.live_started_at_ms-offset:now;
+  const offset=typeof info.server_now_ms==='number'?info.server_now_ms-current:0;
+  started=typeof info.live_started_at_ms==='number'?info.live_started_at_ms-offset:current;
   tick();
 }
 function tick() {
-  const s=Math.max(0,Math.floor((Date.now()-started)/1000));
-  const parts=[Math.floor(s/60)%60,s%60];
-  if (s>=3600) parts.unshift(Math.floor(s/3600));
+  const s=max(0,floor((now()-started)/1000));
+  const parts=[floor(s/60)%60,s%60];
+  if (s>=3600) parts.unshift(floor(s/3600));
   const clock=parts.map(n=>String(n).padStart(2,'0')).join(':');
   if (clockNode.textContent!==clock) clockNode.textContent=clock;
 }
@@ -732,6 +763,8 @@ function connect(result) {
     $('subject').textContent = result.meeting_title || meeting?.title || format(code);
   }
   else {
+    sessionTicket=ticket;
+    remember();
     connecting.hidden=false;
     quality();
     syncClock(result.meeting || meeting || {});
@@ -743,8 +776,7 @@ function connect(result) {
   let socket;
   try {
     const url = new URL(result.ws_url || '/api/v1/ws',location.href);
-    if (url.protocol==='https:') url.protocol='wss:';
-    if (url.protocol==='http:') url.protocol='ws:';
+    url.protocol=url.protocol.replace('http','ws');
     url.searchParams.delete('ticket');
     socket = ws = new WebSocket(url);
   }
@@ -753,7 +785,7 @@ function connect(result) {
   socket.onopen = () => {
     send('auth',{session_ticket:ticket});
     if (waiting) clearTimeout(authTimeout);
-    heartbeat = setInterval(()=>send('ping',{ts_ms:Date.now()}),25000);
+    heartbeat = setInterval(()=>send('ping',{ts_ms:now()}),25000);
   };
   socket.onclose = () => finish(network);
   socket.onmessage = e => {
@@ -766,7 +798,7 @@ function connect(result) {
         recordingUI();
         if (msg.by_peer_id!==self) {
           if (msg.recording_active) toast(' started recording| 开启了会议录制',msg.by_name);
-          else toast('Recording stopped|会议录制已停止');
+          else toast('Recording stopped|录制停止');
         }
         break;
       case 'screen_share_requested': {
@@ -776,7 +808,7 @@ function connect(result) {
         };
         if (modal.open || !local.screen) reply(false);
         else promptShare((zh?'「':'')+msg.requester_name+
-          t(' requests to share screen. Yield current share?|」申请共享屏幕，是否让出当前共享？'),
+          t(' wants to share. Yield?|」申请共享，是否让出？'),
           reply,'Yield & Approve|同意让出');
         break;
       }
@@ -786,7 +818,7 @@ function connect(result) {
         toastBox.textContent='';
         if (msg.approved && !denied()) capture(true);
         else toast(msg.reason==='guest_screen_share_disabled'||denied()?screenDenied:
-          'Screen share request declined|您的共享屏幕申请已被拒绝');
+          'Share declined|共享被拒绝');
         break;
       case 'waiting_guest_arrived':
         if (moderator()) {
@@ -808,8 +840,10 @@ function connect(result) {
         }
         if (!peers.has(self)) peers.set(self,result.self_participant || {peer_id:self,display_name:nickname.value});
         if (page!=='stage') show('stage');
-        if (me().unmute_blocked && local.audio) mute(me());
-        else updateMedia();
+        if (!agents.length) agents=me().personal_agents||[];
+        syncAgents();
+        if (me().unmute_blocked) mute(me());
+        updateMedia();
         controls();
         render();
         if (!pc) startRTC(msg.ice_servers?.length ? msg.ice_servers : result.ice_servers || []);
@@ -823,7 +857,7 @@ function connect(result) {
         render();
         break;
       case 'peer_left':
-        if (msg.peer_id===self) return finish(ended);
+        if (msg.peer_id===self) return finish(network);
         for (const r of remote.values()) if (r.owner===msg.peer_id) forget(r.track);
         peers.delete(msg.peer_id);
         render();
@@ -848,6 +882,10 @@ function connect(result) {
         render();
         break;
       }
+      case 'peer_agents_updated':
+        Object.assign(peers.get(msg.peer_id)||{},msg);
+        render();
+        break;
       case 'peer_role_updated': changeRole(msg.peer_id,msg.role); break;
       case 'host_claim_result':
         if (msg.approved) {
@@ -859,7 +897,7 @@ function connect(result) {
         break;
       case 'chat_broadcast': chat(msg); break;
       case 'host_control_applied': control(msg.command); break;
-      case 'meeting_ended': finish(ended); break;
+      case 'kicked': case 'meeting_ended': finish(ended); break;
       case 'error':
         if (sharing==='pending') sharing=false;
         if (enteredPin) pendingClaim('');
@@ -877,6 +915,90 @@ function connect(result) {
     }
   };
 }
+const panel=$('agents'), privateBar=$('private'), input=$('instruction'), reply=$('reply');
+let privateMode=false, speech, tail;
+for (const name of ['Claude','WorkBuddy','Muse','Grok Bot']) {
+  const item=el('label',name), check=el('input');
+  check.type='checkbox';
+  check.value=name;
+  item.prepend(check);
+  panel.append(item);
+}
+panel.onchange=()=>{
+  reply.textContent='';
+  agents=Array.from(panel.querySelectorAll(':checked'),n=>n.value);
+  syncAgents();
+  render();
+};
+function syncAgents() {
+  for (const n of panel.querySelectorAll('input')) n.checked=agents.includes(n.value);
+  Object.assign(me(),{personal_agents:agents,personal_agent_count:agents.length});
+  send('update_personal_agents',{agents});
+  remember();
+}
+// Private requests stay in this tab. Local companions may respond without room signaling.
+function instruct(text) {
+  if (!privateMode || !text) return;
+  if (!agents.length) {
+    input.value=text;
+    panel.open=true;
+    return;
+  }
+  const recipients=agents;
+  const answer=value=>{
+    if (privateMode && agents===recipients) reply.textContent=recipients.join(', ')+' · '+value;
+  };
+  // Answer meeting context questions offline. A connected companion can reply via answer().
+  answer(/elapsed|duration|时长|多久/i.test(text)?clockNode.textContent:
+    /attendees|谁在|参会人/i.test(text)?[...peers.values()].map(p=>p.display_name).join(', '):
+    t('Local note|本地指令')+' · '+text);
+  window.dispatchEvent(new CustomEvent('hagency-whisper',{detail:{agents:[...agents],text,answer}}));
+  input.value='';
+}
+privateBar.onsubmit=e=>{e.preventDefault();instruct(input.value.trim())};
+function endWhisper() {
+  clearTimeout(tail);
+  speech?.abort();
+  speech=null;
+  privateMode=false;
+  input.value=reply.textContent='';
+  privateBar.hidden=true;
+  $('list').prepend(panel);
+}
+$('whisper').onclick=()=>{
+  if (!self) return;
+  if (privateMode) {
+    speech?.abort();
+    speech=null;
+    clearTimeout(tail);
+    tail=setTimeout(()=>{
+      endWhisper();
+      if (local.audio) local.audio.enabled=true;
+      updateMedia();
+      controls();
+      render();
+    },150);
+    return;
+  }
+  // Silence the published sender before initiating speech recognition.
+  privateMode=true;
+  if (local.audio) local.audio.enabled=false;
+  else ++seq.audio;
+  updateMedia();
+  controls();
+  render();
+  privateBar.hidden=false;
+  panel.open=!agents.length;
+  privateBar.prepend(panel);
+  try {
+    const r=new (window.SpeechRecognition||window.webkitSpeechRecognition)();
+    r.lang=document.documentElement.lang;
+    r.continuous=true;
+    r.onresult=e=>{if (speech===r) instruct(e.results[e.resultIndex][0].transcript)};
+    r.start();
+    speech=r;
+  } catch {}
+};
 const noMic='The host disabled self-unmute.|主持人已禁止您自行开麦';
 let allBlocked=false;
 function mute(p,blocked=p.unmute_blocked) {
@@ -928,7 +1050,7 @@ function control(c) {
       }
       render();
       break;
-    case 'kick_peer': if (mine) finish('Removed by host|主持人已将你移出会议'); break;
+    case 'kick_peer': if (mine) finish('Removed by host|主持人已将你移出会议',true); break;
     case 'set_guest_screen_share':
       meeting.guest_screen_share_allowed = c.allowed;
       if (!c.allowed && me()?.role==='guest') stop('screen');
@@ -948,7 +1070,11 @@ function disposeSocket() {
     ws = null;
   }
 }
-function finish(pair) {
+function finish(pair,clear=false) {
+  if (clear || pair===ended) clearSession();
+  sessionTicket=null;
+  endWhisper();
+  agents=[];
   stopRecording();
   notice(pair);
   disposeSocket();
@@ -983,16 +1109,16 @@ function finish(pair) {
   gallery=true;
   raised = false;
 }
-const leave=()=>finish('You left the meeting|您已离开会议');
+const leave=()=>finish('You left|您已离开会议',true);
 $('only').onclick=leave;
-$('end').onclick=()=>{ if (moderator()) command('end_meeting_for_all'); };
+$('end').onclick=()=>{ if (moderator()) { clearSession(); command('end_meeting_for_all'); } };
 $('leave').onclick=()=>{
   if (!moderator()) return leave();
   if (peers.size>1) return openDrawer('exit');
   command('end_meeting_for_all');
   finish(ended);
 };
-window.addEventListener('pagehide',()=>{ if (page!=='entry') finish('Session closed|会话已关闭'); });
+window.addEventListener('pagehide',()=>{ if (page!=='entry') finish('Closed|已关闭'); });
 
 // Reserve stable uplink slots so mute, camera flips and sharing only replace tracks.
 // The SFU negotiates separate send-only downlinks with peer_id[-screen] as msid.
@@ -1136,7 +1262,7 @@ function preferH264(slot) {
     const codecs = RTCRtpSender.getCapabilities('video').codecs;
     const match = c => /H264/i.test(c.mimeType) && /profile-level-id=42e01f/i.test(c.sdpFmtpLine)
       && /packetization-mode=1/.test(c.sdpFmtpLine);
-    if (codecs.some(match)) slot.setCodecPreferences(codecs.slice().sort((a,b)=>match(b)-match(a)));
+    slot.setCodecPreferences(codecs.sort((a,b)=>match(b)-match(a)));
   } catch {} // Some browsers only support their default codec order.
 }
 function receive({track,streams,transceiver},slides) {
@@ -1179,11 +1305,11 @@ let sampler;
 pill.onclick=()=>pop.hidden=!pop.hidden;
 pill.onblur=()=>pop.hidden=true;
 function quality([rtt,jitter,up,down,tx,rx]=[],video='',protocol='') {
-  const loss=Math.max(up,down);
+  const loss=max(up,down);
   const grade=rtt==null?0:rtt<=80&&jitter<=15&&loss<=1?4:
     rtt<=150&&jitter<=30&&loss<=3?3:rtt<=300&&jitter<=60&&loss<=8?2:1;
   const label=t(['Measuring…|测量中…','Poor|较差','Fair|一般','Good|良好','Excellent|极佳'][grade]);
-  const ms=n=>Math.round(n)+' ms';
+  const ms=n=>round(n)+' ms';
   pill.title=t('Network|网络')+' · '+label;
   pill.textContent='';
   for (let i=1;i<=4;i++) {
@@ -1211,7 +1337,7 @@ function monitor(rtc) {
       let pair,fallback,jitter=0,tx=0,rx=0,sent=0,received=0,lost=0,remoteLost=0,video;
       for (const r of stats.values()) {
         const old=last?.get(r.id);
-        const delta=k=>Math.max(0,r[k]-old?.[k]||0);
+        const delta=k=>max(0,r[k]-old?.[k]||0);
         const elapsed=r.timestamp-old?.timestamp;
         const rate=k=>elapsed>0?delta(k)*.008/elapsed:0;
         switch (r.type) {
@@ -1228,7 +1354,7 @@ function monitor(rtc) {
             rx+=rate('bytesReceived');
             received+=delta('packetsReceived');
             lost+=delta('packetsLost');
-            jitter=Math.max(jitter,r.jitter||0);
+            jitter=max(jitter,r.jitter||0);
         }
         if ((r.type==='inbound-rtp'||r.type==='outbound-rtp') && r.frameWidth>(video?.frameWidth||0)) video=r;
       }
@@ -1238,9 +1364,9 @@ function monitor(rtc) {
       const candidate=stats.get(pair?.localCandidateId);
       const rtt=pair?.currentRoundTripTime;
       if (rtt==null) return quality();
-      avg=[rtt*1000,jitter*1000,Math.min(100,100*remoteLost/(sent||1)),100*lost/(received+lost||1),tx,rx]
+      avg=[rtt*1000,jitter*1000,min(100,100*remoteLost/(sent||1)),100*lost/(received+lost||1),tx,rx]
         .map((v,i)=>avg?.[i]!=null?avg[i]*.7+v*.3:v);
-      quality(avg,video?video.frameWidth+'×'+video.frameHeight+' @ '+Math.round(video.framesPerSecond||0)+'fps':'—',
+      quality(avg,video?video.frameWidth+'×'+video.frameHeight+' @ '+round(video.framesPerSecond||0)+'fps':'—',
         candidate?.protocol?candidate.protocol.toUpperCase()+' '+candidate.candidateType:'—');
       // The first report has no packet or byte deltas to smooth.
       if (baseline) avg.length=2;
@@ -1257,22 +1383,22 @@ setInterval(()=>{
   const levels = new Map([[self,level(local.audio)]]);
   for (const r of remote.values()) if (r.audio) levels.set(r.owner,level(r.track));
   for (const [id,p] of peers) {
-    const volume = p.audio_muted?0:Math.max(levels.get(id)||0,p.speaking_level||0);
+    const volume = p.audio_muted?0:max(levels.get(id)||0,p.speaking_level||0);
     if (volume>peak) { loudest=id; peak=volume; }
-    tiles.get(id)?.classList.toggle('active',volume>.09);
-    rows.get(id)?.classList.toggle('speaking',volume>.09);
+    toggle(tiles.get(id),'active',volume>.09);
+    toggle(rows.get(id),'speaking',volume>.09);
   }
-  if (loudest && loudest!==speaker && Date.now()-lastChange>1000) {
+  if (loudest && loudest!==speaker && now()-lastChange>1000) {
     speaker=loudest;
-    lastChange=Date.now();
+    lastChange=now();
     if (!gallery) layout();
   }
 },120);
 function zoom(video) {
   let scale=1, x=0, y=0, last;
   function apply(next,dx=0,dy=0) {
-    scale = Math.min(5,Math.max(1,next));
-    const bound = (v,w)=>Math.sign(v)*Math.min(Math.abs(v),w*(scale-1)/2);
+    scale = min(5,max(1,next));
+    const bound = (v,w)=>Math.sign(v)*min(Math.abs(v),w*(scale-1)/2);
     x = bound(x+dx,video.clientWidth);
     y = bound(y+dy,video.clientHeight);
     video.style.transform = 'translate('+x+'px,'+y+'px) scale('+scale+')';
@@ -1379,7 +1505,7 @@ function row(p,name,role) {
   icons.append(statusIcon('mic',p.audio_muted?'Muted|已静音':'Mic on|开麦',p.audio_muted),
     statusIcon('video',p.video_muted?'Camera off|视频关闭':'Camera on|视频开启',p.video_muted));
   item.append(caption,icons);
-  item.classList.toggle('speaking',tiles.get(id)?.classList.contains('active'));
+  toggle(item,'speaking',tiles.get(id)?.classList.contains('active'));
   if (moderator() && id!==self && p.role!=='host' &&
       (p.role!=='co_host'||host())) {
     const buttons=el('span','','actions');
@@ -1398,7 +1524,7 @@ function row(p,name,role) {
 function members() {
   const manage=moderator();
   const count=waitingGuests.size;
-  $('people').classList.toggle('dot',manage && count>0);
+  toggle($('people'),'dot',manage && count>0);
   rows.clear();
   const bar=$('bar'), waiting=$('waiting'), roster=$('roster');
   bar.hidden=drawer!=='people'||!manage;
@@ -1452,18 +1578,21 @@ function render() {
       v.muted = v.autoplay = v.playsInline = true;
       v.setAttribute('webkit-playsinline','');
       if (screen) zoom(v);
-      box.append(el('span','','avatar'),v,el('small'));
+      box.append(el('span','','avatar'),v,el('small'),el('b'));
       $('grid').append(box);
       tiles.set(id,box);
     }
-    const [badge,v,label] = box.children;
+    const [badge,v,label,bot] = box.children;
+    bot.hidden=!(p.personal_agent_count>0);
+    bot.textContent=bot.hidden?'':'✦ '+p.personal_agent_count+' Agent';
+    bot.title=(p.personal_agents||[]).join(', ');
     avatar(badge,p.display_name);
     v.hidden = !track || track.muted;
-    v.classList.toggle('mirror',!screen && (id===self || !self) && !sim.checked && facing==='user');
+    toggle(v,'mirror',!screen && (id===self || !self) && !sim.checked && facing==='user');
     attach(v,track);
     const name=displayName(p);
     const role = t(roles[p.role] || roles.guest);
-    label.classList.toggle('muted',!!p.audio_muted);
+    toggle(label,'muted',!!p.audio_muted);
     label.replaceChildren(el('span',name+' · '+(screen?t('Screen|共享屏幕'):role)));
     if (p.hand_raised) label.append(statusIcon('hand','Raised|已举手'));
   }
@@ -1507,12 +1636,12 @@ function layout() {
     viewLabel();
   }
   const spot = (pinShare || !gallery) && tiles.size>1;
-  stage.classList.toggle('spot',spot);
+  toggle(stage,'spot',spot);
   // Keep media elements mounted across roster and speaking-level updates.
   for (const box of tiles.values()) {
     const active=spot && box===focus;
     const parent=active?hero:grid;
-    box.classList.toggle('focus',active);
+    toggle(box,'focus',active);
     box.style.transform='';
     if (!active) box.style.width='';
     if (box.parentNode!==parent) {
@@ -1521,14 +1650,14 @@ function layout() {
     }
   }
   if (spot) {
-    focus.style.width=Math.min(hero.clientWidth,hero.clientHeight*16/9)+'px';
+    focus.style.width=min(hero.clientWidth,hero.clientHeight*16/9)+'px';
     return;
   }
   const n=tiles.size;
   const cols=n<=1 || n===2 && grid.clientWidth<550?1:n<5?2:3;
-  const rows=Math.ceil(Math.min(n,9)/cols);
-  const w=Math.min((grid.clientWidth-10*(cols-1))/cols,(grid.clientHeight-10*(rows-1))*16/9/rows);
-  const width=Math.max(70,Math.floor(w));
+  const rows=Math.ceil(min(n,9)/cols);
+  const w=min((grid.clientWidth-10*(cols-1))/cols,(grid.clientHeight-10*(rows-1))*16/9/rows);
+  const width=max(70,floor(w));
   grid.style.gridTemplateColumns='repeat('+cols+','+width+'px)';
   const tail=n%cols;
   if (tail && grid.clientWidth>=width*cols+10*(cols-1)) {
@@ -1546,12 +1675,14 @@ function controls() {
   $('shield').title=t('Secure connection|安全连接');
   $('invite').title=t('Copy invitation|复制邀请');
   flipButtons();
-  icon($('mic'),'mic',local.audio?'Mute|静音':'Unmute|解除静音',!local.audio);
+  $('whisper').disabled=!self;
+  $('mic').disabled=privateMode;
+  icon($('mic'),'mic',local.audio?.enabled?'Mute|静音':'Unmute|解除静音',!local.audio?.enabled);
   icon($('cam'),'video',local.video?'Stop video|停止视频':'Start video|开启视频',!local.video);
   icon($('share'),'share',local.screen?'Stop share|停止共享':'Share|共享屏幕');
   icon($('hand'),'hand',raised?'Lower|手放下':'Raise|举手');
   viewLabel();
-  for (const [id,on] of Object.entries({share:!!local.screen,hand:raised,people:drawer==='people',chat:drawer==='chat'})) {
+  for (const [id,on] of Object.entries({whisper:privateMode,share:!!local.screen,hand:raised,people:drawer==='people',chat:drawer==='chat'})) {
     $(id).setAttribute('aria-pressed',on);
   }
 }
@@ -1590,7 +1721,7 @@ document.addEventListener('keydown',e=>{ if (e.key==='Escape' && drawer) openDra
 function chat(msg) {
   const list = historyBox;
   const line=el('p','',msg.sender_peer_id===self?'mine':'');
-  const time=new Date(msg.sent_at_ms??Date.now()).toTimeString().slice(0,5);
+  const time=new Date(msg.sent_at_ms??now()).toTimeString().slice(0,5);
   line.append(el('time',time),el('strong',msg.sender_name),'\n'+msg.text);
   list.append(line);
   if (list.childElementCount>300) list.firstChild.remove();
@@ -1626,12 +1757,12 @@ async function copy(text,label) {
   } catch { window.prompt(t('Copy|复制'),text); }
 }
 
-nickname.value = storage('name') || '';
+nickname.value = saved?.n || storage('name') || '';
 translate();
 // A link may carry a legacy ID. Let preview resolve it, validate hand-entered IDs locally.
 if (/^[1-9]\d{8}$/.test(code)) {
   lobby();
-  for (const k of kinds) if (!local[k]) getDevice(k);
+  if (!saved) for (const k of kinds) if (!local[k]) getDevice(k);
 } else {
   show('entry');
   codeInput.value = code;
