@@ -13,7 +13,10 @@ use axum::{
     },
     response::Response,
 };
-use hagency_meet_proto::{ClientSignalMsg as Client, MeetingStatus, ServerSignalMsg as Event};
+use hagency_meet_proto::{
+    sanitize_personal_agents, verify_session_ticket, verify_wait_ticket, ClientSignalMsg as Client,
+    MeetingStatus, ServerSignalMsg as Event,
+};
 use serde::Deserialize;
 use std::time::Duration;
 use tokio::{
@@ -154,6 +157,19 @@ impl Room {
                 self.set_recording(id, name, recording);
                 return Ok(());
             }
+            Client::UpdatePersonalAgents { agents } => {
+                let clean = sanitize_personal_agents(&agents);
+                if p.personal_agents == clean {
+                    return Ok(());
+                }
+                p.personal_agent_count = clean.len() as u8;
+                p.personal_agents = clean.clone();
+                Event::PeerAgentsUpdated {
+                    peer_id: p.peer_id.clone(),
+                    personal_agent_count: p.personal_agent_count,
+                    personal_agents: clean,
+                }
+            }
             Client::RaiseHand { raised } => {
                 p.hand_raised = raised;
                 peer.update()
@@ -191,7 +207,7 @@ impl Room {
 impl Hub {
     fn message(&mut self, cfg: &Config, code: &str, ticket: &str, msg: Client) -> Result<()> {
         match msg {
-            Client::HostControl { command } => self.control(code, ticket, command),
+            Client::HostControl { command } => self.control(cfg, code, ticket, command),
             Client::ClaimHost { host_passcode } => {
                 self.claim_host(cfg, code, ticket, &host_passcode)
             }
@@ -218,7 +234,12 @@ async fn serve(app: &App, socket: &mut WebSocket, ticket: Option<String>) -> Res
         session_ticket
     };
     let ticket = resolve_ticket(app.config.secret(), ticket)?;
-    let code = ticket.split_once('.').ok_or(ApiError::TICKET)?.0.to_owned();
+    let secret = app.config.secret().as_bytes();
+    let now = now_ms();
+    let code = verify_session_ticket(secret, &ticket, now)
+        .or_else(|_| verify_wait_ticket(secret, &ticket, now))
+        .map_err(|_| ApiError::TICKET)?
+        .meeting_code;
     let (room, key) = (code.clone(), ticket.clone());
     let conn = app
         .run(move |hub, cfg| {

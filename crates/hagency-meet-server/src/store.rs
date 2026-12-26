@@ -85,6 +85,12 @@ impl Store {
                 meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
                 identity TEXT NOT NULL, PRIMARY KEY(meeting_id,identity)
             );
+            CREATE TABLE IF NOT EXISTS admissions(
+                meeting_id TEXT NOT NULL REFERENCES meetings(id) ON DELETE CASCADE,
+                peer_id TEXT NOT NULL, identity TEXT NOT NULL, expires_ms INTEGER NOT NULL,
+                PRIMARY KEY(meeting_id,peer_id)
+            );
+            CREATE INDEX IF NOT EXISTS admissions_expiry ON admissions(expires_ms);
             PRAGMA foreign_keys=ON;
         ",
         )?;
@@ -274,6 +280,33 @@ impl Store {
         )?;
         Ok(())
     }
+    // Signed claims identify a meeting code, which can be reused. Bind the peer
+    // to the actual meeting instance and original ban identity, never the raw ticket.
+    pub fn admit(&self, id: &str, peer_id: &str, identity: &str, expires_ms: i64) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO admissions(meeting_id,peer_id,identity,expires_ms) VALUES(?,?,?,?)",
+            params![id, peer_id, identity, expires_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn admission(&self, id: &str, peer_id: &str, now: i64) -> Result<Option<String>> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT identity FROM admissions WHERE meeting_id=? AND peer_id=? AND expires_ms>?",
+                params![id, peer_id, now],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn prune_admissions(&self, now: i64) -> Result<()> {
+        self.0
+            .execute("DELETE FROM admissions WHERE expires_ms<=?", [now])?;
+        Ok(())
+    }
+
     pub fn ban(&self, id: &str, identity: &str) -> Result<()> {
         self.0.execute(
             "INSERT OR IGNORE INTO banned_identities VALUES(?,?)",
