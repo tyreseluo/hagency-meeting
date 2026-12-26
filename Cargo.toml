@@ -1,4 +1,5 @@
 [workspace]
+exclude = ["vendor/sctp-proto", "vendor/x509-cert", "vendor/combine"]
 resolver = "2"
 members = [
     "crates/hagency-meet-proto",
@@ -23,3 +24,8 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/tyreseluo/hagency-meet"
+
+[patch.crates-io]
+sctp-proto = { path = "vendor/sctp-proto" }
+x509-cert = { path = "vendor/x509-cert" }
+combine = { path = "vendor/combine" }

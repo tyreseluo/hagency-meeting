@@ -5,6 +5,8 @@ use crate::{
     media::{MediaBridge, VideoAccessUnit},
     rtp_h264::{packetize, Depacketizer},
 };
+// Pin str0m's transitive parser to the JIT-compatible source in Cargo.toml.
+use combine as _;
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -19,6 +21,14 @@ use str0m::{
     rtp::{RtpPacket, RtpWrite, Ssrc},
     Candidate, Event, Input, Output, Rtc,
 };
+
+pub(super) fn crypto_provider() -> Arc<str0m::crypto::CryptoProvider> {
+    #[cfg(not(target_env = "ohos"))]
+    let provider = str0m::crypto::from_feature_flags();
+    #[cfg(target_env = "ohos")]
+    let provider = rind_str0m::default_provider();
+    Arc::new(provider)
+}
 
 #[derive(Default)]
 struct AudioCodec {
@@ -136,7 +146,7 @@ impl Engine {
         opus: Option<OpusFactory>,
     ) -> Result<Self> {
         let mut config = Rtc::builder()
-            .set_crypto_provider(Arc::new(rind_str0m::default_provider()))
+            .set_crypto_provider(crypto_provider())
             .set_rtp_mode(true)
             .clear_codecs()
             .enable_opus(opus.is_some(), false)

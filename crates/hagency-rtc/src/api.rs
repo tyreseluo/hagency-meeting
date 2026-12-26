@@ -20,14 +20,16 @@ pub struct MeetingPreview {
 }
 
 pub(crate) fn tls() -> Result<rustls::ClientConfig, String> {
+    #[cfg(not(target_env = "ohos"))]
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    #[cfg(target_env = "ohos")]
+    let provider = rind_rustls::default_provider();
     let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    Ok(
-        rustls::ClientConfig::builder_with_provider(rind_rustls::default_provider().into())
-            .with_safe_default_protocol_versions()
-            .map_err(|e| e.to_string())?
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    )
+    Ok(rustls::ClientConfig::builder_with_provider(provider.into())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth())
 }
 
 #[derive(Clone)]

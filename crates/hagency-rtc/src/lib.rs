@@ -1,4 +1,4 @@
-//! Pure-Rust client WebRTC engine and 6-platform `PlatformMediaBackend` abstraction.
+//! Client WebRTC engine and 6-platform `PlatformMediaBackend` abstraction.
 #![forbid(unsafe_code)]
 
 use hagency_meet_proto::{JoinMeetingOutcome, MeetingInfo, ParticipantSummary};

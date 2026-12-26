@@ -15,6 +15,12 @@ Use `media::HardwareVideoCodec` for encoder and decoder hooks. Dispatch expensiv
 
 WebRTC uses bundled host candidates on the WebSocket route, UDP and active ICE-TCP. The SFU must advertise reachable addresses. Client-side TURN allocation and STUN server-reflexive gathering are not implemented. Each SSRC has its own reorder buffer and codec state. Audio uses 20 ms packets with 48 kHz Opus when supplied by the host, 16 kHz G.722 via nanoaudio-g722, or G.711. The audio callbacks, resampling, jitter buffer and built-in codecs use fixed storage after initialization. The network stack allocates RTP packets. Native Opus is required for streams sent exclusively as Opus.
 
+## Makepad JIT builds
+
+On OpenHarmony, TLS and WebRTC use the pure Rust rind providers. Other targets use AWS-LC through rustls and str0m, with native compilation enabled by Makepad's `--allow-c`. Both configurations use bundled WebPKI roots.
+
+The workspace patches SCTP and X.509 address imports to use `std::net` and pins the SDP parser to the patched `combine 4.6.7`. Cargo applies patches from the consuming workspace root. An application using this crate through Git should also patch `sctp-proto`, `x509-cert` and `combine` to the same Git revision. The desktop app currently locks `cpufeatures 0.3.0`. With `0.3.2`, the JIT's rustc shim could not produce the target-feature list for that crate's build script.
+
 ## Verification
 
 Run `CARGO_INCREMENTAL=0 cargo test -p hagency-rtc` from the workspace. Tests use local sockets, including a TCP-only ICE-lite endpoint, encrypted UDP loss recovery and a waiting-room WebSocket server. No camera, microphone or external meeting account is needed.

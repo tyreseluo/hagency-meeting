@@ -215,7 +215,7 @@ async fn ice_tcp_only_srtp() {
     let mut server = Rtc::builder()
         .set_ice_lite(true)
         .set_rtp_mode(true)
-        .set_crypto_provider(Arc::new(rind_str0m::default_provider()))
+        .set_crypto_provider(engine::crypto_provider())
         .clear_codecs()
         .enable_g722(true, false)
         .enable_h264(true)
