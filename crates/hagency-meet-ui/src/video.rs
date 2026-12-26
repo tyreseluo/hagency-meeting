@@ -8,45 +8,107 @@ script_mod! {
         width: Fill height: Fill flow: Overlay show_bg: true
         draw_bg +: {
             frame_tex: texture_2d(float)
-            aspect: instance(0.0)
+            corner: instance(14.0) aspect: instance(0.0)
+            is_share: instance(0.0)
             level: instance(0.0)
             zoom: instance(1.0)
             pan: instance(vec2(0.0,0.0))
             pixel: fn() {
                 let s = self.rect_size
                 let sdf = Sdf2d.viewport(self.pos * s)
-                let background = #x22374A.mix(#x122133,self.pos.y)
+                let background = #x152033.mix(#x0F172A,self.pos.y)
                 let mut ink = background
                 if self.aspect > 0.0 {
                     let ratio = s.x / max(s.y,1.) / self.aspect
-                    let fit = vec2(max(1.,ratio),max(1.,1./ratio))
+                    let mut fit = vec2(min(1.,ratio),min(1.,1./ratio))
+                    if self.is_share > 0.5 {
+                        ink = #x070B14
+                        fit = vec2(max(1.,ratio),max(1.,1./ratio))
+                    }
                     let uv = (self.pos - 0.5 - self.pan) * fit / self.zoom + 0.5
                     if uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0 {
                         ink = self.frame_tex.sample(uv)
                     }
                 }
-                sdf.box(1.5,1.5,s.x-3.,s.y-3.,12.)
+                let glow = smoothstep(0.0,0.05,self.level)
+                sdf.box(1.5,1.5,s.x-3.,s.y-3.,self.corner)
                 sdf.fill_keep(ink)
-                sdf.stroke(#x364c60.mix(#x34d399, min(1., self.level * 4.0)),1.0 + 2.0 * self.level)
+                sdf.stroke(#x26354D.mix(#x10B981,glow),1.5+glow)
+                sdf.box(4.,4.,s.x-8.,s.y-8.,self.corner-2.5)
+                sdf.stroke(vec4(0.06,0.73,0.51,glow*0.14),3.)
                 return sdf.result
             }
         }
         avatar := View {
             width: Fill height: Fill align: Center
-            RoundedView {
-                width: 48 height: 48 align: Center
-                draw_bg +: {color: #x0F766E border_radius: 24}
-                initial := Label {text: "我" draw_text +: {color: #fff text_style: theme.font_bold{font_size: 17}}}
+            medallion := View {
+                width: 68 height: 68 align: Center show_bg: true
+                draw_bg +: {
+                    hue_idx: instance(0.)
+                    pixel: fn(){
+                        let g = Sdf2d.viewport(self.pos*self.rect_size)
+                        let mut hue = #x0D9488
+                        if self.hue_idx > 4.5 {hue = #x059669}
+                        else if self.hue_idx > 3.5 {hue = #xE11D48}
+                        else if self.hue_idx > 2.5 {hue = #xD97706}
+                        else if self.hue_idx > 1.5 {hue = #x4F46E5}
+                        else if self.hue_idx > 0.5 {hue = #x2563EB}
+                        let r = self.rect_size.x*0.5
+                        g.circle(r,r,r) g.fill(hue)
+                        return g.result
+                    }
+                }
+                initial := Label {padding: 0 text: "我" draw_text +: {color: #fff text_style: theme.font_bold{font_size: 22}}}
             }
         }
         caption := View{
-            width: Fill height: Fill align: Align{y: 1.0} padding: 6
-            RoundedView {
-                width: Fit height: Fit padding: Inset{left: 6 right: 6 top: 4 bottom: 4}
-                draw_bg +: {color: #x07111fc9 border_radius: 6}
-                name := Label{max_lines: 1 text_overflow: TextOverflow.Ellipsis text: "我" draw_text +: {color: #fff text_style +: {font_size: 9}}}
+            width: Fill height: Fill align: Align{y: 1.0} padding: 9
+            identity := RoundedView {
+                width: Fit height: Fit padding: Inset{left: 10 right: 10 top: 5 bottom: 5}
+                spacing: 6 align: Align{y: 0.5}
+                draw_bg +: {color: #x090E1AD9 border_radius: 8}
+                mic_dot := View{
+                    width: 8 height: 8 show_bg: true
+                    draw_bg +: {
+                        muted: instance(0.)
+                        pixel: fn(){
+                            let g = Sdf2d.viewport(self.pos*self.rect_size)
+                            g.circle(4.,4.,4.) g.fill(#x10B981.mix(#xEF4444,self.muted))
+                            return g.result
+                        }
+                    }
+                }
+                monitor := View{width: 17 height: 16 visible: false show_bg: true
+                    draw_bg +: {
+                        pixel: fn(){
+                            let g = Sdf2d.viewport(self.pos * self.rect_size)
+                            g.box(1.,1.,15.,10.,2.) g.stroke(#x5EEAD4,1.5)
+                            g.move_to(5.,14.) g.line_to(12.,14.) g.stroke(#x5EEAD4,1.5)
+                            return g.result
+                        }
+                    }
+                }
+                name := Label{padding: 0 max_lines: 1 flow: Right text_overflow: TextOverflow.Ellipsis text: "我" draw_text +: {color: #fff text_style +: {font_size: 11}}}
             }
         }
+    }
+}
+
+pub(crate) fn hue_index(name: &str) -> f32 {
+    (name.bytes().fold(0u32, |hash, b| {
+        hash.wrapping_mul(16_777_619).wrapping_add(u32::from(b))
+    }) % 6) as f32
+}
+
+pub(crate) fn set_identity(cx: &Cx, v: &View, name: &str, muted: bool) {
+    if let Some(mut avatar) = v.view(cx, ids!(medallion)).borrow_mut() {
+        avatar
+            .draw_bg
+            .set_dyn_instance(cx, id!(hue_idx), &[hue_index(name)]);
+    }
+    if let Some(mut dot) = v.view(cx, ids!(mic_dot)).borrow_mut() {
+        dot.draw_bg
+            .set_dyn_instance(cx, id!(muted), &[if muted { 1. } else { 0. }]);
     }
 }
 
@@ -219,6 +281,10 @@ pub(crate) fn tile(
         .map_or(0., |p| p.speaking_level.clamp(0., 1.));
     let size = v.area().rect(cx).size;
     v.draw_bg.set_dyn_instance(cx, id!(aspect), &[aspect]);
+    v.draw_bg
+        .set_dyn_instance(cx, id!(is_share), &[if share { 1. } else { 0. }]);
+    v.widget(cx, ids!(monitor)).set_visible(cx, share);
+    v.widget(cx, ids!(mic_dot)).set_visible(cx, !share);
     v.draw_bg.set_dyn_instance(cx, id!(level), &[level]);
     v.draw_bg
         .set_dyn_instance(cx, id!(zoom), &[zoom.scale as f32]);
@@ -238,13 +304,16 @@ pub(crate) fn tile(
             ParticipantRole::Guest => " · 访客",
             ParticipantRole::Member => "",
         };
-        let mic = if p.audio_muted { "静音 · " } else { "" };
-        let kind = if share { "共享 · " } else { "" };
+        set_identity(cx, &v, &p.display_name, p.audio_muted);
+        let caption = if share {
+            format!("{} 正在共享屏幕 · 滚轮/双指缩放", p.display_name)
+        } else {
+            format!("{}{role}", p.display_name)
+        };
         v.widget(cx, ids!(initial)).set_text(
             cx,
             &p.display_name.chars().next().unwrap_or('?').to_string(),
         );
-        v.widget(cx, ids!(name))
-            .set_text(cx, &format!("{kind}{mic}{}{role}", p.display_name));
+        v.widget(cx, ids!(name)).set_text(cx, &caption);
     }
 }

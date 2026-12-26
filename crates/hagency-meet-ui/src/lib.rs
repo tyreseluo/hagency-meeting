@@ -13,6 +13,7 @@ mod hub;
 mod lobby;
 mod pip;
 mod stage;
+mod stage_style;
 mod timeline;
 mod video;
 
@@ -28,6 +29,14 @@ pub enum DeviceKind {
     Microphone,
     Speaker,
     Camera,
+}
+
+/// An opaque, host-provided capture target. The UI never opens a device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScreenShareSource {
+    pub id: String,
+    pub title: String,
+    pub is_display: bool,
 }
 
 /// Actions emitted by `hagency-meet-ui` widgets for host app coordination.
@@ -73,6 +82,9 @@ pub enum MeetUiAction {
     SetMicrophone(bool),
     SetCamera(bool),
     SetScreenSharing(bool),
+    StartScreenShareWithSource {
+        source_id: String,
+    },
     SetAudioRoute(AudioOutputRoute),
     FlipCamera,
     HostControl(HostControlCommand),
@@ -89,6 +101,7 @@ pub fn script_mod(vm: &mut ScriptVm) {
     board::script_mod(vm);
     hub::script_mod(vm);
     lobby::script_mod(vm);
+    stage_style::script_mod(vm);
     stage::script_mod(vm);
     pip::script_mod(vm);
     timeline::script_mod(vm);

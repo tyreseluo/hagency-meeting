@@ -10,4 +10,18 @@ The host forwards Makepad events, including `Event::Actions`, to the widget tree
 - **MeetingMiniPipView** fills a desktop mini-window. On mobile, mount it in a parent-sized overlay above the application. The visible card snaps inside the safe area. Override the platform default with `set_overlay`. Supply the active participant with `set_speaker`, then their camera frames via `set_frame`. Window lifetime and minimize/restore transitions belong to the host.
 - **TimelineMeetingCard** binds `org.hagency.meeting.invite` through `set_invite`. Apply subsequent `org.hagency.meeting.state` content through `set_state`. A false return means the meeting code did not match.
 
+## Pre-join fields
+
+Use the lobby's own `heading`, `display_name`, `passcode_group` and `passcode` widgets. Initialize the preview with `set_display_name` and the meeting badge with `set_meeting_code`. An empty code hides the badge. Read both input values from the lobby when handling `Join`.
+
+## Screen sharing
+
+Call `MeetingStageView::set_screen_share_sources` with stable, unique source IDs. Refresh the list when a window or display disappears. A removed selection must be picked again.
+
+- With no sources, the stage requests the platform default via `SetScreenSharing(true)`.
+- With one source, the stage sends `StartScreenShareWithSource { source_id }` immediately. With several sources, it sends the same single action after confirmation in the picker.
+- Both stop buttons send `SetScreenSharing(false)`.
+
+The stage updates optimistically. Start or stop capture in the host, then pass the actual device and sharing state to `set_media`, including after permission denial or an external stop.
+
 Run `CARGO_INCREMENTAL=0 cargo test -p hagency-meet-ui` for headless script, draw, texture and interaction checks. Native media devices and operating system windows require host integration tests.
