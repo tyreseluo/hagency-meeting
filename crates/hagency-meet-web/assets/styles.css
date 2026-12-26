@@ -3,7 +3,7 @@
 [hidden],#toast:empty,#error:empty,#deviceInfo:empty,#state:empty{display:none!important}
 body{overflow-wrap:anywhere;margin:0;background:#101722;color:#edf2fa;font:15px/1.5 system-ui;min-height:100vh;min-height:100dvh;display:flex;flex-direction:column;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
 main{flex:1;display:grid;place-items:center;padding:24px;grid-template-columns:minmax(0,1fr)}
-button,a,label,header,nav,#sharing,#clock,#state,#brand,#info,#pills,#list p,#waiting div,#bar,.actions,.icons,aside>div:first-child,#compose,.tile small{display:flex;align-items:center;gap:8px}
+button,a,label,header,nav,#sharing,#clock,#state,#brand,#info,#pills,#list p,#waiting div,#claimHostBox,.icons,aside>div:first-child,#compose,.tile small{display:flex;align-items:center;gap:8px}
 button,a{justify-content:center;cursor:pointer;touch-action:manipulation;min-height:48px;text-decoration:none}
 a{color:var(--mint)}
 svg,i{flex:none;display:block}
@@ -110,12 +110,18 @@ aside p{padding:10px;background:var(--row);color:inherit;white-space:pre-wrap;bo
 #list .share,em{color:var(--mint);font-style:normal}
 #list p:not(.speaking) em,#close span,#compose span,#switch span,#flip span{display:none}
 .speaking .avatar{outline:2px solid var(--green)}
-#bar,#waiting div{justify-content:space-between;gap:4px}
+#waiting div{justify-content:space-between;gap:4px}
 #list button,#bar button{font-size:12px;padding:4px 6px}
 #bar button{flex:auto}
 #waiting div{margin-bottom:6px}
 aside p button{background:var(--card)}
-.actions{width:100%;justify-content:end}
+.actions,#bar{display:grid;grid-template-columns:1fr 1fr;gap:4px;width:100%}
+#list>button,#claimHostBox{width:100%;margin-bottom:6px}
+#secret,#claimHostSubmit{color:white}
+#hostPin{padding:0 8px}
+#list strong{margin-left:6px}
+.actions button:last-child{color:var(--red)}
+.actions button:nth-child(3):last-child{grid-column:span 2}
 #exit button{width:100%;margin-bottom:8px}
 #messages strong,#waiting button:first-of-type{color:var(--mint)}
 #messages time{float:right;font-size:12px}
