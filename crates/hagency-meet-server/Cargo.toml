@@ -32,5 +32,6 @@ tempfile = "3"
 tokio-tungstenite = "0.29"
 
 [features]
-# Requires the Wave 1 hagency-meet-sfu engine. Without it the server bridges two peers.
+default = ["sfu"]
+# Multi-party pure-Rust str0m SFU engine (enabled by default). Without it the server bridges two peers.
 sfu = []
