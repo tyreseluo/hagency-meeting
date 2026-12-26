@@ -3,11 +3,18 @@ name = "hagency-meet-sfu"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Pure-Rust str0m Sans-I/O WebRTC SFU engine, Single-Port UDP Mux, ICE-TCP, and built-in STUN/TURN for Hagency Meet"
 
 [dependencies]
 hagency-meet-proto = { path = "../hagency-meet-proto" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
 tracing = "0.1"
+str0m = { version = "0.26", default-features = false }
+rind-str0m = "0.26"
+turn-server-proto = "0.8"
+base64 = "0.22"
+hmac = "0.12"
+sha1 = "0.10"
+rand = "0.9"
+socket2 = "0.6"
