@@ -2,7 +2,8 @@
 //! after authenticating a WebSocket. Forward the returned messages to that
 //! socket **in order**, and pass inbound SDP, ICE and subscription messages to
 //! [SfuEngine::handle_signal]. Call [SfuEngine::leave] on disconnect or kick.
-//! Peer IDs must be unique across meetings. Dropping all engine/room handles
+//! Each new downstream track has its own offer. Answer each offer before
+//! initiating another negotiation. Peer IDs must be unique across meetings. Dropping all engine/room handles
 //! closes the listeners.
 //!
 //! Audio and camera tracks share an MSID equal to the publisher ID. Screen
@@ -13,17 +14,23 @@
 //!
 //! The embedded TURN service relays UDP only to advertised SFU mux addresses.
 //! Advertise a reachable public address as well as LAN/VPN candidates when
-//! serving internet guests. Use a distinct long random secret for production.
+//! serving internet guests. FluxRTC requires at least 16 bytes for the TURN
+//! secret. Use a distinct long random secret for production.
 //! Configure the signaling service to refresh credentials before their expiry.
 #![forbid(unsafe_code)]
 
 mod media;
 mod mux;
+mod sdp;
 mod turn;
 
+pub use fluxrtc_core;
+pub use fluxrtc_proto;
+pub use fluxrtc_transport;
+
+pub use fluxrtc_transport::str0m::format::Codec;
 use hagency_meet_proto::{ClientSignalMsg, MediaTrackKind, ServerSignalMsg, VideoQualityLayer};
 use std::{io, net::IpAddr, sync::Arc};
-pub use str0m::format::Codec;
 use tokio::sync::{broadcast, mpsc, oneshot};
 pub use turn::generate_turn_credentials;
 
