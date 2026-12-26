@@ -167,6 +167,7 @@ fn peer(i: usize) -> ParticipantSummary {
             ParticipantRole::Guest
         },
         audio_muted: false,
+        unmute_blocked: false,
         video_muted: false,
         screen_sharing: false,
         hand_raised: false,
@@ -358,6 +359,7 @@ fn timeline_state_is_scoped_and_ended_cards_cannot_join() {
             scheduled_start_ts: Some(42),
             scheduled_end_ts: None,
             has_passcode: true,
+            passcode: Some("916623".into()),
             pwd_token: Some("signed".into()),
             join_url: String::new(),
             body: String::new(),
@@ -377,6 +379,9 @@ fn timeline_state_is_scoped_and_ended_cards_cannot_join() {
             assert!(!card.set_state(&mut s.cx, &state));
         }
         s.draw(390., 844.);
+        assert!(s.root.widget(&s.cx, ids!(host)).is_empty());
+        assert!(s.root.widget(&s.cx, ids!(passcode_row)).visible());
+        assert_eq!(s.root.widget(&s.cx, ids!(passcode_value)).text(), "916623");
         assert_eq!(s.root.widget(&s.cx, ids!(status)).text(), "待开始");
         s.root
             .borrow_mut::<TimelineMeetingCard>()
@@ -405,8 +410,44 @@ fn timeline_state_is_scoped_and_ended_cards_cannot_join() {
             "进行中 · 12 人在会"
         );
         assert!(
-            matches!(emitted(&s.click(id!(join))),Some(MeetUiAction::OpenPreJoin{pwd_token:Some(t),..}) if t=="signed")
+            matches!(emitted(&s.click(id!(join))),Some(MeetUiAction::JoinFromTimelineCard{meeting_code,passcode:Some(pin),pwd_token:Some(t)}) if t=="signed" && pin=="916623" && meeting_code==code.digits())
         );
+        let mut legacy = invite.clone();
+        legacy.meeting_id = "legacy".into();
+        legacy.passcode = None;
+        legacy.pwd_token = None;
+        s.root
+            .borrow_mut::<TimelineMeetingCard>()
+            .unwrap()
+            .set_invite(&mut s.cx, &legacy);
+        assert!(!s.root.widget(&s.cx, ids!(passcode_row)).visible());
+        assert_eq!(s.root.widget(&s.cx, ids!(passcode_value)).text(), "");
+        assert!(matches!(
+            emitted(&s.click(id!(join))),
+            Some(MeetUiAction::JoinFromTimelineCard {
+                passcode: None,
+                pwd_token: None,
+                ..
+            })
+        ));
+        s.root
+            .borrow_mut::<TimelineMeetingCard>()
+            .unwrap()
+            .set_known_passcode(&mut s.cx, Some("916623"));
+        assert!(s.root.widget(&s.cx, ids!(passcode_row)).visible());
+        assert_eq!(s.root.widget(&s.cx, ids!(passcode_value)).text(), "916623");
+        assert!(
+            matches!(emitted(&s.click(id!(join))),Some(MeetUiAction::JoinFromTimelineCard{passcode:Some(pin),pwd_token:None,..}) if pin=="916623")
+        );
+        s.root
+            .borrow_mut::<TimelineMeetingCard>()
+            .unwrap()
+            .set_known_passcode(&mut s.cx, Some(""));
+        assert!(!s.root.widget(&s.cx, ids!(passcode_row)).visible());
+        s.root
+            .borrow_mut::<TimelineMeetingCard>()
+            .unwrap()
+            .set_invite(&mut s.cx, &invite);
         state.status = MeetingStatus::Ended;
         s.root
             .borrow_mut::<TimelineMeetingCard>()
@@ -509,10 +550,24 @@ fn schedule_default_direct_and_waiting_room_opt_in() {
             s.root
                 .widget(&s.cx, ids!(schedule_pass))
                 .set_text(&mut s.cx, "012345");
+            if waiting {
+                // Numeric input filters non-ASCII digits before form validation.
+                s.enter_text(id!(host_passcode), "１２３４５６");
+                assert_eq!(s.root.widget(&s.cx, ids!(host_passcode)).text(), "");
+                for invalid in ["12345", "1234567", "12345a"] {
+                    s.enter_text(id!(host_passcode), invalid);
+                    assert!(emitted(&s.click(id!(submit))).is_none());
+                    assert_eq!(
+                        s.root.widget(&s.cx, ids!(error_note)).text(),
+                        "主持人密码需为 6 位数字"
+                    );
+                }
+                s.enter_text(id!(host_passcode), "004357");
+            }
             let event = s.click(id!(submit));
             assert!(
-                matches!(emitted(&event),Some(MeetUiAction::Schedule{policy:p,duration_minutes:60,passcode,matrix_room_id,..})
-                        if *p==policy && passcode=="012345" && matrix_room_id.as_deref()==waiting.then_some("!meeting:example.org")),
+                matches!(emitted(&event),Some(MeetUiAction::Schedule{policy:p,duration_minutes:60,passcode,host_passcode,matrix_room_id,..})
+                        if host_passcode.as_deref()==waiting.then_some("004357") && *p==policy && passcode=="012345" && matrix_room_id.as_deref()==waiting.then_some("!meeting:example.org")),
                 "{event:?}"
             );
         }
@@ -606,6 +661,8 @@ fn meeting(status: MeetingStatus, prefix: &str) -> MeetingInfo {
         locked: false,
         guest_screen_share_allowed: false,
         has_passcode: true,
+        has_host_passcode: false,
+        host_passcode: None,
         passcode: None,
         pwd_token: None,
         join_url: format!("https://meet.hagency.org/j/{}", code.digits()),
@@ -1155,11 +1212,11 @@ impl Scene {
         self.draw(1120., 720.);
     }
 
-    fn first_member_action(&mut self) -> ActionsBuf {
+    fn member_action(&mut self, button: LiveId) -> ActionsBuf {
         let uid = self
             .root
             .widget(&self.cx, ids!(people))
-            .button(&self.cx, ids!(first))
+            .button(&self.cx, &[button])
             .widget_uid();
         let actions = self.cx.capture_actions(|cx| {
             cx.widget_action(uid, ButtonAction::Clicked(KeyModifiers::default()))
@@ -1237,9 +1294,9 @@ fn member_search_controls_and_live_roster_changes() {
             "正在共享屏幕"
         );
         assert!(s.root.widget(&s.cx, ids!(people.hand_signal)).visible());
-        assert_eq!(s.root.widget(&s.cx, ids!(people.first)).text(), "请求开麦");
+        assert_eq!(s.root.widget(&s.cx, ids!(people.first)).text(), "邀请开麦");
         assert!(
-            matches!(emitted(&s.first_member_action()),Some(MeetUiAction::HostControl(HostControlCommand::RequestUnmute{peer_id})) if peer_id=="1")
+            matches!(emitted(&s.member_action(id!(first))),Some(MeetUiAction::HostControl(HostControlCommand::RequestUnmute{peer_id})) if peer_id=="1")
         );
         let drawer = s.rect(id!(drawer));
         for id in [
@@ -1271,7 +1328,7 @@ fn member_search_controls_and_live_roster_changes() {
         s.draw(1120., 720.);
         assert_eq!(s.root.widget(&s.cx, ids!(people.activity)).text(), "发言中");
         assert!(
-            matches!(emitted(&s.first_member_action()),Some(MeetUiAction::HostControl(HostControlCommand::MutePeer{peer_id})) if peer_id=="1")
+            matches!(emitted(&s.member_action(id!(first))),Some(MeetUiAction::HostControl(HostControlCommand::MutePeer{peer_id})) if peer_id=="1")
         );
         s.search_members("主持人");
         assert_eq!(
@@ -1279,7 +1336,7 @@ fn member_search_controls_and_live_roster_changes() {
             "Guest 0（我）"
         );
         assert!(!s.root.widget(&s.cx, ids!(people.member_actions)).visible());
-        assert!(emitted(&s.first_member_action()).is_none());
+        assert!(emitted(&s.member_action(id!(first))).is_none());
         s.search_members("nobody");
         assert!(s.root.widget(&s.cx, ids!(no_matches)).visible());
         assert_eq!(
@@ -1740,5 +1797,267 @@ fn pip_hover_icons_stop_share_and_takeover() {
         assert!(
             matches!(emitted(&s.click(id!(approve))),Some(MeetUiAction::RespondScreenShareTakeover{request_id,approved:true}) if request_id=="abc")
         );
+    });
+}
+
+impl Scene {
+    fn off_state(&mut self, id: LiveId) -> f32 {
+        let mut state = [-1.];
+        self.root
+            .button(&self.cx, &[id])
+            .borrow()
+            .unwrap()
+            .draw_bg
+            .get_instance(&mut self.cx, id!(off_state), &mut state);
+        state[0]
+    }
+}
+
+#[test]
+fn preview_tools_toggle_devices_clear_old_video_and_yield_to_menu() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* PreJoinLobbyView{}}));
+        {
+            let mut lobby = s.root.borrow_mut::<PreJoinLobbyView>().unwrap();
+            lobby.set_devices_enabled(&mut s.cx, false, true);
+            lobby.set_frame(&mut s.cx, &frame()).unwrap();
+            lobby.set_device_label(&mut s.cx, DeviceKind::Microphone, "MacBook Pro Microphone");
+        }
+        s.draw(1120., 720.);
+        assert_eq!(s.off_state(id!(preview_mic)), 1.);
+        assert_eq!(s.off_state(id!(preview_cam)), 0.);
+        assert!(!s.root.widget(&s.cx, ids!(avatar)).visible());
+        for id in [id!(preview_mic), id!(preview_cam)] {
+            let r = s.rect(id);
+            assert_eq!(r.size, dvec2(36., 36.));
+            assert!(s.rect(id!(preview)).contains(r.pos + r.size));
+            let result = s.pointer_click(r.center());
+            if id == id!(preview_mic) {
+                assert!(matches!(
+                    emitted(&result),
+                    Some(MeetUiAction::SetMicrophone(true))
+                ));
+                assert!(s.root.check_box(&s.cx, ids!(audio_on)).active(&s.cx));
+                assert_eq!(s.off_state(id), 0.);
+            } else {
+                assert!(matches!(
+                    emitted(&result),
+                    Some(MeetUiAction::SetCamera(false))
+                ));
+                assert!(!s.root.check_box(&s.cx, ids!(video_on)).active(&s.cx));
+                assert_eq!(s.off_state(id), 1.);
+            }
+        }
+        assert!(matches!(
+            emitted(&s.click(id!(preview_cam))),
+            Some(MeetUiAction::SetCamera(true))
+        ));
+        s.draw(375., 812.);
+        assert!(s.root.widget(&s.cx, ids!(avatar)).visible());
+        let point = s.rect(id!(audio_on)).center();
+        assert!(matches!(
+            emitted(&s.pointer_click(point)),
+            Some(MeetUiAction::SetMicrophone(false))
+        ));
+        assert_eq!(s.off_state(id!(preview_mic)), 1.);
+        s.click(id!(camera));
+        s.draw(375., 812.);
+        assert!(!s.root.widget(&s.cx, ids!(preview_controls)).visible());
+        assert!(emitted(&s.click(id!(preview_mic))).is_none());
+        s.click(id!(close_devices));
+        assert!(s.root.widget(&s.cx, ids!(preview_controls)).visible());
+    });
+}
+
+#[test]
+fn moderation_uses_live_permission_and_target_role() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingStageView{}}));
+        let mut target = peer(1);
+        target.audio_muted = true;
+        {
+            let mut stage = s.root.borrow_mut::<MeetingStageView>().unwrap();
+            stage.set_local_peer(&mut s.cx, "0");
+            stage.set_participants(&mut s.cx, vec![peer(0), target.clone()]);
+            stage.set_local_role(&mut s.cx, ParticipantRole::Host);
+        }
+        s.click(id!(members));
+        s.search_members("Guest 1");
+        assert!(matches!(
+            emitted(&s.click(id!(forbid_all_mic))),
+            Some(MeetUiAction::HostControl(HostControlCommand::MuteAll {
+                allow_self_unmute: false
+            }))
+        ));
+        assert!(matches!(
+            emitted(&s.click(id!(mute_all))),
+            Some(MeetUiAction::HostControl(HostControlCommand::MuteAll {
+                allow_self_unmute: true
+            }))
+        ));
+        assert_eq!(s.root.widget(&s.cx, ids!(forbid_mic)).text(), "禁麦");
+        assert!(
+            matches!(emitted(&s.member_action(id!(forbid_mic))),Some(MeetUiAction::HostControl(HostControlCommand::SetPeerUnmuteAllowed{peer_id,allow_self_unmute:false})) if peer_id=="1")
+        );
+        target.unmute_blocked = true;
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_participants(&mut s.cx, vec![peer(0), target.clone()]);
+        assert_eq!(s.root.widget(&s.cx, ids!(activity)).text(), "已禁麦");
+        assert_eq!(s.root.widget(&s.cx, ids!(forbid_mic)).text(), "解除禁麦");
+        assert!(
+            matches!(emitted(&s.member_action(id!(forbid_mic))),Some(MeetUiAction::HostControl(HostControlCommand::SetPeerUnmuteAllowed{peer_id,allow_self_unmute:true})) if peer_id=="1")
+        );
+        assert!(
+            matches!(emitted(&s.member_action(id!(cohost_btn))),Some(MeetUiAction::HostControl(HostControlCommand::SetCoHost{peer_id,is_cohost:true})) if peer_id=="1")
+        );
+        target.role = ParticipantRole::CoHost;
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_participants(&mut s.cx, vec![peer(0), target.clone()]);
+        s.draw(1120., 720.);
+        assert_eq!(s.root.widget(&s.cx, ids!(cohost_btn)).text(), "取消联席");
+        assert!(
+            matches!(emitted(&s.member_action(id!(cohost_btn))),Some(MeetUiAction::HostControl(HostControlCommand::SetCoHost{peer_id,is_cohost:false})) if peer_id=="1")
+        );
+        for (width, height) in [(1120., 720.), (375., 812.), (320., 700.)] {
+            s.draw(width, height);
+            let drawer = s.rect(id!(drawer));
+            for id in [
+                id!(first),
+                id!(forbid_mic),
+                id!(cohost_btn),
+                id!(second),
+                id!(forbid_all_mic),
+                id!(lock),
+                id!(guest_share),
+            ] {
+                let r = s.rect(id);
+                assert!(
+                    r.size.x > 0. && drawer.contains(r.pos) && drawer.contains(r.pos + r.size),
+                    "{width} {id} {r:?} {drawer:?}"
+                );
+            }
+        }
+        {
+            let mut stage = s.root.borrow_mut::<MeetingStageView>().unwrap();
+            stage.set_local_role(&mut s.cx, ParticipantRole::CoHost);
+            stage.set_host(&mut s.cx, true);
+        }
+        assert!(s.root.widget(&s.cx, ids!(host_controls)).visible());
+        assert!(s.root.widget(&s.cx, ids!(claim_host_open)).visible());
+        assert!(!s.root.widget(&s.cx, ids!(member_actions)).visible());
+        assert!(emitted(&s.member_action(id!(forbid_mic))).is_none());
+        target.role = ParticipantRole::Member;
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_participants(&mut s.cx, vec![peer(0), target]);
+        assert!(s.root.widget(&s.cx, ids!(member_actions)).visible());
+        assert!(!s.root.widget(&s.cx, ids!(cohost_btn)).visible());
+        assert!(emitted(&s.member_action(id!(cohost_btn))).is_none());
+        assert!(
+            matches!(emitted(&s.member_action(id!(second))),Some(MeetUiAction::HostControl(HostControlCommand::KickPeer{peer_id,ban_rejoin:false})) if peer_id=="1")
+        );
+        assert!(matches!(
+            emitted(&s.click(id!(leave))),
+            Some(MeetUiAction::LeaveOrEndMeeting { end_for_all: false })
+        ));
+    });
+}
+
+#[test]
+fn hard_mute_claim_host_and_secret_visibility_follow_role() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingStageView{}}));
+        let mut info = meeting(MeetingStatus::Live, "12345678");
+        info.has_host_passcode = true;
+        info.host_passcode = Some("991100".into());
+        {
+            let mut stage = s.root.borrow_mut::<MeetingStageView>().unwrap();
+            stage.set_meeting(&mut s.cx, info);
+            stage.set_local_role(&mut s.cx, ParticipantRole::Guest);
+            stage.set_self_unmute_blocked(&mut s.cx, true);
+        }
+        s.draw(1120., 720.);
+        for _ in 0..2 {
+            assert!(matches!(
+                emitted(&s.click(id!(mute))),
+                Some(MeetUiAction::SetMicrophone(true))
+            ));
+            assert_eq!(s.root.widget(&s.cx, ids!(mute)).text(), "解除静音");
+            assert_eq!(s.off_state(id!(mute)), 1.);
+            assert_eq!(
+                s.root.widget(&s.cx, ids!(toast_text)).text(),
+                "主持人已禁止您自行开麦"
+            );
+        }
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_self_unmute_blocked(&mut s.cx, false);
+        s.click(id!(mute));
+        assert_eq!(s.off_state(id!(mute)), 0.);
+        s.click(id!(members));
+        s.draw(375., 812.);
+        assert!(!s.root.widget(&s.cx, ids!(host_pin_bar)).visible());
+        assert_eq!(s.root.widget(&s.cx, ids!(host_pin)).text(), "");
+        s.click(id!(claim_host_open));
+        s.enter_text(id!(claim_host_input), "1234");
+        assert!(emitted(&s.click(id!(claim_host_submit))).is_none());
+        assert_eq!(
+            s.root.widget(&s.cx, ids!(toast_text)).text(),
+            "请输入 6 位数字主持人密码。"
+        );
+        s.click(id!(claim_host_cancel));
+        assert_eq!(s.root.widget(&s.cx, ids!(claim_host_input)).text(), "");
+        s.click(id!(claim_host_open));
+        s.enter_text(id!(claim_host_input), " 004357 ");
+        s.draw(375., 812.);
+        assert!(
+            matches!(emitted(&s.click(id!(claim_host_submit))),Some(MeetUiAction::ClaimHost{host_passcode}) if host_passcode=="004357")
+        );
+        assert_eq!(s.root.widget(&s.cx, ids!(claim_host_input)).text(), "");
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_local_role(&mut s.cx, ParticipantRole::Host);
+        assert_eq!(
+            s.root.widget(&s.cx, ids!(host_pin)).text(),
+            "主持人密码：991100"
+        );
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_host_passcode(&mut s.cx, Some("886699"));
+        s.draw(1120., 720.);
+        assert!(s.root.widget(&s.cx, ids!(host_pin_bar)).visible());
+        assert_eq!(
+            s.root.widget(&s.cx, ids!(host_pin)).text(),
+            "主持人密码：886699"
+        );
+        assert!(!s.root.widget(&s.cx, ids!(claim_host_box)).visible());
+        assert!(!s.root.widget(&s.cx, ids!(claim_host_open)).visible());
+        s.click(id!(copy_host_pin));
+        assert_eq!(
+            s.root.widget(&s.cx, ids!(toast_text)).text(),
+            "主持人密码已复制到剪贴板。"
+        );
+        assert!(
+            matches!(emitted(&s.click(id!(invite))),Some(MeetUiAction::ShareInviteToMatrixRoom{meeting}) if meeting.host_passcode.is_none())
+        );
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_host(&mut s.cx, false);
+        assert!(!s.root.widget(&s.cx, ids!(host_pin_bar)).visible());
+        assert_eq!(s.root.widget(&s.cx, ids!(host_pin)).text(), "");
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_host(&mut s.cx, true);
+        assert!(!s.root.widget(&s.cx, ids!(host_pin_bar)).visible());
     });
 }

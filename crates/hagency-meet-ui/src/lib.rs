@@ -66,6 +66,14 @@ pub enum MeetUiAction {
         approved: bool,
     },
     ToggleRecording,
+    JoinFromTimelineCard {
+        meeting_code: String,
+        passcode: Option<String>,
+        pwd_token: Option<String>,
+    },
+    ClaimHost {
+        host_passcode: String,
+    },
     OpenPreJoin {
         meeting_code: Option<String>,
         passcode: Option<String>,
@@ -92,6 +100,7 @@ pub enum MeetUiAction {
         start_ms: i64,
         duration_minutes: u32,
         passcode: String,
+        host_passcode: Option<String>,
         policy: GuestJoinPolicy,
         share_to_matrix: bool,
         /// If sharing was requested without a target, the host opens its room picker.
@@ -126,8 +135,8 @@ pub fn script_mod(vm: &mut ScriptVm) {
     board::script_mod(vm);
     hub::script_mod(vm);
     dialogs::script_mod(vm);
-    lobby::script_mod(vm);
     stage_style::script_mod(vm);
+    lobby::script_mod(vm);
     stage::script_mod(vm);
     pip::script_mod(vm);
     timeline::script_mod(vm);

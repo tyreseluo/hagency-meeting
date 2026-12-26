@@ -50,15 +50,22 @@ script_mod! {
         draw_bg +: {
             kind: instance(0.)
             off_state: instance(0.)
+            preview: instance(0.)
             pixel: fn(){
                 let s = self.rect_size
                 let p = self.pos*s
                 let bg = Sdf2d.viewport(p)
-                bg.box(0.,0.,s.x,s.y,3.)
                 let mut tint = #x25334800.mix(#x2F415A,max(self.hover,self.focus)).mix(#x163B44,self.down)
                 if self.kind > 1.5 && self.off_state > 0.5 {tint = #x163B44}
-                bg.fill(tint)
-                let g = Sdf2d.viewport(p-vec2(s.x*0.5,16.))
+                if self.preview > 0.5 {
+                    bg.box(0.5,0.5,s.x-1.,s.y-1.,3.)
+                    bg.fill_keep(#x101722D9.mix(#x253348,max(self.hover,self.down)))
+                    bg.stroke(#x45546B,1.)
+                } else {
+                    bg.box(0.,0.,s.x,s.y,3.)
+                    bg.fill(tint)
+                }
+                let g = Sdf2d.viewport(p-vec2(s.x*0.5,16.+2.*self.preview))
                 let ink = #xEDF2FA
                 let device = ink.mix(#xF87171,self.off_state)
                 if self.kind < 0.5 {
@@ -136,7 +143,7 @@ script_mod! {
         draw_text +: {color: #xEDF2FA text_style +: {font_size: 11}}
     }
     let MemberAction = mod.widgets.StageButton{
-        height: 26 padding: Inset{left: 8 right: 8}
+        height: 28 padding: Inset{left: 5 right: 5}
         draw_text +: {color: #x72D3DF text_style +: {font_size: 9.5}}
         draw_bg +: {pixel: fn(){
             let g = Sdf2d.viewport(self.pos*self.rect_size)
@@ -201,6 +208,8 @@ script_mod! {
         }
         member_actions := View{height: Fit spacing: 5 align: Align{x: 1.} visible: false
             first := MemberAction{text: "静音"}
+            forbid_mic := MemberAction{text: "禁麦"}
+            cohost_btn := MemberAction{text: "设联席" visible: false}
             second := MemberAction{text: "移出" draw_text +: {color: #xFDA4AF}}
         }
     }

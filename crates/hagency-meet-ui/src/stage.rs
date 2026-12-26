@@ -116,10 +116,28 @@ script_mod! {
                             people := View{height: Fit flow: Down spacing: 4}
                             no_matches := StageNote{visible: false text: "未找到匹配的参会成员"}
                         }
-                        host_controls := View{height: Fit spacing: 4 visible: false
-                            mute_all := Key{text: "全员静音"}
-                            lock := Key{text: "锁定会议"}
-                            guest_share := Key{width: 100 text: "允许访客共享"}
+                        host_controls := View{height: Fit flow: Down spacing: 4 visible: false
+                            View{height: Fit spacing: 4
+                                mute_all := Key{text: "全员静音"}
+                                forbid_all_mic := Key{text: "全员禁麦"}
+                            }
+                            View{height: Fit spacing: 4
+                                lock := Key{text: "锁定会议"}
+                                guest_share := Key{text: "允许访客共享"}
+                            }
+                        }
+                        host_pin_bar := RoundedView{visible: false height: Fit padding: 5 spacing: 4 align: Align{y: 0.5}
+                            draw_bg +: {color: #x163B44 border_radius: 3.0}
+                            host_pin := StageNote{draw_text +: {color: #xEDF2FA}}
+                            copy_host_pin := StageButton{text: "复制"}
+                        }
+                        claim_host_open := Key{text: "申请成为主持人" draw_text +: {color: #x72D3DF}}
+                        claim_host_box := View{visible: false height: Fit flow: Down spacing: 6
+                            claim_host_input := StageInput{is_password: true input_mode: mod.ime.InputMode.Numeric empty_text: "输入 6 位主持人密码"}
+                            View{height: Fit spacing: 6
+                                claim_host_cancel := Key{text: "取消"}
+                                claim_host_submit := StagePrimary{width: Fill height: 36 text: "确认接管"}
+                            }
                         }
                     }
                     chat_panel := View{
@@ -216,7 +234,9 @@ struct Stage {
     early_share: Option<(ParticipantSummary, Instant)>,
     waiting: Vec<(String, String)>,
     local_peer: Option<String>,
-    host: bool,
+    local_role: ParticipantRole,
+    host_passcode: Option<String>,
+    self_unmute_blocked: bool,
     locked: bool,
     guest_share_allowed: bool,
     hand_raised: bool,
@@ -235,7 +255,6 @@ struct Stage {
     source_rows: Vec<(String, WidgetRef)>,
     selected_source: Option<String>,
     narrow_dock: Option<bool>,
-    rows: Vec<(WidgetRef, Command, Command)>,
     member_views: HashMap<String, WidgetRef>,
     waiting_views: HashMap<String, WidgetRef>,
     start: Option<Instant>,
@@ -256,7 +275,9 @@ impl Default for Stage {
             early_share: None,
             waiting: Default::default(),
             local_peer: Default::default(),
-            host: Default::default(),
+            local_role: ParticipantRole::Member,
+            host_passcode: None,
+            self_unmute_blocked: false,
             locked: Default::default(),
             guest_share_allowed: false,
             hand_raised: false,
@@ -275,7 +296,6 @@ impl Default for Stage {
             source_rows: Default::default(),
             selected_source: Default::default(),
             narrow_dock: Default::default(),
-            rows: Default::default(),
             member_views: HashMap::new(),
             waiting_views: HashMap::new(),
             start: Default::default(),
@@ -347,7 +367,7 @@ impl MeetingStageView {
         }
         self.redraw(cx);
     }
-    pub fn set_meeting(&mut self, cx: &mut Cx, meeting: MeetingInfo) {
+    pub fn set_meeting(&mut self, cx: &mut Cx, mut meeting: MeetingInfo) {
         if self
             .state
             .meeting
@@ -395,6 +415,10 @@ impl MeetingStageView {
             meeting.recording_active,
             meeting.recording_by_name.as_deref(),
         );
+        // Keep the private credential out of the MeetingInfo used for invitations.
+        if let Some(pin) = meeting.host_passcode.take() {
+            self.set_host_passcode(cx, Some(&pin));
+        }
         self.state.meeting = Some(meeting);
         self.set_security(cx, self.state.security);
     }
@@ -429,6 +453,10 @@ impl MeetingStageView {
     }
     pub fn set_local_peer(&mut self, cx: &mut Cx, peer_id: &str) {
         self.state.local_peer = Some(peer_id.into());
+        if let Some((role, blocked)) = self.local_permissions() {
+            self.set_local_role(cx, role);
+            self.set_self_unmute_blocked(cx, blocked);
+        }
         self.sync_local_hand(cx);
     }
     fn sync_local_hand(&mut self, cx: &mut Cx) {
@@ -444,15 +472,59 @@ impl MeetingStageView {
             self.refresh_members(cx);
         }
     }
+    fn local_permissions(&self) -> Option<(ParticipantRole, bool)> {
+        let id = self.state.local_peer.as_ref()?;
+        self.state
+            .participants
+            .iter()
+            .find(|p| &p.peer_id == id)
+            .map(|p| (p.role, p.unmute_blocked))
+    }
+    fn is_host(&self) -> bool {
+        self.state.local_role == ParticipantRole::Host
+    }
+    fn is_moderator(&self) -> bool {
+        matches!(
+            self.state.local_role,
+            ParticipantRole::Host | ParticipantRole::CoHost
+        )
+    }
     pub fn set_host(&mut self, cx: &mut Cx, host: bool) {
-        self.state.host = host;
+        let role = if !host {
+            ParticipantRole::Member
+        } else if self.is_moderator() {
+            self.state.local_role
+        } else {
+            ParticipantRole::Host
+        };
+        self.set_local_role(cx, role);
+    }
+    pub fn set_local_role(&mut self, cx: &mut Cx, role: ParticipantRole) {
+        if self.is_host() && role != ParticipantRole::Host {
+            self.state.host_passcode = None;
+        }
+        self.state.local_role = role;
         self.widget(cx, ids!(leave))
-            .set_text(cx, if host { "结束" } else { "离开" });
-        self.widget(cx, ids!(host_controls)).set_visible(cx, host);
-        if !host && self.state.drawer == Drawer::Leave {
+            .set_text(cx, if self.is_host() { "结束" } else { "离开" });
+        if !self.is_host() && self.state.drawer == Drawer::Leave {
             self.show_drawer(cx, Drawer::Closed);
         }
+        self.sync_host_controls(cx);
         self.refresh_members(cx);
+        self.redraw(cx);
+    }
+    pub fn set_host_passcode(&mut self, cx: &mut Cx, host_passcode: Option<&str>) {
+        self.state.host_passcode = host_passcode
+            .filter(|pin| !pin.is_empty())
+            .map(str::to_owned);
+        self.sync_host_controls(cx);
+        self.redraw(cx);
+    }
+    pub fn set_self_unmute_blocked(&mut self, cx: &mut Cx, blocked: bool) {
+        if self.state.self_unmute_blocked != blocked {
+            self.state.self_unmute_blocked = blocked;
+            self.refresh_members(cx);
+        }
     }
     pub fn set_locked(&mut self, cx: &mut Cx, locked: bool) {
         self.state.locked = locked;
@@ -662,8 +734,23 @@ impl MeetingStageView {
                         }
                 })
         });
+        let previous_permissions = if changed {
+            self.local_permissions()
+        } else {
+            None
+        };
         self.state.participants = peers;
         if changed {
+            // Level-only updates must not undo a newer explicit role or mute event.
+            if let Some((role, blocked)) = self.local_permissions() {
+                if previous_permissions.map(|p| p.0) != Some(role) && role != self.state.local_role
+                {
+                    self.set_local_role(cx, role);
+                }
+                if previous_permissions.map(|p| p.1) != Some(blocked) {
+                    self.state.self_unmute_blocked = blocked;
+                }
+            }
             self.sync_local_hand(cx);
         }
         self.redraw(cx);
@@ -695,6 +782,7 @@ impl MeetingStageView {
                         avatar_url: None,
                         role: Default::default(),
                         audio_muted: true,
+                        unmute_blocked: false,
                         video_muted: true,
                         screen_sharing: true,
                         hand_raised: false,
@@ -848,6 +936,9 @@ impl MeetingStageView {
             drawer
         };
         self.state.drawer = drawer;
+        if drawer != Drawer::Members {
+            self.clear_claim(cx);
+        }
         if drawer == Drawer::Chat {
             self.widget(cx, ids!(unread_dot)).set_visible(cx, false);
         }
@@ -917,6 +1008,11 @@ impl MeetingStageView {
             self.set_audio_route(cx, route);
             cx.action(MeetUiAction::SetAudioRoute(route));
         } else if clicked(id!(mute)) {
+            if !self.state.microphone && self.state.self_unmute_blocked {
+                self.show_toast(cx, "主持人已禁止您自行开麦", true);
+                cx.action(MeetUiAction::SetMicrophone(true));
+                return;
+            }
             self.set_media(
                 cx,
                 !self.state.microphone,
@@ -959,11 +1055,11 @@ impl MeetingStageView {
         } else if clicked(id!(close_panel)) {
             self.show_drawer(cx, Drawer::Closed);
         } else if clicked(id!(leave)) {
-            if self.state.host && self.state.participants.len() > 1 {
+            if self.is_host() && self.state.participants.len() > 1 {
                 self.show_drawer(cx, Drawer::Leave);
             } else {
                 cx.action(MeetUiAction::LeaveOrEndMeeting {
-                    end_for_all: self.state.host,
+                    end_for_all: self.is_host(),
                 });
             }
         } else if self.state.drawer == Drawer::Sources && !self.state.sharing {
@@ -980,7 +1076,7 @@ impl MeetingStageView {
                 self.state.selected_source = Some(id.clone());
                 self.highlight_source(cx);
             }
-        } else if self.state.drawer == Drawer::Leave && self.state.host {
+        } else if self.state.drawer == Drawer::Leave && self.is_host() {
             if clicked(id!(leave_only)) || clicked(id!(end_all)) {
                 cx.action(MeetUiAction::LeaveOrEndMeeting {
                     end_for_all: clicked(id!(end_all)),
@@ -1141,7 +1237,8 @@ impl MeetingStageView {
             v.layout.flow = if compact { Flow::Down } else { Flow::right() };
         }
         let drawer = self.state.drawer != Drawer::Closed;
-        let replace = drawer && (narrow || compact && h < 650.);
+        let replace =
+            drawer && (narrow || compact && (h < 650. || self.state.drawer == Drawer::Members));
         self.widget(cx, ids!(canvas)).set_visible(cx, !replace);
         let empty = self.state.participants.is_empty() && self.state.early_share.is_none();
         self.widget(cx, ids!(empty_stage)).set_visible(cx, empty);
@@ -1203,6 +1300,9 @@ impl MeetingStageView {
         board.count = slots.len();
         let mut animate = false;
         for (i, (mut peer, share)) in slots.into_iter().enumerate() {
+            if self.state.local_peer.as_ref() == Some(&peer.peer_id) {
+                peer.role = self.state.local_role;
+            }
             let key = (peer.peer_id.clone(), share);
             let level = self.state.levels.entry(peer.peer_id.clone()).or_default();
             let target = if peer.audio_muted {

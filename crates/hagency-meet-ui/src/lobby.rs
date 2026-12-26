@@ -9,10 +9,14 @@ use makepad_widgets::*;
 script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
+    let PreviewTool = StageToolBtn {
+        width: 36 height: 36 padding: 0 text: ""
+        draw_bg +: {preview: 1. off_state: 1.}
+    }
     let Device = MeetButton {
-        width: Fill height: 36 padding: Inset{left: 25 right: 20}
+        width: Fill height: 36 padding: Inset{left: 28 right: 22}
         label_walk: Walk{width: Fill height: Fit}
-        label_align: Align{x: 0.5}
+        label_align: Align{x: 0.0 y: 0.5}
         draw_text +: {max_lines: 1 text_overflow: TextOverflow.Ellipsis text_style +: {font_size: 10.5}}
         draw_bg +: {
             kind: instance(0.) opened: instance(0.)
@@ -70,7 +74,12 @@ script_mod! {
                 studio := View{
                     width: Fill height: Fit flow: Down spacing: 16
                     preview_layer := View{width: Fill height: 300 flow: Overlay align: Align{x: 0.5 y: 1.}
-                        preview := MeetTile{}
+                        preview := MeetTile{caption +: {padding: Inset{left: 9 right: 100 top: 9 bottom: 9}}}
+                        preview_controls := View{
+                            width: Fill height: Fill align: Align{x: 1.0 y: 1.0} padding: 10 spacing: 8
+                            preview_mic := PreviewTool{}
+                            preview_cam := PreviewTool{draw_bg +: {kind: 1.}}
+                        }
                         device_menu := MeetPanel{
                             visible: false width: Fill height: 140 padding: 10 spacing: 6
                             draw_bg +: {border_radius: 3.0}
@@ -194,6 +203,8 @@ impl PreJoinLobbyView {
     }
     fn menu(&mut self, cx: &mut Cx, open: Option<DeviceKind>) {
         self.devices.open = open;
+        self.widget(cx, ids!(preview_controls))
+            .set_visible(cx, open.is_none());
         self.widget(cx, ids!(device_menu))
             .set_visible(cx, open.is_some());
         for kind in [
@@ -271,7 +282,19 @@ impl PreJoinLobbyView {
             cx.action(MeetUiAction::PickDevice { kind, index });
         }
     }
+    fn sync_preview_tool(&self, cx: &Cx, id: LiveId, on: bool) {
+        if let Some(mut button) = self.button(cx, &[id]).borrow_mut() {
+            button
+                .draw_bg
+                .set_dyn_instance(cx, id!(off_state), &[if on { 0. } else { 1. }]);
+        }
+    }
     pub fn set_devices_enabled(&mut self, cx: &mut Cx, microphone: bool, camera: bool) {
+        if !camera && self.check_box(cx, ids!(video_on)).active(cx) {
+            self.camera = VideoTexture::default();
+        }
+        self.sync_preview_tool(cx, id!(preview_mic), microphone);
+        self.sync_preview_tool(cx, id!(preview_cam), camera);
         self.check_box(cx, ids!(audio_on))
             .set_active(cx, microphone, Animate::No);
         self.check_box(cx, ids!(video_on))
@@ -356,15 +379,26 @@ impl Widget for PreJoinLobbyView {
             }
             let audio = self.check_box(cx, ids!(audio_on));
             let video = self.check_box(cx, ids!(video_on));
-            if let Some(on) = audio.changed(a) {
-                cx.action(MeetUiAction::SetMicrophone(on));
-            }
-            if let Some(on) = video.changed(a) {
-                if !on {
-                    self.camera = VideoTexture::default();
+            for (toggle, tool) in [(&audio, id!(preview_mic)), (&video, id!(preview_cam))] {
+                let on = if self.devices.open.is_none() && self.button(cx, &[tool]).clicked(a) {
+                    let on = !toggle.active(cx);
+                    toggle.set_active(cx, on, Animate::No);
+                    on
+                } else if let Some(on) = toggle.changed(a) {
+                    on
+                } else {
+                    continue;
+                };
+                self.sync_preview_tool(cx, tool, on);
+                if tool == id!(preview_cam) {
+                    if !on {
+                        self.camera = VideoTexture::default();
+                    }
+                    cx.action(MeetUiAction::SetCamera(on));
+                } else {
+                    cx.action(MeetUiAction::SetMicrophone(on));
                 }
                 self.redraw(cx);
-                cx.action(MeetUiAction::SetCamera(on));
             }
             self.device_actions(cx, a);
             if self.button(cx, ids!(enter)).clicked(a) {
