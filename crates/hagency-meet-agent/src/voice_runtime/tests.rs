@@ -727,3 +727,47 @@ async fn finish_without_playback_disarms_spoken_reply() {
     let event = c.audio.push_frame(frame, None, Tick(0), |_| {}).unwrap();
     assert_eq!(event.step, TurnStep::SpeechStart);
 }
+
+#[tokio::test]
+async fn second_callback_cannot_disarm_same_turn_spoken_handoff() {
+    for prompt in ["Claude, error?", "Claude, text only?", "Claude, wait?"] {
+        let mut c = with_blocking_backend();
+        let turn = c.audio.turn();
+        let first = c
+            .advisor
+            .ingest_transcript(&turn, transcript("Claude, any suggestions?"), deadline())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!first.spoken_brief.is_empty());
+
+        // A later final ASR result can pass the wake cooldown before playback.
+        let second = TranscriptTurn {
+            elapsed_secs: 100,
+            ..transcript(prompt)
+        };
+        let mut reply = Box::pin(c.advisor.ingest_transcript(&turn, second, deadline()));
+        match prompt {
+            "Claude, error?" => assert_eq!(reply.await.unwrap_err(), "offline"),
+            "Claude, text only?" => assert!(reply.await.unwrap().unwrap().spoken_brief.is_empty()),
+            _ => {
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(std::future::Future::poll(reply.as_mut(), &mut cx).is_pending());
+                drop(reply);
+            }
+        }
+
+        c.audio
+            .push_frame(block(0, false, true), None, Tick(0), |_| {})
+            .unwrap();
+        let cut = c
+            .audio
+            .push_frame(block(1, false, true), None, Tick(10_000), |_| {})
+            .unwrap();
+        assert_eq!(cut.step, TurnStep::BargeInInterrupt, "{prompt}");
+        assert!(matches!(
+            c.audio.start_tts(&turn),
+            Err(TurnError::Cancelled)
+        ));
+    }
+}

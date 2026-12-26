@@ -117,15 +117,20 @@ impl FluxVoiceInput {
 struct PendingResponse<'a> {
     active: &'a AtomicU64,
     turn: TurnId,
+    acquired: bool,
     handed_off: bool,
 }
 
 impl<'a> PendingResponse<'a> {
     fn arm(active: &'a AtomicU64, turn: TurnId) -> Self {
-        active.store(turn.0, Ordering::Release);
+        // A previous callback on this turn may still own the spoken handoff.
+        let acquired = active
+            .compare_exchange(0, turn.0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
         Self {
             active,
             turn,
+            acquired,
             handed_off: false,
         }
     }
@@ -133,7 +138,7 @@ impl<'a> PendingResponse<'a> {
 
 impl Drop for PendingResponse<'_> {
     fn drop(&mut self) {
-        if !self.handed_off {
+        if self.acquired && !self.handed_off {
             let _ =
                 self.active
                     .compare_exchange(self.turn.0, 0, Ordering::AcqRel, Ordering::Acquire);
