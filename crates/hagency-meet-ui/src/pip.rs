@@ -1,4 +1,8 @@
-use crate::{common::MOBILE, video::tile, FrameError, MeetUiAction, VideoTexture};
+use crate::{
+    common::{Takeover, MOBILE},
+    video::tile,
+    FrameError, MeetUiAction, VideoTexture,
+};
 use hagency_meet_proto::ParticipantSummary;
 use hagency_rtc::DecodedVideoFrame;
 use makepad_widgets::*;
@@ -6,9 +10,48 @@ use makepad_widgets::*;
 script_mod! {
     use mod.prelude.widgets.*
     use mod.widgets.*
+    let Icon = ButtonFlat{
+        width: 32 height: 32 padding: 0 margin: 0 text: ""
+        draw_bg +: {
+            kind: instance(0.) muted: instance(0.)
+            pixel: fn(){
+                let g = Sdf2d.viewport(self.pos*self.rect_size)
+                let active = max(self.hover,self.down)
+                let mut face = #x1E293B.mix(#x334155,active)
+                if self.kind > 1.5 {face = #xC43245.mix(#xEF4444,self.hover).mix(#xA3182C,self.down)}
+                else if self.kind > 0.5 {face = #x1E293B.mix(#x09616F,active)}
+                else if self.muted > 0.5 {face = #x7F1D1DCC.mix(#x991B1B,active)}
+                g.circle(16.,16.,16.) g.fill(face)
+                if self.kind < 0.5 {
+                    let ink = #xEDF2FA.mix(#xFCA5A5,self.muted)
+                    g.box(13.,7.,6.,12.,1.5) g.stroke(ink,1.6)
+                    g.move_to(9.,15.) g.line_to(10.,19.) g.line_to(13.,22.)
+                    g.line_to(19.,22.) g.line_to(22.,19.) g.line_to(23.,15.) g.stroke(ink,1.6)
+                    g.move_to(16.,22.) g.line_to(16.,25.) g.stroke(ink,1.6)
+                    if self.muted > 0.5 {
+                        g.move_to(7.,7.) g.line_to(25.,25.) g.stroke(face,4.)
+                        g.move_to(7.,7.) g.line_to(25.,25.) g.stroke(#xEF4444,2.)
+                    }
+                } else if self.kind < 1.5 {
+                    let ink = #xEDF2FA.mix(#fff,active)
+                    g.move_to(17.,8.) g.line_to(24.,8.) g.line_to(24.,15.) g.stroke(ink,1.8)
+                    g.move_to(24.,8.) g.line_to(18.,14.) g.stroke(ink,1.8)
+                    g.move_to(15.,24.) g.line_to(8.,24.) g.line_to(8.,17.) g.stroke(ink,1.8)
+                    g.move_to(8.,24.) g.line_to(14.,18.) g.stroke(ink,1.8)
+                } else {
+                    g.move_to(5.,18.) g.line_to(6.,15.) g.line_to(10.,12.)
+                    g.line_to(16.,11.) g.line_to(22.,12.) g.line_to(26.,15.)
+                    g.line_to(27.,18.) g.line_to(25.,20.) g.line_to(21.,18.)
+                    g.line_to(21.,15.) g.line_to(16.,14.) g.line_to(11.,15.)
+                    g.line_to(11.,18.) g.line_to(7.,20.) g.close_path() g.fill(#fff)
+                }
+                return g.result
+            }
+        }
+    }
     mod.widgets.MeetingMiniPipViewBase = #(MeetingMiniPipView::register_widget(vm))
     mod.widgets.MeetingMiniPipView = set_type_default() do mod.widgets.MeetingMiniPipViewBase {
-        width: Fill height: Fill flow: Down show_bg: true
+        width: Fill height: Fill flow: Overlay show_bg: true
         draw_bg +: {pixel: fn(){
             let g = Sdf2d.viewport(self.pos*self.rect_size)
             g.box(0.5,0.5,self.rect_size.x-1.,self.rect_size.y-1.,5.)
@@ -16,14 +59,32 @@ script_mod! {
             return g.result
         }}
         speaker := MeetTile{draw_bg +: {corner: 5.}}
-        controls := View{
-            width: Fill height: Fit
-            buttons := View{
-                width: Fill height: Fit
-                mute := StageButton{height: 48 width: Fill text: "静音" padding: 0}
-                hangup := MeetDanger{width: Fill text: "挂断" padding: 0}
+        View{align: Align{x: 0.5} padding: Inset{top: 5}
+            pip_share_bar := RoundedView{visible: false width: Fit height: 28 spacing: 4 padding: Inset{left: 5 right: 3} align: Align{y: 0.5}
+                draw_bg +: {color: #x064E3BEB border_color: #x10B981 border_size: 1 border_radius: 3.0}
+                RoundedView{width: 7 height: 7 draw_bg +: {color: #x34D399 border_radius: 2.0}}
+                StageNote{width: Fit text: "共享中" draw_text +: {color: #fff text_style +: {font_size: 9}}}
+                stop_share := MeetDanger{height: 22 width: 60 padding: 0 text: "停止共享" draw_text +: {text_style +: {font_size: 9}}}
             }
-            restore := StagePrimary{width: Fill text: "还原大窗" padding: 0}
+        }
+        View{align: Align{x: 0.5 y: 0.88}
+            hover_dock := RoundedView{
+                visible: false width: Fit height: 44 spacing: 12 padding: Inset{left: 10 right: 10} align: Align{y: 0.5}
+                draw_bg +: {color: #x0F172AE6 border_color: #x334257 border_size: 1 border_radius: 5.0}
+                mute := Icon{}
+                restore := Icon{draw_bg +: {kind: 1.}}
+                hangup := Icon{draw_bg +: {kind: 2.}}
+            }
+        }
+        takeover := SolidView{visible: false align: Center draw_bg +: {color: #x050B16B0}
+            MeetPanel{width: Fill padding: 8 spacing: 6
+                draw_bg +: {color: #x1B2636 border_color: #x334257 border_radius: 5.0}
+                request_message := StageNote{max_lines: 2 text_overflow: TextOverflow.Ellipsis draw_text +: {color: #xEDF2FA}}
+                View{height: Fit spacing: 4
+                    reject := StageButton{width: Fill height: 32 padding: 0 text: "拒绝"}
+                    approve := StagePrimary{width: Fill height: 32 padding: 0 text: "让出"}
+                }
+            }
         }
     }
 }
@@ -96,6 +157,12 @@ pub struct MeetingMiniPipView {
     #[rust]
     muted: bool,
     #[rust]
+    hovered: bool,
+    #[rust]
+    screen_sharing: bool,
+    #[rust]
+    request: Takeover,
+    #[rust]
     speaker: Option<ParticipantSummary>,
     #[rust]
     camera: VideoTexture,
@@ -133,8 +200,31 @@ impl MeetingMiniPipView {
     }
     pub fn set_muted(&mut self, cx: &mut Cx, muted: bool) {
         self.muted = muted;
-        self.widget(cx, ids!(mute))
-            .set_text(cx, if muted { "取消静音" } else { "静音" });
+        if let Some(mut button) = self.button(cx, ids!(mute)).borrow_mut() {
+            button
+                .draw_bg
+                .set_dyn_instance(cx, id!(muted), &[if muted { 1. } else { 0. }]);
+        }
+        self.redraw(cx);
+    }
+    pub fn set_controls_hovered(&mut self, cx: &mut Cx, hovered: bool) {
+        if self.hovered != hovered {
+            self.hovered = hovered;
+            self.widget(cx, ids!(hover_dock)).set_visible(cx, hovered);
+            self.redraw(cx);
+        }
+    }
+    pub fn is_controls_hovered(&self) -> bool {
+        self.hovered
+    }
+    pub fn set_screen_sharing(&mut self, cx: &mut Cx, sharing: bool) {
+        self.screen_sharing = sharing;
+        self.widget(cx, ids!(pip_share_bar))
+            .set_visible(cx, sharing);
+        self.redraw(cx);
+    }
+    pub fn set_screen_share_request(&mut self, cx: &mut Cx, request: Option<(String, String)>) {
+        self.request.set(cx, &mut self.view, request, true);
     }
 }
 impl Widget for MeetingMiniPipView {
@@ -152,19 +242,14 @@ impl Widget for MeetingMiniPipView {
         } else {
             walk
         };
-        if let Some(mut controls) = self.view(cx, ids!(controls)).borrow_mut() {
-            controls.layout.flow = if self.draggable {
-                Flow::Down
-            } else {
-                Flow::right()
-            };
-            controls.walk.height = Size::Fixed(if self.draggable { 96. } else { 48. });
-        }
-        if let Some(mut buttons) = self.view(cx, ids!(buttons)).borrow_mut() {
-            buttons.walk.width = if self.draggable {
-                Size::fill()
-            } else {
-                Size::Fixed(cx.peek_walk_turtle(walk).size.x * 0.62)
+        if let Some(mut dock) = self.view(cx, ids!(hover_dock)).borrow_mut() {
+            let compact = cx.peek_walk_turtle(walk).size.x < 150.;
+            let pad = if compact { 5. } else { 10. };
+            dock.layout.spacing = if compact { 6. } else { 12. };
+            dock.layout.padding = Inset {
+                left: pad,
+                right: pad,
+                ..Default::default()
             };
         }
         let speaker = self.view(cx, ids!(speaker));
@@ -179,22 +264,53 @@ impl Widget for MeetingMiniPipView {
         self.view.draw_walk(cx, scope, walk)
     }
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {
-        if self.draggable {
-            match event.hits(cx, self.view(cx, ids!(speaker)).area()) {
-                Hit::FingerDown(e) => self.placement.down(e.abs),
-                Hit::FingerMove(e) => {
+        if self.request.handle(cx, &mut self.view, event, scope) {
+            return;
+        }
+        // Give the overlay buttons first refusal before starting a drag.
+        self.view.handle_event(cx, event, scope);
+        let area = self.view(cx, ids!(speaker)).area();
+        match event.hits(cx, area) {
+            Hit::FingerHoverIn(_) => self.set_controls_hovered(cx, true),
+            Hit::FingerHoverOut(e) => self.set_controls_hovered(cx, area.rect(cx).contains(e.abs)),
+            Hit::FingerDown(e) if self.draggable => self.placement.down(e.abs),
+            Hit::FingerMove(e) => {
+                if !e.device.is_touch() {
+                    self.set_controls_hovered(cx, true);
+                }
+                if self.draggable {
                     self.placement.motion(e.abs);
                     self.redraw(cx);
                 }
-                Hit::FingerUp(e) => {
+            }
+            Hit::FingerUp(e) => {
+                if self.draggable {
                     self.placement.up(e.abs);
                     self.redraw(cx);
                 }
-                _ => {}
+                if !e.cancelled
+                    && (MOBILE || e.device.is_touch())
+                    && (e.abs - e.abs_start).length() < 8.
+                {
+                    self.set_controls_hovered(cx, !self.hovered);
+                }
             }
+            _ => {}
         }
-        self.view.handle_event(cx, event, scope);
+        match event {
+            Event::MouseLeave(_) => self.set_controls_hovered(cx, false),
+            Event::MouseMove(e) if self.placement.drag.is_none() => {
+                self.set_controls_hovered(cx, area.rect(cx).contains(e.abs))
+            }
+            _ => {}
+        }
         if let Event::Actions(a) = event {
+            if self.screen_sharing && self.button(cx, ids!(stop_share)).clicked(a) {
+                cx.action(MeetUiAction::SetScreenSharing(false));
+            }
+            if !self.hovered {
+                return;
+            }
             if self.button(cx, ids!(mute)).clicked(a) {
                 self.set_muted(cx, !self.muted);
                 cx.action(MeetUiAction::SetMicrophone(!self.muted));

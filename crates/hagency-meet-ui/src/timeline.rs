@@ -1,4 +1,7 @@
-use crate::{common::status, MeetUiAction};
+use crate::{
+    common::{is_mobile_width, status},
+    MeetUiAction,
+};
 use hagency_meet_proto::{
     MatrixMeetingInviteContent, MatrixMeetingStateContent, MeetingCode, MeetingStatus,
 };
@@ -10,15 +13,34 @@ script_mod! {
     mod.widgets.TimelineMeetingCardBase = #(TimelineMeetingCard::register_widget(vm))
     mod.widgets.TimelineMeetingCard = set_type_default() do mod.widgets.TimelineMeetingCardBase {
         width: Fill height: Fit
-        MeetPanel {
-            subject := MeetTitle{text: "会议邀请"}
-            host := MeetNote{}
-            state := MeetStatus{}
-            View{height: Fit align: Align{y: 0.5}
-                number := MeetTitle{}
-                copy := MeetButton{text: "复制会议号" visible: false}
+        card := MeetPanel {
+            padding: 14
+            View{height: Fit spacing: 7 align: Align{y: 0.5}
+                View{width: 28 height: 28 show_bg: true
+                    draw_bg +: {pixel: fn(){
+                        let g = Sdf2d.viewport(self.pos*self.rect_size)
+                        g.box(0.,0.,28.,28.,3.) g.fill(#xDDF0F2)
+                        g.box(5.,8.,12.,12.,1.5) g.stroke(#x09616F,1.6)
+                        g.move_to(17.,12.) g.line_to(23.,9.) g.line_to(23.,19.) g.line_to(17.,16.) g.stroke(#x09616F,1.6)
+                        return g.result
+                    }}
+                }
+                MeetNote{text: "Hagency 视频会议" max_lines: 2}
+                state := MeetStatus{}
             }
-            join := MeetPrimary{width: Fill text: "立即加入" visible: false}
+            subject := MeetTitle{text: "会议邀请" max_lines: 2 flow: Flow.Right{wrap: true} draw_text +: {text_style +: {font_size: 14.5}}}
+            RoundedView{height: Fit flow: Down spacing: 5 padding: 10
+                draw_bg +: {color: #xF4F7FB border_radius: 3.0}
+                View{height: Fit align: Align{y: 0.5}
+                    MeetNote{width: Fit text: "会议号：" draw_text +: {color: #x202B3C}}
+                    number := MeetTitle{draw_text +: {text_style: theme.font_code{font_size: 12}}}
+                }
+                host := MeetNote{max_lines: 1 text_overflow: TextOverflow.Ellipsis}
+            }
+            View{height: 34 spacing: 8
+                copy := MeetButton{width: 96 height: 34 text: "复制会议号" visible: false}
+                join := MeetPrimary{width: Fill height: 34 text: "立即加入" visible: false}
+            }
         }
     }
 }
@@ -38,6 +60,17 @@ pub struct TimelineMeetingCard {
     status: MeetingStatus,
 }
 impl TimelineMeetingCard {
+    pub fn meeting_code(&self) -> Option<&MeetingCode> {
+        self.code.as_ref()
+    }
+    pub fn set_live_status(
+        &mut self,
+        cx: &mut Cx,
+        status: MeetingStatus,
+        participant_count: usize,
+    ) {
+        self.update(cx, status, participant_count);
+    }
     pub fn set_invite(&mut self, cx: &mut Cx, invite: &MatrixMeetingInviteContent) {
         let code = MeetingCode::parse(&invite.meeting_code).ok();
         let same = self.meeting_id.as_ref() == Some(&invite.meeting_id) && self.code == code;
@@ -108,7 +141,24 @@ impl Widget for TimelineMeetingCard {
             });
         }
     }
-    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, walk: Walk) -> DrawStep {
+    fn draw_walk(&mut self, cx: &mut Cx2d, scope: &mut Scope, mut walk: Walk) -> DrawStep {
+        let width = cx.peek_walk_turtle(walk).size.x;
+        if width >= 440. {
+            walk.width = Size::Fixed(376.);
+        }
+        if let Some(mut panel) = self.view(cx, ids!(card)).borrow_mut() {
+            let pad = if is_mobile_width(width) && width < 360. {
+                10.
+            } else {
+                14.
+            };
+            panel.layout.padding = Inset {
+                left: pad,
+                right: pad,
+                top: pad,
+                bottom: pad,
+            };
+        }
         self.view.draw_walk(cx, scope, walk)
     }
 }

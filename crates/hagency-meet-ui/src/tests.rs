@@ -112,9 +112,30 @@ fn hub_reflows_during_fold() {
                 );
             }
         }
-        s.click(id!(join));
-        s.draw(390., 844.);
-        assert!(s.rect(id!(code)).size.x > 200.);
+        s.draw(375., 812.);
+        assert!(matches!(
+            emitted(&s.click(id!(quick))),
+            Some(MeetUiAction::StartQuickMeeting {
+                use_pmi: false,
+                with_video: false
+            })
+        ));
+        assert!(matches!(
+            emitted(&s.click(id!(join))),
+            Some(MeetUiAction::OpenJoinDialog {
+                share_screen_immediately: false
+            })
+        ));
+        assert!(matches!(
+            emitted(&s.click(id!(share))),
+            Some(MeetUiAction::OpenJoinDialog {
+                share_screen_immediately: true
+            })
+        ));
+        assert!(matches!(
+            emitted(&s.click(id!(schedule))),
+            Some(MeetUiAction::ScheduleMeetingRequested)
+        ));
     });
 }
 #[test]
@@ -228,6 +249,7 @@ fn stage_layout_safe_areas_gallery_and_drag_zoom() {
                 id!(mute),
                 id!(camera),
                 id!(share),
+                id!(record_btn),
                 id!(hand),
                 id!(members),
                 id!(chat),
@@ -309,7 +331,12 @@ fn pip_center_drag_clamps_snaps_and_reflows() {
             .set_overlay(&mut s.cx, true);
         s.draw(390., 844.);
         assert_eq!(s.root.area().rect(&s.cx).size, dvec2(132., 188.));
-        assert_eq!(s.rect(id!(restore)).size.y, 48.);
+        s.root
+            .borrow_mut::<MeetingMiniPipView>()
+            .unwrap()
+            .set_controls_hovered(&mut s.cx, true);
+        s.draw(390., 844.);
+        assert_eq!(s.rect(id!(restore)).size.y, 32.);
         assert!(matches!(
             emitted(&s.click(id!(restore))),
             Some(MeetUiAction::RestoreFromPiP)
@@ -346,10 +373,27 @@ fn timeline_state_is_scoped_and_ended_cards_cannot_join() {
         {
             let mut card = s.root.borrow_mut::<TimelineMeetingCard>().unwrap();
             card.set_invite(&mut s.cx, &invite);
+            assert_eq!(card.meeting_code(), Some(&code));
             assert!(!card.set_state(&mut s.cx, &state));
         }
         s.draw(390., 844.);
         assert_eq!(s.root.widget(&s.cx, ids!(status)).text(), "待开始");
+        s.root
+            .borrow_mut::<TimelineMeetingCard>()
+            .unwrap()
+            .set_live_status(&mut s.cx, MeetingStatus::Live, 5);
+        assert_eq!(
+            s.root.widget(&s.cx, ids!(status)).text(),
+            "进行中 · 5 人在会"
+        );
+        for width in [800., 375.] {
+            s.draw(width, 812.);
+            assert_eq!(
+                s.root.area().rect(&s.cx).size.x,
+                if width == 800. { 376. } else { 375. }
+            );
+            assert_eq!(s.rect(id!(copy)).size, dvec2(96., 34.));
+        }
         state.meeting_code = code.formatted();
         assert!(s
             .root
@@ -380,28 +424,35 @@ fn timeline_state_is_scoped_and_ended_cards_cannot_join() {
 #[test]
 fn smart_clipboard_explicit_fill_and_share_join() {
     on_test_cx(|| {
-        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingHubView{}}));
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* JoinMeetingDialogView{}}));
         let code = MeetingCode::from_prefix8("83920451").unwrap();
         let link = format!(
             "https://meet.hagency.org/j/{}?pwd=opaque-token\n密码：012345",
             code.digits()
         );
         s.root
-            .borrow_mut::<MeetingHubView>()
+            .borrow_mut::<JoinMeetingDialogView>()
+            .unwrap()
+            .prepare(&mut s.cx, "Alice", true);
+        s.root
+            .borrow_mut::<JoinMeetingDialogView>()
             .unwrap()
             .set_clipboard_hint(&mut s.cx, &link);
-        s.click(id!(share));
+
         s.draw(390., 844.);
-        assert!(s.root.widget(&s.cx, ids!(hint)).visible());
+        assert!(s.root.widget(&s.cx, ids!(hint_row)).visible());
+        s.draw(400., 520.);
+        let camera = s.rect(id!(camera_on));
+        assert!(camera.pos.y + camera.size.y <= s.rect(id!(submit)).pos.y);
         assert_eq!(s.root.widget(&s.cx, ids!(code)).text(), "");
         s.click(id!(fill_code));
         assert_eq!(s.root.widget(&s.cx, ids!(code)).text(), code.formatted());
-        assert_eq!(s.root.widget(&s.cx, ids!(pass)).text(), "012345");
+        assert_eq!(s.root.widget(&s.cx, ids!(passcode)).text(), "012345");
         let event = s.click(id!(submit));
-        assert!(matches!(emitted(&event),Some(MeetUiAction::OpenPreJoin{
-            meeting_code:Some(c),passcode:Some(p),pwd_token:Some(t),share_screen_immediately:true,..
-        }) if c==code.digits() && p=="012345" && t=="opaque-token"));
-        s.click(id!(join));
+        assert!(matches!(emitted(&event),Some(MeetUiAction::JoinDirect{
+            meeting_code:c,passcode:Some(p),connect_audio:true,microphone:true,camera:false,share_screen_immediately:true,..
+        }) if c==code.digits() && p=="012345"));
+
         let code_input = s.root.text_input(&s.cx, ids!(code));
         let raw = "123456789";
         code_input.set_text(&mut s.cx, raw);
@@ -414,27 +465,34 @@ fn smart_clipboard_explicit_fill_and_share_join() {
         s.root
             .handle_event(&mut s.cx, &Event::Actions(a), &mut Scope::empty());
         assert_eq!(code_input.text(), "123-456-789");
+        assert_eq!(s.root.widget(&s.cx, ids!(passcode)).text(), "");
         assert!(emitted(&s.click(id!(submit))).is_none());
-        assert!(s.root.widget(&s.cx, ids!(feedback)).text().contains("失败"));
+        assert!(s
+            .root
+            .widget(&s.cx, ids!(error_note))
+            .text()
+            .contains("失败"));
     });
 }
 
 #[test]
 fn schedule_default_direct_and_waiting_room_opt_in() {
     on_test_cx(|| {
-        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingHubView{}}));
+        let mut s =
+            Scene::new(|vm| script_eval!(vm,{use mod.widgets.* ScheduleMeetingDialogView{}}));
         for (waiting, policy) in [
             (false, GuestJoinPolicy::PasscodeDirect),
             (true, GuestJoinPolicy::WaitingRoom),
         ] {
-            s.click(id!(schedule));
-            s.draw(390., 844.);
+            s.draw(420., 560.);
+            let submit = s.rect(id!(submit));
+            assert!(submit.pos.y + submit.size.y <= 560.);
             s.root
-                .widget(&s.cx, ids!(schedule_fields.subject))
+                .widget(&s.cx, ids!(subject))
                 .set_text(&mut s.cx, "Planning");
             if waiting {
                 s.root
-                    .borrow_mut::<MeetingHubView>()
+                    .borrow_mut::<ScheduleMeetingDialogView>()
                     .unwrap()
                     .set_matrix_room(&mut s.cx, Some(("!meeting:example.org", "Planning")));
                 s.root
@@ -475,9 +533,8 @@ fn stage_drawer_controls_and_host_confirmation() {
         s.draw(390., 844.);
         s.click(id!(members));
         s.draw(390., 844.);
-        assert!(
-            s.rect(id!(drawer)).pos.y >= s.rect(id!(canvas)).pos.y + s.rect(id!(canvas)).size.y
-        );
+        assert!(!s.root.widget(&s.cx, ids!(canvas)).visible());
+        assert_eq!(s.rect(id!(drawer)).size.x, 366.);
         let first = s
             .root
             .widget(&s.cx, ids!(waiting_list))
@@ -556,6 +613,10 @@ fn meeting(status: MeetingStatus, prefix: &str) -> MeetingInfo {
         participant_count: 3,
         scheduled_start_ms: Some(1234),
         scheduled_end_ms: None,
+        live_started_at_ms: None,
+        server_now_ms: None,
+        recording_active: false,
+        recording_by_name: None,
         matrix_room_id: None,
     }
 }
@@ -858,6 +919,7 @@ fn stage_pills_and_dock_are_compact_and_centered() {
             (1180., 760.),
             (820., 1180.),
             (390., 844.),
+            (375., 812.),
             (320., 640.),
         ] {
             s.draw(w, h);
@@ -875,11 +937,14 @@ fn stage_pills_and_dock_are_compact_and_centered() {
             );
             assert_eq!(
                 s.root.widget(&s.cx, ids!(route)).visible(),
-                crate::common::MOBILE
+                crate::common::is_mobile_width(w)
             );
             assert!(!s.root.widget(&s.cx, ids!(flip)).visible());
             assert!(dock.size.x <= w && (dock.center().x - w / 2.).abs() < 1.);
-            assert_eq!(s.rect(id!(mute)).size, dvec2(68., 50.));
+            assert_eq!(
+                s.rect(id!(mute)).size,
+                dvec2(if w < 760. { 52. } else { 68. }, 50.)
+            );
             assert_eq!(s.rect(id!(leave)).size, dvec2(84., 40.));
             if w >= 760. {
                 assert_eq!(header.size.y, 44.);
@@ -888,12 +953,13 @@ fn stage_pills_and_dock_are_compact_and_centered() {
                         && mode.pos.x + mode.size.x <= mini.pos.x
                 );
                 assert_eq!(dock.size.y, 64.);
-                assert!(dock.size.x <= 650.);
+                assert!(dock.size.x <= 724.);
                 let mut right = dock.pos.x;
                 for tool in [
                     id!(mute),
                     id!(camera),
                     id!(share),
+                    id!(record_btn),
                     id!(hand),
                     id!(invite),
                     id!(members),
@@ -1326,5 +1392,353 @@ fn cohost_admission_and_role_revocation_follow_live_participants() {
         for id in [id!(admit_all), id!(mute_all), id!(guest_share), id!(lock)] {
             assert!(emitted(&s.click(id)).is_none());
         }
+    });
+}
+
+impl Scene {
+    fn pointer_click(&mut self, abs: Vec2d) -> ActionsBuf {
+        let window_id = WindowId(1, 1);
+        let button = MouseButton::PRIMARY;
+        self.cx.fingers.first_mouse_button = Some((button, window_id));
+        let down = Event::MouseDown(MouseDownEvent {
+            abs,
+            button,
+            window_id,
+            modifiers: KeyModifiers::default(),
+            handled: std::cell::Cell::new(Area::Empty),
+            time: 1.,
+        });
+        let up = Event::MouseUp(MouseUpEvent {
+            abs,
+            button,
+            window_id,
+            modifiers: KeyModifiers::default(),
+            time: 1.1,
+        });
+        self.root
+            .handle_event(&mut self.cx, &down, &mut Scope::empty());
+        let actions = self
+            .cx
+            .capture_actions(|cx| self.root.handle_event(cx, &up, &mut Scope::empty()));
+        self.cx.fingers.first_mouse_button = None;
+        self.cx.capture_actions(|cx| {
+            self.root
+                .handle_event(cx, &Event::Actions(actions), &mut Scope::empty())
+        })
+    }
+    fn enter_text(&mut self, id: LiveId, text: &str) {
+        let input = self.root.text_input(&self.cx, &[id]);
+        input.set_text(&mut self.cx, text);
+        let actions = self.cx.capture_actions(|cx| {
+            cx.widget_action(input.widget_uid(), TextInputAction::Changed(text.into()))
+        });
+        self.root
+            .handle_event(&mut self.cx, &Event::Actions(actions), &mut Scope::empty());
+    }
+}
+
+#[test]
+fn launch_card_bottom_edge_is_clickable() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingHubView{}}));
+        s.draw(375., 812.);
+        let card = s.rect(id!(join));
+        assert_eq!(card.size.y, 118.);
+        let point = dvec2(card.center().x, card.pos.y + card.size.y - 3.);
+        assert!(matches!(
+            emitted(&s.pointer_click(point)),
+            Some(MeetUiAction::OpenJoinDialog {
+                share_screen_immediately: false
+            })
+        ));
+    });
+}
+
+#[test]
+fn join_dialog_paste_defaults_audio_gate_and_reset() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* JoinMeetingDialogView{}}));
+        s.draw(400., 520.);
+        assert!(s.root.check_box(&s.cx, ids!(connect_audio)).active(&s.cx));
+        assert!(s.root.check_box(&s.cx, ids!(mic_on)).active(&s.cx));
+        assert!(!s.root.check_box(&s.cx, ids!(camera_on)).active(&s.cx));
+        let code = MeetingCode::from_prefix8("89114293").unwrap();
+        s.enter_text(
+            id!(code),
+            &format!("https://meet.hagency.org/j/{}?pwd=secret", code.digits()),
+        );
+        assert_eq!(s.root.widget(&s.cx, ids!(code)).text(), code.formatted());
+        assert!(emitted(&s.click(id!(submit))).is_none());
+        s.enter_text(id!(display_name), " Alice ");
+        s.root
+            .check_box(&s.cx, ids!(connect_audio))
+            .set_active(&mut s.cx, false, Animate::No);
+        s.root
+            .check_box(&s.cx, ids!(camera_on))
+            .set_active(&mut s.cx, true, Animate::No);
+        assert!(s
+            .root
+            .button(&s.cx, ids!(submit))
+            .borrow()
+            .unwrap()
+            .enabled());
+        assert!(
+            matches!(emitted(&s.click(id!(submit))),Some(MeetUiAction::JoinDirect{meeting_code,display_name,passcode:None,connect_audio:false,microphone:false,camera:true,share_screen_immediately:false}) if meeting_code==code.digits() && display_name=="Alice")
+        );
+        s.enter_text(
+            id!(code),
+            &format!("会议号 {} 密码：654321", code.formatted()),
+        );
+        assert_eq!(s.root.widget(&s.cx, ids!(passcode)).text(), "654321");
+        s.root
+            .borrow_mut::<JoinMeetingDialogView>()
+            .unwrap()
+            .set_error(&mut s.cx, "入会密码错误，请重新输入");
+        s.draw(400., 520.);
+        assert!(s.root.widget(&s.cx, ids!(error_note)).visible());
+        let camera = s.rect(id!(camera_on));
+        assert!(camera.pos.y + camera.size.y <= s.rect(id!(error_note)).pos.y);
+        let submit = s.rect(id!(submit));
+        assert!(submit.pos.y + submit.size.y <= 520.);
+        s.root
+            .borrow_mut::<JoinMeetingDialogView>()
+            .unwrap()
+            .prepare(&mut s.cx, "Bob", true);
+        assert_eq!(
+            s.root.widget(&s.cx, ids!(dialog_title)).text(),
+            "共享屏幕入会"
+        );
+        assert_eq!(s.root.widget(&s.cx, ids!(passcode)).text(), "");
+        assert_eq!(s.root.widget(&s.cx, ids!(code)).text(), "");
+        assert!(!s.root.widget(&s.cx, ids!(error_note)).visible());
+        assert!(matches!(
+            emitted(&s.click(id!(cancel))),
+            Some(MeetUiAction::CloseModalDialog)
+        ));
+    });
+}
+
+#[test]
+fn device_menu_picks_host_index_and_defaults_all_pills() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* PreJoinLobbyView{}}));
+        s.draw(375., 812.);
+        let enter = s.rect(id!(enter));
+        assert!(enter.pos.y + enter.size.y <= 812.);
+        assert!(s.rect(id!(camera)).pos.y > s.rect(id!(mic)).pos.y);
+        let preview = s.rect(id!(preview));
+        assert!((preview.size.y - preview.size.x * 9. / 16.).abs() < 1.);
+        for key in [id!(mic), id!(speaker), id!(camera)] {
+            assert!(emitted(&s.click(key)).is_none());
+            s.draw(375., 812.);
+            assert!(s.root.widget(&s.cx, ids!(device_menu)).visible());
+            assert_eq!(
+                s.root
+                    .view(&s.cx, ids!(device_rows))
+                    .borrow()
+                    .unwrap()
+                    .children
+                    .len(),
+                1
+            );
+            s.click(id!(close_devices));
+        }
+        s.root
+            .borrow_mut::<PreJoinLobbyView>()
+            .unwrap()
+            .set_device_options(
+                &mut s.cx,
+                DeviceKind::Microphone,
+                vec!["内置".into(), "USB 麦克风".into()],
+                0,
+            );
+        s.click(id!(mic));
+        s.draw(1120., 720.);
+        let row = s
+            .root
+            .view(&s.cx, ids!(device_rows))
+            .borrow()
+            .unwrap()
+            .children[1]
+            .1
+            .clone();
+        let point = row.area().rect(&s.cx).center();
+        assert!(s.rect(id!(device_menu)).contains(point));
+        assert!(matches!(
+            emitted(&s.pointer_click(point)),
+            Some(MeetUiAction::PickDevice {
+                kind: DeviceKind::Microphone,
+                index: 1
+            })
+        ));
+        s.draw(1120., 720.);
+        assert!(!s.root.widget(&s.cx, ids!(device_menu)).visible());
+        assert_eq!(s.root.widget(&s.cx, ids!(mic)).text(), "USB 麦克风");
+        assert_eq!(
+            s.root.widget(&s.cx, ids!(toast_text)).text(),
+            "已切换至：USB 麦克风"
+        );
+        assert!(s.root.widget(&s.cx, ids!(toast)).visible());
+    });
+}
+
+#[test]
+fn recording_toast_clean_invite_and_modal_takeover() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingStageView{}}));
+        let mut info = meeting(MeetingStatus::Live, "12345678");
+        info.join_url.push_str("?pwd=secret#token");
+        assert!(!crate::common::invite_text(&info).contains("pwd="));
+        {
+            let mut stage = s.root.borrow_mut::<MeetingStageView>().unwrap();
+            stage.set_meeting(&mut s.cx, info);
+            stage.set_security(&mut s.cx, MeetingSecurity::EndToEnd);
+            stage.set_supports_camera_flip(&mut s.cx, true);
+            stage.set_recording_state(&mut s.cx, false, true, Some("Alice"));
+        }
+        s.draw(1120., 720.);
+        assert!(s.root.widget(&s.cx, ids!(rec_pill)).visible());
+        assert!(s
+            .root
+            .widget(&s.cx, ids!(rec_text))
+            .text()
+            .contains("Alice"));
+        assert_eq!(s.root.widget(&s.cx, ids!(record_btn)).text(), "录制");
+        assert!(matches!(
+            emitted(&s.click(id!(record_btn))),
+            Some(MeetUiAction::ToggleRecording)
+        ));
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_recording_state(&mut s.cx, true, true, None);
+        assert_eq!(s.root.widget(&s.cx, ids!(record_btn)).text(), "停止录制");
+        s.click(id!(copy));
+        assert!(s.root.widget(&s.cx, ids!(toast)).visible());
+        s.root.borrow_mut::<MeetingStageView>().unwrap().show_toast(
+            &mut s.cx,
+            "申请已被拒绝",
+            true,
+        );
+        assert!(s.root.widget(&s.cx, ids!(warning)).visible());
+        for w in [375., 320., 680., 820., 1120.] {
+            s.draw(w, 812.);
+            let copy = s.rect(id!(copy));
+            assert!(copy.pos.x + copy.size.x <= w - 12.);
+            if w >= 680. {
+                assert!(
+                    copy.pos.x + copy.size.x <= s.rect(id!(mode)).pos.x,
+                    "{copy:?} {w}"
+                );
+            }
+            for id in [
+                id!(record_btn),
+                id!(copy),
+                id!(mini),
+                id!(rec_pill),
+                id!(hand),
+                id!(leave),
+            ] {
+                let r = s.rect(id);
+                assert!(
+                    r.size.x > 0. && r.pos.x >= 0. && r.pos.x + r.size.x <= w,
+                    "{id} {w} {r:?}"
+                );
+            }
+        }
+        for approved in [false, true] {
+            s.root
+                .borrow_mut::<MeetingStageView>()
+                .unwrap()
+                .set_screen_share_request(&mut s.cx, Some(("token".into(), "Alice".into())));
+            s.draw(375., 812.);
+            assert!(s.root.widget(&s.cx, ids!(takeover)).visible());
+            assert!(emitted(&s.click(id!(leave))).is_none());
+            let button = if approved { id!(approve) } else { id!(reject) };
+            let point = s.rect(button).center();
+            assert!(
+                matches!(emitted(&s.pointer_click(point)),Some(MeetUiAction::RespondScreenShareTakeover{request_id,approved:a}) if request_id=="token" && *a==approved)
+            );
+            assert!(!s.root.widget(&s.cx, ids!(takeover)).visible());
+        }
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_recording_state(&mut s.cx, false, false, None);
+        assert!(!s.root.widget(&s.cx, ids!(rec_pill)).visible());
+    });
+}
+
+#[test]
+fn pip_hover_icons_stop_share_and_takeover() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingMiniPipView{}}));
+        s.draw(320., 200.);
+        assert!(!s
+            .root
+            .borrow::<MeetingMiniPipView>()
+            .unwrap()
+            .is_controls_hovered());
+        assert!(!s.root.widget(&s.cx, ids!(hover_dock)).visible());
+        assert_eq!(s.rect(id!(speaker)).size, dvec2(320., 200.));
+        for (x, hovered) in [(80., true), (330., false)] {
+            let motion = Event::MouseMove(MouseMoveEvent {
+                abs: dvec2(x, 80.),
+                window_id: WindowId(1, 1),
+                lock_delta: Vec2d::default(),
+                modifiers: KeyModifiers::default(),
+                handled: std::cell::Cell::new(Area::Empty),
+                time: 1.,
+            });
+            s.root.handle_event(&mut s.cx, &motion, &mut Scope::empty());
+            assert_eq!(
+                s.root
+                    .borrow::<MeetingMiniPipView>()
+                    .unwrap()
+                    .is_controls_hovered(),
+                hovered
+            );
+        }
+        {
+            let mut pip = s.root.borrow_mut::<MeetingMiniPipView>().unwrap();
+            pip.set_screen_sharing(&mut s.cx, true);
+            pip.set_controls_hovered(&mut s.cx, true);
+        }
+        s.draw(320., 200.);
+        assert!(s.root.widget(&s.cx, ids!(hover_dock)).visible());
+        for id in [id!(mute), id!(restore), id!(hangup)] {
+            assert!(s.root.widget(&s.cx, &[id]).text().is_empty());
+            assert_eq!(s.rect(id).size, dvec2(32., 32.));
+        }
+        assert!(matches!(
+            emitted(&s.click(id!(mute))),
+            Some(MeetUiAction::SetMicrophone(false))
+        ));
+        assert!(s.root.widget(&s.cx, ids!(mute)).text().is_empty());
+        s.root
+            .borrow_mut::<MeetingMiniPipView>()
+            .unwrap()
+            .set_overlay(&mut s.cx, true);
+        s.draw(375., 812.);
+        assert!(s.rect(id!(hover_dock)).size.x <= 132.);
+        assert!(s.rect(id!(pip_share_bar)).size.x <= 132.);
+        s.root
+            .borrow_mut::<MeetingMiniPipView>()
+            .unwrap()
+            .set_controls_hovered(&mut s.cx, false);
+        s.draw(375., 812.);
+        let stop = s.rect(id!(stop_share)).center();
+        assert!(matches!(
+            emitted(&s.pointer_click(stop)),
+            Some(MeetUiAction::SetScreenSharing(false))
+        ));
+        s.root
+            .borrow_mut::<MeetingMiniPipView>()
+            .unwrap()
+            .set_screen_share_request(&mut s.cx, Some(("abc".into(), "Bob".into())));
+        s.draw(375., 812.);
+        assert!(
+            matches!(emitted(&s.click(id!(approve))),Some(MeetUiAction::RespondScreenShareTakeover{request_id,approved:true}) if request_id=="abc")
+        );
     });
 }
