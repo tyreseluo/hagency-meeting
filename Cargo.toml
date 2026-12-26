@@ -9,6 +9,8 @@ members = [
     "crates/hagency-rtc",
     "crates/hagency-rtc-mobile",
     "crates/hagency-meet-ui",
+    "crates/hagency-meet-agent",
+    "crates/hagency-remote-desktop",
 ]
 default-members = [
     "crates/hagency-meet-proto",
@@ -17,6 +19,8 @@ default-members = [
     "crates/hagency-meet-server",
     "crates/hagency-rtc",
     "crates/hagency-rtc-mobile",
+    "crates/hagency-meet-agent",
+    "crates/hagency-remote-desktop",
 ]
 
 [workspace.package]
