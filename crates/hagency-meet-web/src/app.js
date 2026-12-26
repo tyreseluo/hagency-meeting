@@ -23,7 +23,6 @@ const paths = {
   leave:'M2 2l20 20M9 4V3a1 1 0 0 0-1-1H6M3 3a2 2 0 0 0-1 2c1 9 8 16 17 17a2 2 0 0 0 2-1M22 18v-2a1 1 0 0 0-1-1l-4-1M8 8 7 10a20 20 0 0 0 7 7l2-1',
   micOff:'M9 5a3 3 0 0 1 6 0v5M9 9v3a3 3 0 0 0 5 2M5 10v2a7 7 0 0 0 12 5M19 13v-3M12 19v3M2 2l20 20',
   videoOff:'M10 5h3q2 0 2 2v3l6-4v12l-3-2M15 15v2q0 2-2 2H4q-2 0-2-2V7q0-2 2-2h1M2 2l20 20',
-  remove:'M6 6h12M10 10v7M14 10v7M5 6l1 14q0 1 2 1h8q2 0 2-1l1-14M3 6h18M9 6V3h6v3',
   grid:'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
   speaker:'M2 4h14v16H2zM20 5h2M20 12h2M20 19h2',
   send:'M3 3l19 9-19 9 3-9zM6 12h16',
@@ -54,6 +53,9 @@ function translate() {
     if (n.dataset.icon) icon(n,n.dataset.icon,n.dataset.t);
     else n.textContent = t(n.dataset.t);
   }
+  $('search').placeholder=t('Search members...|搜索参会成员...');
+  $('search').setAttribute('aria-label',$('search').placeholder);
+  $('messages').dataset.empty=t('No messages yet|暂无聊天消息，发送消息与参会者交流');
   $('message').placeholder = t('Message everyone|发送给所有人');
   $('message').setAttribute('aria-label',$('message').placeholder);
   for (const k of kinds) {
@@ -305,10 +307,12 @@ $('listen').onclick = () => {
   $('listen').hidden = true;
   for (const n of document.querySelectorAll('audio,video')) if (n.srcObject) play(n);
 };
+const PALETTE=['#356cb0','#7556a8','#ad4874','#257d75','#b55a30','#b74747',
+  '#4a6b83','#515da8','#926b28','#677c32','#287c97','#905587'];
 function avatar(node,name) {
-  let hash=0;
-  for (const ch of name.trim()) hash=(hash*31+ch.codePointAt(0))>>>0;
-  node.style.setProperty('--h',[172,210,246,282,333,22][hash%6]);
+  let h=2166136261;
+  for (const b of new TextEncoder().encode(name.trim())) h=Math.imul(h^b,16777619)>>>0;
+  node.style.background=PALETTE[h%12];
   node.textContent=Array.from(name.trim())[0]?.toUpperCase() || 'H';
 }
 const sim = $('sim');
@@ -589,6 +593,12 @@ function connect(result) {
     let msg;
     try { msg = JSON.parse(e.data); } catch { return; }
     switch (msg.type) {
+      case 'waiting_guest_arrived':
+        if (isHost()) {
+          waitingGuests.set(msg.wait_id,msg.display_name);
+          members();
+        }
+        break;
       case 'waiting_room_decision':
         if (!waiting) break;
         if (!msg.admitted) return finish('Host declined your request|主持人拒绝了入会申请');
@@ -618,14 +628,21 @@ function connect(result) {
         peers.delete(msg.peer_id);
         render();
         break;
-      case 'peer_media_updated':
-        if (peers.has(msg.peer_id)) Object.assign(peers.get(msg.peer_id),msg);
-        if (msg.peer_id===self) {
+      case 'peer_media_updated': {
+        const p=peers.get(msg.peer_id);
+        if (!p) break;
+        // The meter samples speaking_level. Keep focused roster buttons mounted between samples.
+        const changed=['audio_muted','video_muted','screen_sharing','hand_raised']
+          .some(key=>key in msg && p[key]!==msg[key]);
+        Object.assign(p,msg);
+        if (!changed) break;
+        if (msg.peer_id===self && 'hand_raised' in msg) {
           raised = msg.hand_raised;
           controls();
         }
         render();
         break;
+      }
       case 'chat_broadcast': chat(msg); break;
       case 'host_control_applied': control(msg.command); break;
       case 'meeting_ended': finish(ended); break;
@@ -647,7 +664,13 @@ function connect(result) {
 function control(c) {
   const mine = c.peer_id===self;
   switch (c.action) {
+    case 'admit_all_waiting': waitingGuests.clear(); members(); break;
+    case 'admit_waiting': case 'reject_waiting':
+      waitingGuests.delete(c.wait_id);
+      members();
+      break;
     case 'mute_all':
+      if (isHost()) break;
       canUnmute = c.allow_self_unmute;
       stop('audio');
       break;
@@ -664,9 +687,13 @@ function control(c) {
       if (!c.allowed && peers.get(self)?.role==='guest') stop('screen');
       render();
       break;
-    case 'set_locked': meeting.locked = c.locked; break;
+    case 'set_locked': meeting.locked = c.locked; members(); break;
     case 'set_co_host':
       if (peers.has(c.peer_id)) peers.get(c.peer_id).role=c.is_cohost?'co_host':'member';
+      if (mine && !isHost()) {
+        waitingGuests.clear();
+        if (drawer==='exit') openDrawer(null);
+      }
       render();
       break;
     case 'end_meeting_for_all': finish(ended);
@@ -694,6 +721,9 @@ function finish(pair) {
   ctx = null;
   attach(query('#preview video'),null);
   peers.clear();
+  waitingGuests.clear();
+  $('search').value='';
+  members();
   tiles.clear();
   $('grid').replaceChildren();
   $('hero').replaceChildren();
@@ -708,7 +738,15 @@ function finish(pair) {
   raised = false;
   canUnmute = true;
 }
-$('leave').onclick = () => finish('You left the meeting|您已离开会议');
+const leave=()=>finish('You left the meeting|您已离开会议');
+$('only').onclick=leave;
+$('end').onclick=()=>{ if (isHost()) command('end_meeting_for_all'); };
+$('leave').onclick=()=>{
+  if (!isHost()) return leave();
+  if (peers.size>1) return openDrawer('exit');
+  command('end_meeting_for_all');
+  finish(ended);
+};
 window.addEventListener('pagehide',()=>{ if (page!=='entry') finish('Session closed|会话已关闭'); });
 
 // Reserve stable uplink slots so mute, camera flips and sharing only replace tracks.
@@ -864,6 +902,7 @@ setInterval(()=>{
     const volume = p.audio_muted?0:Math.max(levels.get(id)||0,p.speaking_level||0);
     if (volume>peak) { loudest=id; peak=volume; }
     tiles.get(id)?.classList.toggle('active',volume>.09);
+    rows.get(id)?.classList.toggle('speaking',volume>.09);
   }
   if (loudest && loudest!==speaker && Date.now()-lastChange>1000) {
     speaker=loudest;
@@ -905,7 +944,7 @@ function zoom(video) {
   };
   video.ondblclick = () => apply(1);
 }
-const roles={host:'Host|主持人',co_host:'Co-host|联席主持人',member:'Member|成员',guest:'Guest|访客'};
+const roles={host:'Host|主持人',co_host:'Co-host|联席主持',member:'Member|成员',guest:'Guest|访客'};
 function statusIcon(key,label,off) {
   const mark=el('i','',key);
   icon(mark,key,null,off);
@@ -914,41 +953,100 @@ function statusIcon(key,label,off) {
   mark.title=t(label);
   return mark;
 }
-function row(p,name,role) {
+const isHost=()=>['host','co_host'].includes(peers.get(self)?.role);
+const waitingGuests=new Map(), rows=new Map();
+const command=(action,fields)=>send('host_control',{command:{action,...fields}});
+
+function action(label,kind,fields) {
+  const button=el('button',t(label));
+  button.onclick=()=>{
+    if (kind==='kick_peer' && !confirm(t(label)+' · '+peers.get(fields.peer_id).display_name+'?')) return;
+    command(kind,fields);
+  };
+  return button;
+}
+function person(name) {
   const item=el('p');
-  const medallion=el('span','','avatar');
-  avatar(medallion,p.display_name);
-  const caption=el('span',name);
-  caption.append(el('small',role));
-  item.append(medallion,caption);
-  if (p.hand_raised) item.append(statusIcon('hand','Raised|已举手'));
-  const mic=statusIcon('mic',p.audio_muted?'Muted|已静音':'Mic on|麦克风已开启',p.audio_muted);
-  const cam=statusIcon('video',p.video_muted?'Camera off|视频已关闭':'Camera on|视频已开启',p.video_muted);
-  const myRole=peers.get(self)?.role;
-  if (self!==p.peer_id && p.role!=='host' &&
-      (myRole==='host' || myRole==='co_host' && p.role!=='co_host')) {
-    const action=(key,label,command)=>{
-      const b=el('button');
-      icon(b,key,label);
-      b.onclick=()=>{
-        if (command.action==='kick_peer' && !confirm(t(label)+' · '+name+'?')) return;
-        send('host_control',{command:{peer_id:p.peer_id,...command}});
-      };
-      return b;
-    };
-    const mute=p.audio_muted?
-      action('micOff','Ask to unmute|邀请解除静音',{action:'request_unmute'}):
-      action('mic','Mute|静音',{action:'mute_peer'});
-    mute.classList.toggle('off',p.audio_muted);
-    item.append(cam,mute,action('remove','Remove|移出会议',{action:'kick_peer',ban_rejoin:false}));
-  } else item.append(mic,cam);
+  const badge=el('span','','avatar');
+  avatar(badge,name);
+  item.append(badge);
   return item;
 }
+function row(p,name,role) {
+  const id=p.peer_id;
+  const item=person(p.display_name);
+  rows.set(id,item);
+  const caption=el('span',name);
+  caption.title=name;
+  const tags=el('small');
+  tags.append(el('b',role));
+  const icons=el('span','','icons');
+  for (const [on,key,label] of [
+    [p.hand_raised,'hand','Raised|已举手'],
+    [p.screen_sharing,'share','Sharing|共享屏幕']
+  ]) if (on) {
+    tags.append(' '+t(label));
+    icons.append(statusIcon(key,label));
+  }
+  tags.append(el('em',' '+t('Speaking|发言中')));
+  caption.append(tags);
+  icons.append(statusIcon('mic',p.audio_muted?'Muted|已静音':'Mic on|麦克风已开启',p.audio_muted),
+    statusIcon('video',p.video_muted?'Camera off|视频已关闭':'Camera on|视频已开启',p.video_muted));
+  item.append(caption,icons);
+  item.classList.toggle('speaking',tiles.get(id)?.classList.contains('active'));
+  if (isHost() && id!==self && p.role!=='host' &&
+      (p.role!=='co_host'||peers.get(self).role==='host')) {
+    const buttons=el('span','','actions');
+    const target={peer_id:id};
+    buttons.append(p.audio_muted?action('Ask to unmute|邀请开麦','request_unmute',target):
+      action('Mute|静音','mute_peer',target),action('Remove|移出','kick_peer',{...target,ban_rejoin:false}));
+    item.append(buttons);
+  }
+  return item;
+}
+function members() {
+  const manage=isHost();
+  const count=waitingGuests.size;
+  $('people').classList.toggle('dot',manage && count>0);
+  rows.clear();
+  const bar=$('bar'), waiting=$('waiting'), roster=$('roster');
+  bar.hidden=drawer!=='people'||!manage;
+  waiting.replaceChildren();
+  roster.replaceChildren();
+  if (drawer!=='people') return;
+  if (manage) {
+    const allow=meeting.guest_screen_share_allowed;
+    const locked=meeting.locked;
+    const share=action(allow?'Disable guest sharing|禁止访客共享':'Allow guest sharing|允许访客共享',
+      'set_guest_screen_share',{allowed:!allow});
+    share.id='hostShare';
+    bar.replaceChildren(action('Mute all|全员静音','mute_all',{allow_self_unmute:true}),
+      action(locked?'Locked|已锁定':'Lock|锁定会议','set_locked',{locked:!locked}),share);
+    if (count) {
+      const heading=el('div',t('Waiting room|等候室')+' ('+count+')');
+      heading.append(action('Admit all|全部准入','admit_all_waiting'));
+      waiting.append(heading);
+      for (const [wait_id,name] of waitingGuests) {
+        const item=person(name);
+        item.append(el('span',name),action('Admit|准入','admit_waiting',{wait_id}),
+          action('Reject|拒绝','reject_waiting',{wait_id}));
+        waiting.append(item);
+      }
+    }
+  }
+  const filter=$('search').value.trim().toLowerCase();
+  for (const p of peers.values()) {
+    const role=roles[p.role]||roles.guest;
+    if ((p.display_name+' '+role).toLowerCase().includes(filter))
+      roster.append(row(p,displayName(p),t(role)));
+  }
+  if (!rows.size) roster.textContent=t('No matches|未找到参会成员');
+}
+const displayName=p=>p.display_name+(p.peer_id===self?t(' (You)|（我）'):'');
+$('search').oninput=members;
 function render() {
   if (page!=='stage') return;
   const keep = new Set();
-  const roster = $('roster');
-  if (drawer==='people') roster.replaceChildren();
   function tile(id,p,track,screen=false) {
     keep.add(id);
     let box = tiles.get(id);
@@ -967,12 +1065,11 @@ function render() {
     v.hidden = !track || track.muted;
     v.classList.toggle('mirror',!screen && (id===self || !self) && !sim.checked && facing==='user');
     attach(v,track);
-    const name = p.display_name + (p.peer_id===self?t(' (You)|（我）'):'');
+    const name=displayName(p);
     const role = t(roles[p.role] || roles.guest);
     label.classList.toggle('muted',!!p.audio_muted);
     label.replaceChildren(el('span',name+' · '+(screen?t('Screen|共享屏幕'):role)));
     if (p.hand_raised) label.append(statusIcon('hand','Raised|已举手'));
-    if (!screen && drawer==='people') roster.append(row(p,name,role));
   }
   const shares = [], incoming = new Map();
   for (const r of remote.values()) if (!r.audio) incoming.set(r.owner+(r.screen?'-screen':''),r.track);
@@ -992,15 +1089,10 @@ function render() {
     box.remove();
     tiles.delete(id);
   }
-  const canManage=['host','co_host'].includes(peers.get(self)?.role);
-  $('hostShare').hidden=drawer!=='people' || !canManage;
-  if (canManage) {
-    const allowed=meeting.guest_screen_share_allowed;
-    icon($('hostShare'),'share',allowed?'Disable guest sharing|禁止访客共享屏幕':'Allow guest sharing|允许访客共享屏幕');
-    $('hostShare').onclick=()=>send('host_control',{command:{action:'set_guest_screen_share',allowed:!allowed}});
-  }
+  members();
+  icon($('leave'),'leave',isHost()?'End|结束':'Leave|离开');
   const count=' ('+peers.size+')';
-  $('heading').textContent = drawer==='people'?t('Participants|参会成员')+count:t('Chat|聊天');
+  $('heading').textContent = drawer==='people'?t('Participants|参会成员')+count:drawer==='exit'?t('Leave meeting?|离开会议？'):t('Chat|聊天');
   icon($('people'),'people','People'+count+'|成员'+count);
   $('topic').textContent = meeting?.title||'Hagency Meet';
   layout();
@@ -1059,7 +1151,7 @@ function controls() {
   icon($('mic'),'mic',local.audio?'Mute|静音':'Unmute|解除静音',!local.audio);
   icon($('cam'),'video',local.video?'Stop video|停止视频':'Start video|开启视频',!local.video);
   icon($('share'),'share',local.screen?'Stop share|停止共享':'Share|共享屏幕');
-  icon($('hand'),'hand',raised?'Lower|放下':'Raise|举手');
+  icon($('hand'),'hand',raised?'Lower|手放下':'Raise|举手');
   viewLabel();
   for (const [id,on] of Object.entries({share:!!local.screen,hand:raised,people:drawer==='people',chat:drawer==='chat'})) {
     $(id).setAttribute('aria-pressed',on);
@@ -1084,7 +1176,8 @@ $('hand').onclick = () => {
 function openDrawer(which) {
   drawer = drawer===which?null:which;
   query('aside').hidden = !drawer;
-  $('roster').hidden = drawer!=='people';
+  $('search').hidden=$('list').hidden=drawer!=='people';
+  $('exit').hidden=drawer!=='exit';
   $('compose').hidden = $('messages').hidden = drawer!=='chat';
   if (drawer==='chat') {
     $('chat').classList.remove('dot');
@@ -1098,8 +1191,9 @@ for (const key of ['people','chat','close']) $(key).onclick = () => openDrawer(k
 document.addEventListener('keydown',e=>{ if (e.key==='Escape' && drawer) openDrawer(null); });
 function chat(msg) {
   const list = $('messages');
-  const line = el('p');
-  line.append(el('strong',msg.sender_name),'\n'+msg.text);
+  const line=el('p','',msg.sender_peer_id===self?'mine':'');
+  const time=new Date(msg.sent_at_ms??Date.now()).toTimeString().slice(0,5);
+  line.append(el('time',time),el('strong',msg.sender_name),'\n'+msg.text);
   list.append(line);
   if (list.childElementCount>300) list.firstChild.remove();
   list.scrollTop = list.scrollHeight;
@@ -1110,7 +1204,7 @@ $('compose').onsubmit = e => {
   const text = $('message').value.trim();
   if (text && send('chat_message',{text})) $('message').value = '';
 };
-$('invite').onclick = async () => {
+$('copy').onclick = $('invite').onclick = async () => {
   const link = location.origin+'/j/'+invitePath();
   const pin = $('pin').value;
   const text = [meeting?.title || 'Hagency Meet',format(code),link,
@@ -1127,7 +1221,7 @@ $('invite').onclick = async () => {
         if (!document.execCommand('copy')) throw new Error();
       } finally { field.remove(); }
     }
-    toast('Invitation copied|已复制邀请');
+    toast('Invite copied|邀请信息已复制');
   } catch { window.prompt(t('Copy invitation|复制邀请信息'),text); }
 };
 
