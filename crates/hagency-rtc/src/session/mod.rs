@@ -113,7 +113,8 @@ impl RtcSessionController {
     pub fn pop_event(&self) -> Option<Event> {
         self.ui.events.pop()
     }
-    /// Screen share requests and results, recording changes, and host notifications.
+    /// Screen share requests and results, recording changes, host notifications,
+    /// and remote desktop packets with their server-provided sender peer ID.
     /// PeerMediaUpdated is forwarded only for the local participant so capture
     /// can stop promptly when the server revokes sharing.
     pub fn pop_signal(&self) -> Option<Server> {
@@ -339,6 +340,9 @@ impl Roster {
                 if let Ok(c) = Candidate::from_sdp_string(raw.strip_prefix("a=").unwrap_or(raw)) {
                     engine.rtc.add_remote_candidate(c)
                 }
+            }
+            Server::ChatBroadcast { ref text, .. } if text.starts_with("\u{2063}hagency-rdp1:") => {
+                ui.signals.force_push(msg);
             }
             Server::ChatBroadcast {
                 sender_name,

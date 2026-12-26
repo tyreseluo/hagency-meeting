@@ -232,6 +232,37 @@ async fn waiting_room_heartbeat_admission_and_chat() {
 }
 
 #[tokio::test]
+async fn remote_desktop_packets_preserve_sender_and_bypass_chat() {
+    timeout(Duration::from_secs(5), async {
+        let (session, mut ws, _) = admitted_session().await;
+        let broadcast = |text: &str| Server::ChatBroadcast {
+            sender_peer_id: "alice".into(),
+            sender_name: "Alice".into(),
+            text: text.into(),
+            sent_at_ms: 42,
+        };
+        let packet = broadcast("\u{2063}hagency-rdp1:payload");
+        send_event(&mut ws, &packet).await;
+        send_event(&mut ws, &broadcast("Hello")).await;
+        // The pong follows both broadcasts on the same ordered socket.
+        let pong = Server::Pong { ts_ms: 43 };
+        send_event(&mut ws, &pong).await;
+        assert_eq!(next_signal(&session).await, packet);
+        assert_eq!(next_signal(&session).await, pong);
+
+        let mut chats = Vec::new();
+        while let Some(event) = session.pop_event() {
+            if let Event::ChatReceived { text, .. } = event {
+                chats.push(text);
+            }
+        }
+        assert_eq!(chats, ["Hello"]);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn screen_takeover_and_recording_signals() {
     let server = async {
         let (session, mut ws, _) = admitted_session().await;
