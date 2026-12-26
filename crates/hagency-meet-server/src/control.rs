@@ -52,13 +52,7 @@ impl Hub {
             Command::SetGuestScreenShare { allowed } => {
                 room.change(&self.db, |info| info.guest_screen_share_allowed = allowed)?;
                 if !allowed {
-                    room.update_matching(|p| {
-                        if p.summary.role != Role::Guest || !p.summary.screen_sharing {
-                            return false;
-                        }
-                        p.summary.screen_sharing = false;
-                        true
-                    })
+                    room.revoke_guest_sharing();
                 }
             }
             Command::MuteAll { allow_self_unmute } => {

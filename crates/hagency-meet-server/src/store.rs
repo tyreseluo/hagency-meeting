@@ -20,22 +20,32 @@ pub(crate) struct Stored {
     token_digest: String,
 }
 
+pub(crate) fn sanitize(info: &mut MeetingInfo) {
+    info.passcode = None;
+    info.pwd_token = None;
+    info.join_url = hagency_meet_proto::strip_pwd_from_join_url(&info.join_url);
+    info.deep_link_url = format!("hagency://meet/{}", info.meeting_code);
+}
+
 impl Stored {
-    pub fn accepts(&self, cfg: &Config, pass: Option<&str>, token: Option<&str>) -> bool {
+    pub fn accepts_pass(&self, cfg: &Config, pass: Option<&str>) -> bool {
         let id = &self.info.meeting_id;
-        let pass_ok = pass.is_some_and(|p| {
+        pass.is_some_and(|p| {
             matches_digest(
                 &sign(cfg.secret(), format!("pass:{id}:{p}").as_bytes()),
                 &self.pass_digest,
             )
-        });
-        let token_ok = token.is_some_and(|t| {
+        })
+    }
+
+    pub fn accepts_token(&self, cfg: &Config, token: Option<&str>) -> bool {
+        let id = &self.info.meeting_id;
+        token.is_some_and(|t| {
             matches_digest(
                 &sign(cfg.secret(), format!("token:{id}:{t}").as_bytes()),
                 &self.token_digest,
             )
-        });
-        pass_ok || token_ok
+        })
     }
 }
 
@@ -69,7 +79,9 @@ impl Store {
             .prepare("SELECT data FROM meetings WHERE ended_ms IS NULL")?;
         let mut out = Vec::new();
         for row in stmt.query_map([], |row| row.get::<_, String>(0))? {
-            out.push(serde_json::from_str(&row?)?);
+            let mut record: Stored = serde_json::from_str(&row?)?;
+            sanitize(&mut record.info);
+            out.push(record);
         }
         Ok(out)
     }
@@ -83,8 +95,8 @@ impl Store {
             |r| r.get(0),
         )?)
     }
-    fn allocate(conn: &Connection, pmi: bool, user: &str) -> Result<MeetingCode> {
-        if pmi {
+    fn allocate(conn: &Connection, pmi_owner: Option<&str>) -> Result<MeetingCode> {
+        if let Some(user) = pmi_owner {
             if let Some(code) = conn
                 .query_row(
                     "SELECT code FROM pmi_bindings WHERE user_id=?",
@@ -103,7 +115,7 @@ impl Store {
                 return MeetingCode::parse(&code).map_err(|_| ApiError::INTERNAL);
             }
         }
-        let range = if pmi {
+        let range = if pmi_owner.is_some() {
             90_000_000..100_000_000
         } else {
             10_000_000..90_000_000
@@ -113,7 +125,7 @@ impl Store {
             let code =
                 MeetingCode::from_prefix8(&prefix.to_string()).map_err(|_| ApiError::INTERNAL)?;
             if Self::available(conn, code.digits(), now_ms())? {
-                if pmi {
+                if let Some(user) = pmi_owner {
                     conn.execute(
                         "INSERT INTO pmi_bindings VALUES(?,?)",
                         [user, code.digits()],
@@ -128,7 +140,7 @@ impl Store {
     pub fn create(
         &mut self,
         cfg: &Config,
-        user: String,
+        user: Option<String>,
         req: CreateMeetingRequest,
         rtc: bool,
     ) -> Result<(Stored, MeetingInfo)> {
@@ -152,10 +164,25 @@ impl Store {
             return Err(ApiError::bad("invalid_passcode"));
         }
         let tx = self.0.transaction()?;
-        let code = Self::allocate(&tx, req.use_pmi, &user)?;
+        let pmi_owner = if req.use_pmi {
+            Some(user.as_deref().ok_or(ApiError::OPENID)?)
+        } else {
+            None
+        };
+        let code = Self::allocate(&tx, pmi_owner)?;
         let digits = code.digits();
         let id = random_id();
-        let token = crate::auth::invite_token(cfg.secret(), digits, &pass);
+        // A previously shared invite must not confer host rights if a code and PIN
+        // are ever reused. Matrix-owned rooms keep the original v1 signing key.
+        let creator_key = user
+            .is_none()
+            .then(|| sign(cfg.secret(), format!("creator:{id}").as_bytes()));
+        let token = hagency_meet_proto::sign_pwd_token(
+            creator_key.as_deref().unwrap_or(cfg.secret()).as_bytes(),
+            &code,
+            &pass,
+        );
+
         let pass_digest = sign(cfg.secret(), format!("pass:{id}:{pass}").as_bytes());
         let token_digest = sign(cfg.secret(), format!("token:{id}:{token}").as_bytes());
         let mut info = MeetingInfo {
@@ -163,8 +190,16 @@ impl Store {
             meeting_code: digits.to_owned(),
             formatted_code: code.formatted(),
             title: req.title.trim().to_owned(),
-            host_display_name: req.host_display_name.unwrap_or_else(|| user.clone()),
-            host_user_id: Some(user),
+            host_display_name: req
+                .host_display_name
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| user.clone())
+                .unwrap_or_else(|| "Host".into()),
+            host_user_id: user,
+            live_started_at_ms: None,
+            server_now_ms: None,
+            recording_active: false,
+            recording_by_name: None,
             // A ticket or a start time alone does not make a room live.
             status: MeetingStatus::Scheduled,
             guest_join_policy: req.guest_join_policy,
@@ -194,8 +229,7 @@ impl Store {
             params![digits, info.meeting_id, serde_json::to_string(&record)?],
         )?;
         tx.commit()?;
-        info.join_url.push_str(&format!("?pwd={token}"));
-        info.deep_link_url.push_str(&format!("?pwd={token}"));
+        info.server_now_ms = Some(now_ms());
         info.passcode = Some(pass);
         info.pwd_token = Some(token);
         Ok((record, info))

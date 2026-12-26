@@ -93,8 +93,22 @@ impl App {
         Ok(())
     }
 
+    pub(crate) async fn optional_user(
+        &self,
+        token: Option<&str>,
+        headers: &HeaderMap,
+    ) -> Result<Option<String>> {
+        let token = token
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| bearer(headers).filter(|s| !s.trim().is_empty()));
+        match token {
+            Some(_) => self.verify(token).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
     pub(crate) async fn verify(&self, token: Option<&str>) -> Result<String> {
-        let invalid = ApiError(StatusCode::UNAUTHORIZED, "invalid_openid");
+        let invalid = ApiError::OPENID;
         if self.config.allow_dev_openid_bypass {
             return Ok(token.unwrap_or("@dev:hagency.org").to_owned());
         }
@@ -164,16 +178,6 @@ impl Attempts {
             ApiError(StatusCode::FORBIDDEN, "invalid_passcode")
         })
     }
-}
-
-// Same 96-bit tag and domain separation as hagency-meet-proto v1.
-pub(crate) fn invite_token(secret: &str, code: &str, pass: &str) -> String {
-    let mut mac =
-        Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
-    mac.update(b"hagency.meet.pwd.v1\0");
-    mac.update(code.as_bytes());
-    mac.update(pass.as_bytes());
-    URL_SAFE_NO_PAD.encode(&mac.finalize().into_bytes()[..12])
 }
 
 // MSC4143 discovery + SFU credential exchange. The media transport is Hagency's.
