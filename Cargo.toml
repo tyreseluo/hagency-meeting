@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hagency-meet-proto",
+    "crates/hagency-meet-sfu",
+    "crates/hagency-meet-web",
+    "crates/hagency-meet-server",
+    "crates/hagency-rtc",
+    "crates/hagency-rtc-mobile",
+    "crates/hagency-meet-ui",
+]
+default-members = [
+    "crates/hagency-meet-proto",
+    "crates/hagency-meet-sfu",
+    "crates/hagency-meet-web",
+    "crates/hagency-meet-server",
+    "crates/hagency-rtc",
+    "crates/hagency-rtc-mobile",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/tyreseluo/hagency-meet"

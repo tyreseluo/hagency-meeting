@@ -1,0 +1,13 @@
+[package]
+name = "hagency-rtc-mobile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "iOS, Android, and OpenHarmony (HarmonyOS NEXT) hardware camera, codec, screen share, audio 3A, and webpki TLS backends for Hagency Meet"
+
+[dependencies]
+hagency-meet-proto = { path = "../hagency-meet-proto" }
+hagency-rtc = { path = "../hagency-rtc" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
