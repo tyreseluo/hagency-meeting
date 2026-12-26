@@ -3,11 +3,25 @@ name = "hagency-rtc"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Pure-Rust cross-platform client WebRTC session, H.264 RTP packetizer, lock-free audio jitter buffer, and desktop hardware media backends"
 
 [dependencies]
 hagency-meet-proto = { path = "../hagency-meet-proto" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
 tracing = "0.1"
+str0m = { version = "0.26", default-features = false }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+webpki-roots = "1"
+rind-rustls = "0.23"
+futures-util = { version = "0.3", features = ["sink"] }
+crossbeam-queue = "0.3"
+nanoaudio-g722 = "0.1.1"
+
+# str0m's built-in "rust-crypto" enables dimpl/rcgen -> aws-lc-sys.
+# Pass this provider explicitly to each Rtc, even in a mixed workspace.
+rind-str0m = "0.26"

@@ -1,4 +1,5 @@
 //! Pure-Rust client WebRTC engine and 6-platform `PlatformMediaBackend` abstraction.
+#![forbid(unsafe_code)]
 
 use hagency_meet_proto::{JoinMeetingOutcome, MeetingInfo, ParticipantSummary};
 
@@ -33,6 +34,7 @@ pub enum CameraFacing {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)] // Preserve the Wave 0 public event ABI.
 pub enum RtcClientEvent {
     Connected {
         meeting: MeetingInfo,
@@ -77,3 +79,18 @@ pub fn describe_join_outcome(outcome: &JoinMeetingOutcome) -> &'static str {
         JoinMeetingOutcome::Waiting { .. } => "waiting",
     }
 }
+
+mod api;
+pub mod audio;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "windows",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
+pub mod desktop;
+pub mod media;
+pub mod rtp_h264;
+pub mod synthetic;
+pub use api::{MeetApiClient, MeetingPreview};
+mod session;
+pub use session::RtcSessionController;
