@@ -286,7 +286,7 @@ let browser;
     await check('sharing',false);
     await click('hand');
     await expectEvent('raise_hand',m=>m.raised);
-    event({type:'peer_joined',participant:{peer_id:'other',display_name:'Chris'}});
+    event({type:'peer_joined',participant:{peer_id:'other',display_name:'Chris',unmute_blocked:true}});
     event({type:'peer_media_updated',peer_id:'host',speaking_level:.9,audio_muted:false,video_muted:true,screen_sharing:false});
     await page.waitForSelector('#tiles .active');
     await gallery(3,2);
@@ -301,6 +301,9 @@ let browser;
     await click('people');
     await page.waitForSelector('#roster p:nth-child(3)');
     await size('people');
+    await check('roster p:last-child strong');
+    event({type:'peer_media_updated',peer_id:'other',unmute_blocked:false,audio_muted:false});
+    await check('roster p:last-child strong',false);
     await page.waitForSelector('#roster p.speaking');
     assert.equal(await style('#roster p.speaking .avatar','outlineColor'),'rgb(16, 185, 129)');
     assert.equal(await style('#roster .avatar','width'),'30px');
@@ -315,6 +318,133 @@ let browser;
     arrival('hidden','Hidden');
     await check('hostShare',false);
     assert.equal(await page.locator('#roster button').count(),0);
+    // A server block must close the microphone and prevent reacquisition.
+    const role=(peer_id,role)=>event({type:'peer_role_updated',peer_id,role});
+    const blocked=(peer_id,unmute_blocked)=>event({type:'peer_media_updated',peer_id,unmute_blocked});
+    const block=(peer_id,allow_self_unmute)=>({action:'set_peer_unmute_allowed',peer_id,allow_self_unmute});
+    const expectToast=text=>page.waitForFunction(t=>document.querySelector('#toast').textContent===t,text);
+    const selfBlocked=async()=>{
+      await check('roster p:first-child strong');
+      await check('mic.off');
+      const count=events.filter(m=>m.type==='update_media_state'&&!m.audio_muted).length;
+      await click('mic');
+      await expectToast(mobile?'主持人已禁止您自行开麦':'The host disabled self-unmute.');
+      assert.equal(events.filter(m=>m.type==='update_media_state'&&!m.audio_muted).length,count);
+    };
+    blocked('self',true);
+    await selfBlocked();
+    applied({action:'request_unmute',peer_id:'self'});
+    await check('roster p:first-child strong',false);
+    await check('mic.off'); // Permission never starts the microphone.
+    if (!mobile) {
+      await click('mic');
+      await check('mic.off',false);
+    }
+    applied(block('self',false));
+    await selfBlocked();
+    applied(block('self',true));
+    await check('roster p:first-child strong',false);
+    await check('mic.off');
+    // A late permission result must not restore capture after a room-wide block.
+    if (!mobile) {
+      await page.evaluate(()=>{
+        const md=navigator.mediaDevices;
+        const capture=md.getUserMedia.bind(md);
+        md.getUserMedia=async c=>{
+          md.getUserMedia=capture;
+          const stream=await capture(c);
+          window.delayed=stream.getAudioTracks()[0];
+          return new Promise(resolve=>window.releaseMic=()=>resolve(stream));
+        };
+      });
+      await click('mic');
+      await page.waitForFunction(()=>window.releaseMic);
+    }
+    applied({action:'mute_all',allow_self_unmute:false});
+    await selfBlocked();
+    if (!mobile) {
+      await page.evaluate(()=>window.releaseMic());
+      await page.waitForFunction(()=>window.delayed.readyState==='ended');
+      await check('mic.off');
+    }
+    applied({action:'mute_all',allow_self_unmute:true});
+    await check('roster strong',false);
+    await check('mic.off');
+
+    // The host password is separate from the entry PIN and can start with zero.
+    await click('claimHostBtn');
+    await fill('hostPin','1');
+    await page.locator('#claimHostBox [type=reset]').click();
+    await check('claimHostBox',false);
+    await click('claimHostBtn');
+    assert.equal(await page.inputValue('#hostPin'),'');
+    await size('claim');
+    const claimPin=async host_passcode=>{
+      await fill('hostPin',host_passcode);
+      await click('claimHostSubmit');
+      assert.deepEqual(await expectEvent('claim_host',m=>m.host_passcode===host_passcode),
+        {type:'claim_host',host_passcode});
+    };
+    await fill('hostPin','12345x');
+    await click('claimHostSubmit');
+    await expectToast(mobile?'请输入6位数字':'Enter 6 digits');
+    assert(!events.some(m=>m.type==='claim_host'));
+    await claimPin('123456');
+    event({type:'host_claim_result',approved:false,reason:'wrong_password'});
+    await expectToast(mobile?'主持人密码错误':'Incorrect host PIN');
+    await check('hostShare',false);
+    await claimPin('333333');
+    event({type:'host_claim_result',approved:false,reason:'too_many_attempts'});
+    await expectToast(mobile?'尝试次数过多，请稍后再试':'Too many attempts. Try later');
+    blocked('self',true);
+    await check('roster p:first-child strong');
+    await claimPin('001024');
+    event({type:'host_claim_result',approved:true,...(mobile?{host_passcode:'059432'}:{})});
+    await expectToast(mobile?'您已成为主持人':'You are the host');
+    await check('claimHostBox',false);
+    await check('claimHostBtn',false);
+    await check('hostShare');
+    await check('roster p:first-child strong',false);
+    await check('mic.off');
+    const secret=mobile?'059432':'001024';
+    assert((await page.textContent('#secret')).includes(secret));
+    if (mobile) await page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>window.copied=text}}));
+    await click('secret');
+    assert.equal(await page.evaluate(()=>window.copied),secret);
+    await click('copy');
+    await expectToast(mobile?'邀请信息已复制':'Invite copied');
+    assert(!(await page.evaluate(()=>window.copied)).includes(secret));
+    await size('host');
+    const actions=page.locator('#roster p:last-child .actions button');
+    assert.equal(await actions.count(),4);
+    await actions.nth(2).click();
+    assert.equal((await expectCommand('set_co_host')).command.is_cohost,true);
+    applied({action:'set_co_host',peer_id:'other',is_cohost:true});
+    await page.waitForFunction(()=>/Revoke co-host|取消联席/.test(document.querySelector('#roster').textContent));
+    await actions.nth(2).click();
+    await expectEvent('host_control',m=>m.command.action==='set_co_host'&&!m.command.is_cohost);
+    role('self','co_host');
+    await check('secret',false);
+    assert.equal(await page.textContent('#secret'),'');
+    await check('hostShare');
+    await check('roster .actions',false); // A co-host cannot control another moderator.
+    role('other','member');
+    await check('roster .actions');
+    assert.equal(await actions.count(),3);
+    role('self','guest');
+    await check('hostShare',false);
+    await check('claimHostBtn');
+    role('self','host');
+    await check('hostShare');
+    await check('secret',false);
+    assert.equal(await actions.count(),4);
+    await click('leave');
+    await check('exit');
+    role('self','guest');
+    await check('exit',false);
+    await click('people');
+    await check('hostShare',false);
+    await check('claimHostBtn');
     event({type:'host_control_applied',command:{action:'set_co_host',peer_id:'self',is_cohost:true}});
     await check('hostShare');
     arrival('a','Zoë');
@@ -353,6 +483,25 @@ let browser;
     await expectEvent('host_control',m=>m.command.action==='set_guest_screen_share' && m.command.allowed);
     applied({action:'set_guest_screen_share',allowed:true});
     await page.waitForFunction(()=>/Disable guest sharing|禁止访客共享/.test(document.querySelector('#hostShare').textContent));
+    const hardMute={action:'mute_all',allow_self_unmute:false};
+    await page.locator('#bar button').filter({hasText:/Block all mics|全员禁麦/}).click();
+    await expectEvent('host_control',m=>m.command.action==='mute_all'&&!m.command.allow_self_unmute);
+    applied(hardMute);
+    await check('roster p:last-child strong');
+    assert.equal(await page.locator('#roster strong').count(),1);
+    for (const allow of [true,false]) {
+      await actions.nth(1).click();
+      const message=await expectEvent('host_control',m=>m.command.action==='set_peer_unmute_allowed'&&
+        m.command.allow_self_unmute===allow);
+      assert.deepEqual(message.command,block('other',allow));
+      applied(message.command);
+      await check('roster p:last-child strong',!allow);
+      await check('roster p:last-child .mic.off');
+    }
+    applied({action:'request_unmute',peer_id:'other'});
+    await check('roster p:last-child strong',false);
+    event({type:'peer_media_updated',peer_id:'other',audio_muted:false});
+    await check('roster p:last-child .mic.off',false);
     await page.locator('#roster button').first().focus();
     event({type:'peer_media_updated',peer_id:'other',speaking_level:.8});
     await page.waitForSelector('#roster p.speaking .actions');
@@ -459,12 +608,17 @@ let browser;
         };
       });
       meeting.has_passcode=false;
+      participants=[{...person,role:'guest',unmute_blocked:true}];
       events.length=0;
       await page.goto(origin+'/j/839204518?simcam=1');
       await check('lobby');
       await check('pin',false);
       await click('enter');
       assert.deepEqual(requests.at(-1),{display_name:'Guest'});
+      assert.equal((await expectEvent('update_media_state')).audio_muted,true);
+      await click('people');
+      await selfBlocked();
+      await click('close');
       const first=await expectEvent('sdp_offer');
       assert(!first.sdp.includes('a=msid:self-screen'));
       const answer=await page.evaluate(async sdp=>{

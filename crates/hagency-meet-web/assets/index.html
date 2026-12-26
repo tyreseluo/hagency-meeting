@@ -91,7 +91,15 @@ Hagency <b>Meet</b>
 <aside hidden>
 <div><strong id=heading></strong><button id=close data-icon=close data-t="Close|关闭"></button></div>
 <input id=search type=search>
-<div id=list><div id=waiting></div><div id=roster></div></div>
+<div id=list>
+<button id=claimHostBtn data-t="Claim Host|申请成为主持人"></button>
+<form id=claimHostBox hidden>
+<input id=hostPin type=password maxlength=6 inputmode=numeric autocomplete=off>
+<button id=claimHostSubmit class=primary data-t="Confirm|确认"></button>
+<button type=reset data-t="Cancel|取消"></button>
+</form>
+<button id=secret hidden><i data-icon=copy></i><span id=hostCode></span></button>
+<div id=waiting></div><div id=roster></div></div>
 <div id=bar></div>
 <div id=exit>
 <button id=end data-t="End for everyone|结束全员会议"></button>
