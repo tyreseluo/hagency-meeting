@@ -6,7 +6,7 @@ use crate::{
 };
 use hagency_meet_proto::ClientSignalMsg;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, VecDeque},
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
@@ -14,16 +14,25 @@ use std::{
 };
 use str0m::{
     ice::StunMessage,
-    net::{Protocol, Receive, Transmit},
+    net::{Protocol, Receive},
     Input, Output,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
     sync::{broadcast, mpsc},
     task::JoinSet,
     time::{sleep_until, timeout},
 };
+
+// Both ICE-TCP and TURN must absorb a keyframe while the writer is busy.
+pub(crate) fn packet_queue() -> (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) {
+    mpsc::channel(256)
+}
+
+const TRANSMITS_PER_TURN: usize = 64;
+// Bound retained datagrams even if a peer repeatedly triggers large RTX bursts.
+const MAX_PENDING: usize = 1024;
 
 fn socket(port: u16, dual: bool, kind: socket2::Type) -> io::Result<socket2::Socket> {
     let ip = if dual {
@@ -78,16 +87,7 @@ pub(crate) async fn bind(mut cfg: SfuConfig) -> io::Result<SfuEngine> {
     let (audio, _) = broadcast::channel(512);
     let (demand, _) = broadcast::channel(128);
     let router = Router::new(audio.clone(), demand.clone());
-    let mut mux = Mux {
-        config: config.clone(),
-        router,
-        udp,
-        dual,
-        timers: BTreeSet::new(),
-        ufrags: HashMap::new(),
-        routes: HashMap::new(),
-        writers: HashMap::new(),
-    };
+    let mut mux = Mux::new(config.clone(), router, udp, dual);
     tokio::spawn(async move {
         tokio::select! {
             _=turn::run(stun,mux.config.clone(),dual)=>tracing::error!("TURN listener stopped"),
@@ -109,12 +109,27 @@ struct Mux {
     udp: UdpSocket,
     dual: bool,
     timers: BTreeSet<(Instant, Id)>,
+    ready: VecDeque<Id>,
     ufrags: HashMap<String, Id>,
     routes: HashMap<(Protocol, SocketAddr), Id>,
     writers: HashMap<SocketAddr, mpsc::Sender<Vec<u8>>>,
 }
 
 impl Mux {
+    fn new(config: Arc<SfuConfig>, router: Router, udp: UdpSocket, dual: bool) -> Self {
+        Self {
+            config,
+            router,
+            udp,
+            dual,
+            timers: BTreeSet::new(),
+            ready: VecDeque::new(),
+            ufrags: HashMap::new(),
+            routes: HashMap::new(),
+            writers: HashMap::new(),
+        }
+    }
+
     async fn run(&mut self, listener: TcpListener, mut rx: mpsc::Receiver<Request>) {
         let (tx, mut frames) = mpsc::channel::<TcpPacket>(512);
         let mut streams = JoinSet::new();
@@ -123,15 +138,18 @@ impl Mux {
             while let Some(id) = self.router.dirty.iter().next().cloned() {
                 self.router.dirty.remove(&id);
                 if self.router.peers.contains_key(&id) {
-                    self.drain(id).await;
+                    self.drain(id);
                 }
             }
+            self.flush_turn().await;
             let next = self
                 .timers
                 .first()
                 .map(|t| t.0)
                 .unwrap_or_else(|| Instant::now() + Duration::from_secs(60));
             tokio::select! {
+                // A backlog must not sleep until the next socket read or RTC timer.
+                _=tokio::task::yield_now(), if !self.ready.is_empty()=>{}
                 req=rx.recv()=>{
                     let Some(req)=req else{return;};
                     let res=self.command(&req.id,req.room,req.command);
@@ -145,7 +163,7 @@ impl Mux {
                 Ok((socket,addr))=listener.accept(),if streams.len()<1024=>{
                     let addr=normalized(addr);
                     if self.writers.contains_key(&addr){continue;}
-                    let (out,packets)=mpsc::channel(128);
+                    let (out,packets)=packet_queue();
                     self.writers.insert(addr,out);
                     let tx=tx.clone();
                     streams.spawn(async move {let _=tcp_stream(socket,addr,tx,packets).await;addr});
@@ -200,21 +218,29 @@ impl Mux {
             self.remove(&id);
             return Ok(());
         };
-        if let ClientSignalMsg::SetSubscription { peer_id, .. } = &msg {
-            if peer_id == id.as_ref()
-                || !self
-                    .router
-                    .peers
-                    .get(peer_id.as_str())
-                    .is_some_and(|p| p.room == room)
-            {
+        if let ClientSignalMsg::SetSubscription {
+            peer_id,
+            track_kind,
+            layer,
+            enabled,
+        } = msg
+        {
+            let Some((publisher, _)) = self
+                .router
+                .peers
+                .get_key_value(peer_id.as_str())
+                .filter(|(publisher, peer)| **publisher != id && peer.room == room)
+            else {
                 return Err(invalid("publisher not in room"));
+            };
+            let publisher = publisher.clone();
+            let peer = self.router.peers.get_mut(&id).unwrap();
+            if peer.set_subscription(publisher, track_kind, enabled.then_some(layer)) {
+                self.router.reconcile(&room);
             }
+            return Ok(());
         }
-        let update = matches!(
-            msg,
-            ClientSignalMsg::SdpAnswer { .. } | ClientSignalMsg::SetSubscription { .. }
-        );
+        let update = matches!(msg, ClientSignalMsg::SdpAnswer { .. });
         let peer = self.router.peers.get_mut(&id).unwrap();
         self.router.dirty.insert(id.clone());
         peer.signal(msg)?;
@@ -236,6 +262,7 @@ impl Mux {
             return;
         };
         self.ufrags.remove(&peer.ufrag);
+        self.ready.retain(|queued| queued != id);
         self.routes.retain(|(proto, addr), v| {
             if v == id && *proto == Protocol::Tcp {
                 self.writers.remove(addr);
@@ -302,13 +329,16 @@ impl Mux {
         self.router.dirty.insert(id);
     }
 
-    async fn drain(&mut self, id: Id) {
+    // str0m requires polling through Timeout before the next input. Stage the
+    // datagrams here so that network I/O can be scheduled separately.
+    fn drain(&mut self, id: Id) {
         let peer = self.router.peers.get_mut(&id).unwrap();
         if let Some(t) = peer.deadline.take() {
             self.timers.remove(&(t, id.clone()));
         }
         let room = peer.room.clone();
         let mut update = false;
+        let mut dropped = 0;
         loop {
             let peer = self.router.peers.get_mut(&id).unwrap();
             if !peer.rtc.is_alive() || peer.signals.is_closed() {
@@ -324,7 +354,16 @@ impl Mux {
                 Ok(Output::Event(e)) => {
                     update |= self.router.event(&id, e);
                 }
-                Ok(Output::Transmit(packet)) => self.transmit(packet).await,
+                Ok(Output::Transmit(packet)) => {
+                    if peer.transmits.is_empty() {
+                        self.ready.push_back(id.clone());
+                    }
+                    if peer.transmits.len() < MAX_PENDING {
+                        peer.transmits.push_back(packet);
+                    } else {
+                        dropped += 1;
+                    }
+                }
                 Err(error) => {
                     tracing::warn!(%error,"WebRTC connection failed");
                     self.remove(&id);
@@ -332,25 +371,48 @@ impl Mux {
                 }
             }
         }
+        if dropped > 0 {
+            tracing::warn!(%id, dropped, "SFU transmit backlog full");
+        }
         if update {
             self.router.reconcile(&room);
         }
     }
 
-    async fn transmit(&self, packet: Transmit) {
-        match packet.proto {
-            Protocol::Udp => {
-                let _ = self
-                    .udp
-                    .send_to(&packet.contents, wire(packet.destination, self.dual))
-                    .await;
-            }
-            Protocol::Tcp => {
-                if let Some(tx) = self.writers.get(&packet.destination) {
-                    let _ = tx.try_send(packet.contents.into());
+    async fn flush_turn(&mut self) {
+        // Snapshot the length so requeued peers cannot spend two budgets
+        // before the mux gets another chance to handle input.
+        for _ in 0..self.ready.len() {
+            let id = self.ready.pop_front().unwrap();
+            let peer = self.router.peers.get_mut(&id).unwrap();
+            let count = peer.transmits.len().min(TRANSMITS_PER_TURN);
+            let mut dropped = 0;
+            for packet in peer.transmits.drain(..count) {
+                match packet.proto {
+                    Protocol::Udp => {
+                        let _ = self
+                            .udp
+                            .send_to(&packet.contents, wire(packet.destination, self.dual))
+                            .await;
+                    }
+                    Protocol::Tcp => {
+                        if let Some(tx) = self.writers.get(&packet.destination) {
+                            if let Err(mpsc::error::TrySendError::Full(_)) =
+                                tx.try_send(packet.contents.into())
+                            {
+                                dropped += 1;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
-            _ => {}
+            if dropped > 0 {
+                tracing::warn!(%id, dropped, "ICE-TCP transmit queue full");
+            }
+            if !peer.transmits.is_empty() {
+                self.ready.push_back(id);
+            }
         }
     }
 }
@@ -375,11 +437,11 @@ async fn tcp_stream(
     socket: TcpStream,
     addr: SocketAddr,
     tx: mpsc::Sender<TcpPacket>,
-    mut rx: mpsc::Receiver<Vec<u8>>,
+    rx: mpsc::Receiver<Vec<u8>>,
 ) -> io::Result<()> {
     let local = normalized(socket.local_addr()?);
     socket.set_nodelay(true)?;
-    let (mut read, mut write) = socket.into_split();
+    let (mut read, write) = socket.into_split();
     let reader = async {
         loop {
             let n = timeout(Duration::from_secs(45), read.read_u16()).await??;
@@ -393,14 +455,170 @@ async fn tcp_stream(
             }
         }
     };
-    let writer = async {
-        while let Some(buf) = rx.recv().await {
-            write
-                .write_u16(u16::try_from(buf.len()).map_err(invalid)?)
-                .await?;
-            write.write_all(&buf).await?;
-        }
-        Ok(())
+    tokio::select! {res=reader=>res,res=write_frames(write,rx)=>res}
+}
+
+async fn write_frames(
+    mut write: impl AsyncWrite + Unpin,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+) -> io::Result<()> {
+    // Reuse one buffer per stream. With TCP_NODELAY a separate header
+    // write can put just two bytes in its own TCP segment.
+    let mut frame = Vec::new();
+    while let Some(buf) = rx.recv().await {
+        let size = u16::try_from(buf.len()).map_err(invalid)?;
+        frame.clear();
+        frame.reserve(2 + buf.len());
+        frame.extend_from_slice(&size.to_be_bytes());
+        frame.extend_from_slice(&buf);
+        write.write_all(&frame).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hagency_meet_proto::{MediaTrackKind, VideoQualityLayer as Layer};
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
     };
-    tokio::select! {res=reader=>res,res=writer=>res}
+    use str0m::net::Transmit;
+
+    // A socket can coalesce separate writes, so record each call before TCP.
+    #[derive(Default)]
+    struct Writes(Vec<Vec<u8>>);
+
+    impl AsyncWrite for Writes {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.0.push(buf.to_vec());
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn rfc4571_writes_each_header_and_payload_together() {
+        let (tx, rx) = packet_queue();
+        let mut writes = Writes::default();
+        for len in [0, 1200, 3, 65535, 65536] {
+            tx.try_send(vec![0xab; len]).unwrap();
+        }
+        drop(tx);
+        let err = write_frames(&mut writes, rx).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(writes.0.len(), 4);
+        for (frame, len) in writes.0.iter().zip([0u16, 1200, 3, 65535]) {
+            assert_eq!(frame[..2], len.to_be_bytes());
+            assert_eq!(frame[2..], vec![0xab; len as usize]);
+        }
+    }
+
+    async fn mux() -> Mux {
+        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let router = Router::new(broadcast::channel(1).0, broadcast::channel(1).0);
+        let mut mux = Mux::new(Arc::new(SfuConfig::default()), router, udp, false);
+        for id in ["video", "audio"] {
+            mux.command(id, None, Command::Join("room".into(), mpsc::channel(1).0))
+                .unwrap();
+        }
+        mux
+    }
+
+    #[tokio::test]
+    async fn keyframe_spans_turns_without_starving_audio_or_losing_fragments() {
+        let mut mux = mux().await;
+        let (tx, mut rx) = packet_queue();
+        let dest = SocketAddr::from((Ipv4Addr::LOCALHOST, 10000));
+        mux.writers.insert(dest, tx);
+        let audio = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let src = mux.udp.local_addr().unwrap();
+        let video: Id = "video".into();
+        let voice: Id = "audio".into();
+        let fragments = &mut mux.router.peers.get_mut(&video).unwrap().transmits;
+        for n in 0..=255u8 {
+            fragments.push_back(Transmit {
+                proto: Protocol::Tcp,
+                source: src,
+                destination: dest,
+                contents: vec![n; 1200].into(),
+            });
+        }
+        mux.router
+            .peers
+            .get_mut(&voice)
+            .unwrap()
+            .transmits
+            .push_back(Transmit {
+                proto: Protocol::Udp,
+                source: src,
+                destination: audio.local_addr().unwrap(),
+                contents: b"voice".to_vec().into(),
+            });
+        mux.ready.extend([video.clone(), voice]);
+        mux.flush_turn().await;
+        assert_eq!(rx.len(), 64);
+        assert_eq!(mux.ready, [video]);
+        let mut buf = [0; 5];
+        timeout(Duration::from_secs(1), audio.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf, b"voice");
+
+        // With no new input or timer, the mux still has to finish the burst.
+        // Leave the TCP queue unread until all 256 frames have been sent.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let (_tx, commands) = mpsc::channel(1);
+        let queued = async {
+            while rx.len() < 256 {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            _ = mux.run(listener, commands) => panic!("mux stopped early"),
+            result = timeout(Duration::from_secs(1), queued) => result.expect("burst stalled"),
+        }
+        assert!(mux.ready.is_empty());
+        for n in 0..=255u8 {
+            assert_eq!(rx.try_recv().unwrap(), vec![n; 1200]);
+        }
+        assert!(rx.is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_effective_subscription_changes_dirty_the_room() {
+        let mut mux = mux().await;
+        for (layer, enabled, changed) in [
+            (Layer::High, true, false),
+            (Layer::Low, true, true),
+            (Layer::Low, true, false),
+            (Layer::Low, false, true),
+            (Layer::Medium, false, false),
+            (Layer::High, true, true),
+            (Layer::High, true, false),
+        ] {
+            mux.router.dirty.clear();
+            let msg = ClientSignalMsg::SetSubscription {
+                peer_id: "video".into(),
+                track_kind: MediaTrackKind::ScreenShare,
+                layer,
+                enabled,
+            };
+            mux.command("audio", None, Command::Signal(msg)).unwrap();
+            assert_eq!(mux.router.dirty.len(), if changed { 2 } else { 0 });
+        }
+    }
 }

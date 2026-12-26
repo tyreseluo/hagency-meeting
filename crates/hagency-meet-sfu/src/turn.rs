@@ -1,7 +1,7 @@
 //! RFC 5389 and TURN over UDP. Each control tuple owns a separate sans-I/O
 //! server so expired REST credentials, nonces and permissions die together.
 use crate::{
-    mux::{local_ip, normalized, wire},
+    mux::{local_ip, normalized, packet_queue, wire},
     SfuConfig,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -85,9 +85,11 @@ pub(crate) async fn run(socket: UdpSocket, cfg: Arc<SfuConfig>, dual: bool) {
                     continue;
                 }
                 if let Some(tx)=clients.get(&src){
-                    let _=tx.try_send(bytes.to_vec());
+                    if let Err(mpsc::error::TrySendError::Full(_))=tx.try_send(bytes.to_vec()){
+                        tracing::warn!("TURN relay queue full, dropping packet");
+                    }
                 }else if sessions.len()<1024 && bytes.starts_with(&[0,3]) && Message::from_bytes(bytes).is_ok(){
-                    let (tx,rx)=mpsc::channel(64);
+                    let (tx,rx)=packet_queue();
                     let _=tx.try_send(bytes.to_vec());
                     clients.insert(src,tx);
                     let socket=socket.clone();
