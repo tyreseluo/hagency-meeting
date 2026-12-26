@@ -1129,6 +1129,116 @@ fn host_control_permission_targets_one_peer() {
 }
 
 #[test]
+fn guest_join_accepts_a_resume_ticket_without_a_passcode() {
+    let legacy = json!({"display_name":"Alice"});
+    let mut request: GuestJoinRequest = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(request.resume_ticket, None);
+    assert_eq!(serde_json::to_value(&request).unwrap(), legacy);
+
+    request.resume_ticket = Some("session.signature".into());
+    let wire = json!({"display_name":"Alice","resume_ticket":"session.signature"});
+    assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+    assert_eq!(
+        serde_json::from_value::<JoinGuestRequest>(wire).unwrap(),
+        request
+    );
+}
+
+#[test]
+fn personal_agents_strip_controls_and_keep_first_spelling_in_order() {
+    let raw = [
+        "\0 \t\n",
+        "\u{2003}Al\rice \0",
+        "ALICE",
+        "  会议 助手  ",
+        "Écho",
+        "écho",
+        "Bob",
+    ];
+    assert_eq!(
+        sanitize_personal_agents(&raw.map(str::to_owned)),
+        ["Alice", "会议 助手", "Écho", "Bob"]
+    );
+    assert!(sanitize_personal_agents(&[]).is_empty());
+}
+
+#[test]
+fn personal_agents_truncate_by_character_before_deduplication() {
+    let prefix = "助".repeat(32);
+    let raw = [
+        format!("  {prefix}甲"),
+        format!("{prefix}乙"),
+        format!("{} suffix", "a".repeat(31)),
+    ];
+    assert_eq!(sanitize_personal_agents(&raw), [prefix, "a".repeat(31)]);
+}
+
+#[test]
+fn personal_agent_limit_counts_only_distinct_nonempty_names() {
+    let mut raw = vec![String::new(), "A".into(), "a".into()];
+    raw.extend((1..=10).map(|i| i.to_string()));
+    assert_eq!(
+        sanitize_personal_agents(&raw),
+        ["A", "1", "2", "3", "4", "5", "6", "7"]
+    );
+}
+
+#[test]
+fn participant_summary_defaults_and_round_trips_personal_agents() {
+    let mut peer: ParticipantSummary = serde_json::from_value(json!({
+        "peer_id":"p1","display_name":"Alice","role":"guest",
+        "audio_muted":true,"video_muted":false,"screen_sharing":false,
+        "hand_raised":false,"speaking_level":0.0
+    }))
+    .unwrap();
+    assert_eq!(peer.personal_agent_count, 0);
+    assert!(peer.personal_agents.is_empty());
+    let empty = serde_json::to_value(&peer).unwrap();
+    assert_eq!(empty["personal_agent_count"], 0);
+    assert!(empty.get("personal_agents").is_none());
+
+    peer.personal_agent_count = 1;
+    peer.personal_agents = vec!["Notes".into()];
+    let wire = serde_json::to_value(&peer).unwrap();
+    assert_eq!(wire["personal_agent_count"], 1);
+    assert_eq!(wire["personal_agents"], json!(["Notes"]));
+    assert_eq!(
+        serde_json::from_value::<ParticipantSummary>(wire).unwrap(),
+        peer
+    );
+}
+
+#[test]
+fn personal_agent_signals_round_trip_roster_updates_and_clears() {
+    for agents in [vec!["Notes".to_owned(), "助手".to_owned()], vec![]] {
+        let update = ClientSignalMsg::UpdatePersonalAgents {
+            agents: agents.clone(),
+        };
+        let wire = json!({"type":"update_personal_agents","agents":agents});
+        assert_eq!(serde_json::to_value(&update).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<ClientSignalMsg>(wire).unwrap(),
+            update
+        );
+
+        let broadcast = ServerSignalMsg::PeerAgentsUpdated {
+            peer_id: "p1".into(),
+            personal_agent_count: agents.len() as u8,
+            personal_agents: agents.clone(),
+        };
+        let wire = json!({
+            "type":"peer_agents_updated","peer_id":"p1",
+            "personal_agent_count":agents.len(),"personal_agents":agents
+        });
+        assert_eq!(serde_json::to_value(&broadcast).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<ServerSignalMsg>(wire).unwrap(),
+            broadcast
+        );
+    }
+}
+
+#[test]
 fn participant_summary_defaults_to_self_unmute_allowed_even_when_muted() {
     let wire = json!({
         "peer_id":"p1","display_name":"Alice","role":"guest",

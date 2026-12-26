@@ -348,6 +348,28 @@ pub fn compute_meeting_elapsed_secs(
     (elapsed_ms.max(0) / 1000) as u64
 }
 
+pub const MAX_PERSONAL_AGENTS: usize = 8;
+pub const MAX_PERSONAL_AGENT_NAME_CHARS: usize = 32;
+
+/// Keep the first spelling of each distinct display name in roster order.
+pub fn sanitize_personal_agents(raw: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    raw.iter()
+        .map(|name| {
+            let mut name: String = name
+                .chars()
+                .filter(|c| !c.is_control())
+                .skip_while(|c| c.is_whitespace())
+                .take(MAX_PERSONAL_AGENT_NAME_CHARS)
+                .collect();
+            name.truncate(name.trim_end().len());
+            name
+        })
+        .filter(|name| !name.is_empty() && seen.insert(name.to_lowercase()))
+        .take(MAX_PERSONAL_AGENTS)
+        .collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ParticipantSummary {
     pub peer_id: String,
@@ -363,6 +385,10 @@ pub struct ParticipantSummary {
     pub screen_sharing: bool,
     pub hand_raised: bool,
     pub speaking_level: f32,
+    #[serde(default)]
+    pub personal_agent_count: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub personal_agents: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -387,7 +413,12 @@ pub struct JoinGuestRequest {
     pub passcode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pwd_token: Option<String>,
+    /// Previously issued session ticket for resuming an admitted guest after a refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_ticket: Option<String>,
 }
+
+pub use JoinGuestRequest as GuestJoinRequest;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -476,6 +507,9 @@ pub enum ClientSignalMsg {
         video_muted: bool,
         screen_sharing: bool,
     },
+    UpdatePersonalAgents {
+        agents: Vec<String>,
+    },
     RequestScreenShare,
     RespondScreenShareRequest {
         request_id: String,
@@ -551,6 +585,11 @@ pub enum ServerSignalMsg {
     PeerRoleUpdated {
         peer_id: String,
         role: ParticipantRole,
+    },
+    PeerAgentsUpdated {
+        peer_id: String,
+        personal_agent_count: u8,
+        personal_agents: Vec<String>,
     },
     /// Private reply to the claimant. Broadcast role changes via PeerRoleUpdated.
     HostClaimResult {
