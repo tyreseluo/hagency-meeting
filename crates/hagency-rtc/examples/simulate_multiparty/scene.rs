@@ -151,14 +151,15 @@ fn draw_letter(tiles: &mut [[u8; 3]], width: usize, left: usize, top: usize, let
     }
 }
 
+const BG: [u8; 3] = [36, 138, 123];
+const HEADER: [u8; 3] = [108, 143, 70];
+const PANEL: [u8; 3] = [55, 141, 123];
+const INK: [u8; 3] = [235, 128, 128];
+const COLORS: [[u8; 3]; 3] = [[182, 116, 61], [154, 172, 103], [191, 65, 160]];
+
 // Constant YCbCr per tile is equivalent to a flat 16×16 NV12 block.
 // Avoid allocating and resampling a 640×352 intermediate image.
 pub fn dashboard(frame: u64) -> Vec<u8> {
-    const BG: [u8; 3] = [36, 138, 123];
-    const HEADER: [u8; 3] = [108, 143, 70];
-    const PANEL: [u8; 3] = [55, 141, 123];
-    const INK: [u8; 3] = [235, 128, 128];
-    const COLORS: [[u8; 3]; 3] = [[182, 116, 61], [154, 172, 103], [191, 65, 160]];
     let mut tiles = [BG; 40 * 22];
     tiles[..40 * 9].fill(HEADER);
     for (i, c) in "SCREEN".chars().enumerate() {

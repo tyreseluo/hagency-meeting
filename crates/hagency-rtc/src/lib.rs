@@ -80,6 +80,11 @@ pub fn describe_join_outcome(outcome: &JoinMeetingOutcome) -> &'static str {
     }
 }
 
+pub use fluxrtc_client;
+pub use fluxrtc_proto;
+pub mod flux_media;
+pub use flux_media::FluxAudioResilience;
+
 mod api;
 pub mod audio;
 pub use audio::encode_wav_16k_mono;

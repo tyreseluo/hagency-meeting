@@ -123,6 +123,10 @@ impl RtcSessionController {
     pub fn network_quality(&self) -> NetworkQualitySnapshot {
         self.ui.quality.load().as_ref().clone()
     }
+    /// Project the same complete stats cycle into the FluxRTC schema.
+    pub fn flux_network_quality(&self) -> fluxrtc_proto::PeerNetworkSnapshot {
+        self.ui.quality.load().as_ref().into()
+    }
     pub fn pop_event(&self) -> Option<Event> {
         self.ui.events.pop()
     }
