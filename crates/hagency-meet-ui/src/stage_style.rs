@@ -107,6 +107,22 @@ script_mod! {
         }
     }
 
+    mod.widgets.PersonalAgentChip = mod.widgets.StageButton{
+        width: 110 height: 32 padding: Inset{left: 8 right: 8}
+        label_walk: Walk{width: Fill height: Fit}
+        label_align: Align{x: 0.5 y: 0.5}
+        draw_text +: {max_lines: 1 text_overflow: TextOverflow.Ellipsis}
+        draw_bg +: {
+            selected: instance(0.)
+            pixel: fn(){
+                let g = Sdf2d.viewport(self.pos*self.rect_size)
+                g.box(0.5,0.5,self.rect_size.x-1.,self.rect_size.y-1.,3.)
+                g.fill_keep(#x253348.mix(#x09616F,self.selected).mix(#x2F415A,self.hover*0.35))
+                g.stroke(#x45546B.mix(#x72D3DF,self.selected),1.)
+                return g.result
+            }
+        }
+    }
     mod.widgets.StageRule = SolidView{width: 1 height: 30 draw_bg +: {color: #x334257}}
     mod.widgets.StageNote = MeetNote{draw_text +: {color: #x94A3B8}}
     mod.widgets.StageBubble = RoundedView{
@@ -192,6 +208,7 @@ script_mod! {
                 cam_off := Icon{icon_walk: Walk{width: 16 height: 16} draw_icon +: {svg: MeetGlyph.video_off color: #xF87171}}
             }
         }
+        member_agents := mod.widgets.StageNote{visible: false flow: Flow.Right{wrap: true} draw_text +: {color: #x72D3DF text_style +: {font_size: 9.5}}}
         member_actions := View{height: Fit spacing: 5 align: Align{x: 1.} visible: false
             first := MemberAction{text: "静音"}
             forbid_mic := MemberAction{text: "禁麦"}

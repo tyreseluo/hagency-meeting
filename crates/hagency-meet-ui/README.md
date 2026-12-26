@@ -71,3 +71,11 @@ The AI 参谋 drawer belongs to `MeetingStageView`. Bind it after `set_meeting`.
 - Feed `set_network_quality(cx, UiNetworkQuality)` with the latest room snapshot. Loss is in percentage points, bitrates in decimal kbps and delays in milliseconds. Unknown timings use `None`. Bars run from 0 (measuring) to 4 (excellent). The header opens a live details card. The widget does not initiate network probes.
 
 The SVGs in `resources/icons` are embedded during registration. They use Hagency Desktop's video, mic, mic-off and user-plus assets and matching Lucide icons from `lucide-static` 0.545.0. See [the included license](resources/icons/LICENSE). Keep the invisible first path and the 1.75-unit stroke when updating artwork. Register each new icon in both `MeetGlyph` and `ICONS` in `src/icons.rs`.
+
+## Personal agents and private voice
+
+Call `MeetingStageView::set_personal_agents(cx, options)` with a host-confirmed list of `UiPersonalAgentOption { id, name, active }`. The advisor drawer emits `TogglePersonalAgent { agent_id, active }`. Apply the change in the host and return the new snapshot. Supply the roster fields `personal_agent_count` and `personal_agents` through `set_participants` and `MeetingMiniPipView::set_speaker`. Only the count appears on video tiles. The members drawer lists names.
+
+The public microphone emits `SetMicrophone`. The adjacent private voice button emits `SetPrivateWhisper(bool)`. Hold Alt/Option + Space outside a text field for push-to-whisper. Releasing either key or losing focus ends a keyboard hold.
+
+The host owns microphone capture and routing. Confirm private capture and exclusion from the public mix before calling `set_private_whisper(cx, true, level, agent_count)`. Use the confirmed recipient count and normalized private microphone level. Apply start and stop requests in order, including a release during startup. Stop routing on teardown. Call `set_private_whisper(cx, false, 0., 0)` on stop or failure. The banner reports host state and does not isolate audio itself.

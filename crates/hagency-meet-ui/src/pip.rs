@@ -240,6 +240,10 @@ impl Widget for MeetingMiniPipView {
             false,
             Default::default(),
         );
+        let width = cx.peek_walk_turtle(walk).size.x;
+        if let Some(speaker) = speaker.borrow() {
+            crate::video::layout_badges(cx, &speaker, width);
+        }
         self.view.draw_walk(cx, scope, walk)
     }
     fn handle_event(&mut self, cx: &mut Cx, event: &Event, scope: &mut Scope) {

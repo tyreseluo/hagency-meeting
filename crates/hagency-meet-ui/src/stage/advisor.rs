@@ -1,5 +1,5 @@
 use super::*;
-use crate::{UiAdvisorState, UiAgentTaskProposal};
+use crate::{UiAdvisorState, UiAgentTaskProposal, UiPersonalAgentOption};
 use std::collections::HashSet;
 
 #[derive(Default)]
@@ -7,6 +7,7 @@ pub(super) struct Advisor {
     state: UiAdvisorState,
     thinking_since: Option<Instant>,
     replies: VecDeque<WidgetRef>,
+    personal: Vec<(UiPersonalAgentOption, WidgetRef)>,
     cards: Vec<(UiAgentTaskProposal, WidgetRef)>,
 }
 
@@ -15,7 +16,60 @@ impl MeetingStageView {
         self.widget(cx, ids!(advisor_input)).set_text(cx, "");
         replace_rows(cx, self.view(cx, ids!(advisor_feed)), vec![]);
         self.set_task_proposals(cx, vec![]);
+        self.set_personal_agents(cx, vec![]);
         self.set_advisor_state(cx, true, false, "");
+    }
+
+    /// Apply the host-confirmed roster. A toggle request does not grant access.
+    pub fn set_personal_agents(&mut self, cx: &mut Cx, agents: Vec<UiPersonalAgentOption>) {
+        // Keep button identities stable when the host refreshes an unchanged roster.
+        if !agents.is_empty()
+            && self
+                .state
+                .advisor
+                .personal
+                .iter()
+                .map(|(agent, _)| agent)
+                .eq(agents.iter())
+        {
+            return;
+        }
+        let mut seen = HashSet::new();
+        let mut chips = Vec::new();
+        for agent in agents {
+            if agent.id.trim().is_empty() || !seen.insert(agent.id.clone()) {
+                continue;
+            }
+            let row = cx.with_vm(|vm| {
+                let value = script_eval!(vm,{use mod.widgets.* PersonalAgentChip{}});
+                WidgetRef::script_from_value(vm, value)
+            });
+            row.set_text(
+                cx,
+                if agent.name.trim().is_empty() {
+                    &agent.id
+                } else {
+                    &agent.name
+                },
+            );
+            if let Some(mut btn) = row.borrow_mut::<Button>() {
+                btn.draw_bg.set_dyn_instance(
+                    cx,
+                    id!(selected),
+                    &[if agent.active { 1. } else { 0. }],
+                );
+            }
+            chips.push((agent, row));
+        }
+        self.widget(cx, ids!(personal_card))
+            .set_visible(cx, !chips.is_empty());
+        let active = chips.iter().filter(|(agent, _)| agent.active).count();
+        self.widget(cx, ids!(personal_summary))
+            .set_text(cx, &format!("已带 {active} 个个人 Agent 入会"));
+        let rows = chips.iter().map(|(_, row)| row.clone()).collect();
+        self.state.advisor.personal = chips;
+        replace_rows(cx, self.view(cx, ids!(personal_chips)), rows);
+        self.redraw(cx);
     }
 
     pub fn set_advisor_state(&mut self, cx: &mut Cx, listening: bool, thinking: bool, topic: &str) {
@@ -140,6 +194,15 @@ impl MeetingStageView {
     }
 
     pub(super) fn advisor_actions(&mut self, cx: &mut Cx, a: &Actions) {
+        for (agent, row) in &self.state.advisor.personal {
+            if row.as_button().clicked(a) {
+                cx.action(MeetUiAction::TogglePersonalAgent {
+                    agent_id: agent.id.clone(),
+                    active: !agent.active,
+                });
+                return;
+            }
+        }
         if self.button(cx, ids!(advisor_pause)).clicked(a) {
             cx.action(MeetUiAction::SetAdvisorListening(
                 !self.state.advisor.state.listening,
