@@ -3,8 +3,32 @@
 //! Exports `script_mod(vm)` and high-level actions/widgets consumed by `hagency-desktop`
 //! across macOS, Windows, Linux, iOS, Android, and OpenHarmony (`ohos`).
 
-use hagency_meet_proto::MeetingInfo;
+use hagency_meet_proto::{GuestJoinPolicy, HostControlCommand, MeetingInfo};
+use hagency_rtc::AudioOutputRoute;
 use makepad_widgets::*;
+
+mod board;
+mod common;
+mod hub;
+mod lobby;
+mod pip;
+mod stage;
+mod timeline;
+mod video;
+
+pub use hub::*;
+pub use lobby::*;
+pub use pip::*;
+pub use stage::*;
+pub use timeline::*;
+pub use video::{FrameError, VideoTexture};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceKind {
+    Microphone,
+    Speaker,
+    Camera,
+}
 
 /// Actions emitted by `hagency-meet-ui` widgets for host app coordination.
 #[derive(Clone, Debug, Default)]
@@ -30,11 +54,44 @@ pub enum MeetUiAction {
     LeaveOrEndMeeting {
         end_for_all: bool,
     },
+    Schedule {
+        title: String,
+        start_ms: i64,
+        duration_minutes: u32,
+        passcode: String,
+        policy: GuestJoinPolicy,
+        share_to_matrix: bool,
+        /// If sharing was requested without a target, the host opens its room picker.
+        matrix_room_id: Option<String>,
+    },
+    CancelPreJoin,
+    Join {
+        microphone: bool,
+        camera: bool,
+    },
+    SelectDevice(DeviceKind),
+    SetMicrophone(bool),
+    SetCamera(bool),
+    SetScreenSharing(bool),
+    SetAudioRoute(AudioOutputRoute),
+    FlipCamera,
+    HostControl(HostControlCommand),
+    SendChat(String),
     #[default]
     None,
 }
 
-pub fn script_mod(_vm: &mut ScriptVm) {
-    // Populated by w7-meet-makepad-ui with MeetingHubScreen, PreJoinLobbyModal,
-    // Desktop MeetingStageView, Mobile FullScreenStage + InAppPiPOverlay, and MeetingCard.
+/// Register after `makepad_widgets::script_mod`. The host receives actions via
+/// `cx.action` and owns navigation, session lifetime, device access and signaling.
+pub fn script_mod(vm: &mut ScriptVm) {
+    common::script_mod(vm);
+    video::script_mod(vm);
+    board::script_mod(vm);
+    hub::script_mod(vm);
+    lobby::script_mod(vm);
+    stage::script_mod(vm);
+    pip::script_mod(vm);
+    timeline::script_mod(vm);
 }
+#[cfg(test)]
+mod tests;
