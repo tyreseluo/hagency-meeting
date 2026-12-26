@@ -15,6 +15,8 @@
 <strong id=topic></strong>
 <button id=invite><span id=room></span><i data-icon=copy></i></button>
 <time id=clock>00:00</time>
+<div><button id=netPill aria-controls=netPop></button>
+<div id=netPop class=card hidden></div></div>
 <b id=rec hidden data-t="● REC|● 录制中"></b>
 <button id=view></button>
 <button id=flip hidden data-icon=flip data-t="Flip camera|翻转镜头"></button>
@@ -87,6 +89,7 @@ Hagency <b>Meeting</b>
 <a href="/" data-t="Another meeting|加入其他会议"></a>
 </section>
 <section id=stage hidden>
+<b id=connecting role=status data-t="Connecting…|连接中…"></b>
 <div id=tiles><div id=hero></div><div id=grid></div></div>
 <aside hidden>
 <div><strong id=heading></strong><button id=close data-icon=close data-t="Close|关闭"></button></div>

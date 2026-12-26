@@ -36,14 +36,15 @@ function visit(node, parent) {
 }
 visit(tree);
 
-const edits = [], bindings = [];
+const edits = [], ids = [], names = [];
 for (const [name,refs] of uses) {
   // Estimate a two-character variable and two brackets for each property.
   const saved = refs.reduce((n,r)=>n+r.end-r.start-(r.property?4:2),0);
-  if (refs.length<3 || saved<name.length+7) continue;
-  const id = '__intern'+bindings.length;
+  if (name.includes('~') || refs.length<2 || saved<name.length+5) continue;
+  const id = '__intern'+ids.length;
   if (source.includes(id)) throw Error('Reserved bundle identifier '+id);
-  bindings.push(id+'='+JSON.stringify(name));
+  ids.push(id);
+  names.push(name);
   for (const {start,end,property} of refs)
     edits.push({start,end,text:property?'['+id+']':id});
 }
@@ -51,7 +52,9 @@ let code = source;
 for (const {start,end,text} of edits.sort((a,b)=>b.start-a.start))
   code = code.slice(0,start)+text+code.slice(end);
 
+// A single delimited literal avoids repeated quotes for the shared keys.
+const bindings = 'const ['+ids.join(',')+']='+JSON.stringify(names.join('~'))+'.split("~");';
 const banner = '// Generated from src/app.js by sh bundle.sh ('+hash+')';
 const output = run(['esbuild@0.25.12','--minify','--charset=utf8','--format=iife'],
-  'const '+bindings.join(',')+';\n'+code);
+  bindings+'\n'+code);
 writeFileSync('assets/app.js', banner+'\n'+output);

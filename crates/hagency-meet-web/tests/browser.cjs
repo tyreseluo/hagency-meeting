@@ -38,12 +38,37 @@ async function cameraChecks(touch) {
       return stream;
     };
   });
+  // Step the one-second poll deterministically, including a pending stats request.
+  await page.addInitScript(()=>{
+    const schedule=window.setInterval;
+    window.setInterval=(fn,ms,...args)=>{
+      if(ms===1000) window.sample=fn;
+      return schedule(fn,ms===1000?60000:ms,...args);
+    };
+    let i=0;
+    RTCPeerConnection.prototype.getStats=async()=>{
+      if (window.delay) await new Promise(r=>window.release=r);
+      const n=++i;
+      window.samples=n;
+      return new Map([
+        ['transport',{type:'transport',selectedCandidatePairId:'pair'}],
+        ['pair',{type:'candidate-pair',localCandidateId:'local',currentRoundTripTime:window.rtt??.019}],
+        ['local',{protocol:'udp',candidateType:'host'}],
+        ['in',{type:'inbound-rtp',id:'in',timestamp:n*1000,bytesReceived:n*262500,jitter:.002,
+          packetsLost:n,packetsReceived:n*999,frameWidth:1920,frameHeight:1080,framesPerSecond:30}],
+        ['out',{type:'outbound-rtp',id:'out',timestamp:n*1000,bytesSent:n*225000,packetsSent:n*1000}],
+        ['remote',{type:'remote-inbound-rtp',id:'remote',packetsLost:n*2}]
+      ]);
+    };
+  });
+  let allowJoin;
+  const joining=new Promise(resolve=>allowJoin=resolve);
   const origin='https://cameras.invalid';
   await page.route('**/*',route=>{
     const url=new URL(route.request().url());
     if(url.pathname.startsWith('/assets/'))return route.fulfill({path:path(url.pathname.split('/').pop())});
     if(url.pathname.endsWith('/preview'))return route.fulfill({json:meeting});
-    if(url.pathname.endsWith('/join-guest'))return route.fulfill({json:{state:'joined',session_ticket:'test',meeting}});
+    if(url.pathname.endsWith('/join-guest'))return joining.then(()=>route.fulfill({json:{state:'joined',session_ticket:'test',meeting}}));
     return route.fulfill({body:html,contentType:'text/html'});
   });
   await page.routeWebSocket('**/api/v1/ws',ws=>ws.onMessage(raw=>{
@@ -95,7 +120,47 @@ async function cameraChecks(touch) {
   await page.fill('#name','Tester');
   await page.fill('#pin','023456');
   await page.click('#enter');
+  await page.waitForSelector('#enter.busy:disabled');
+  assert.match(await page.textContent('#enter'),/Joining/);
+  allowJoin();
   await show('flip');
+  await show('connecting');
+  await show('netPill');
+  assert.equal(await page.locator('#netPill i').count(),4);
+  await page.click('#netPill');
+  await show('netPop');
+  assert.match(await page.textContent('#netPop'),/Measuring/);
+  await page.evaluate(async()=>{
+    window.delay=true;
+    const first=sample();
+    sample();
+    window.delay=false;
+    release();
+    await first;
+  });
+  assert.equal(await page.evaluate(()=>samples),1);
+  await page.evaluate(()=>sample());
+  assert.equal(await page.textContent('#netPill'),'19 ms');
+  const net=await page.textContent('#netPop');
+  assert.match(net,/Excellent/);
+  assert.match(net,/Jitter 2 ms/);
+  assert.match(net,/1920×1080 @ 30fps · UDP/);
+  assert.match(net,/↑ 0.2% \/ ↓ 0.1%/);
+  assert.match(net,/↑ 1.8 Mbps \/ ↓ 2.1 Mbps/);
+  for (const [rtt,grade] of [[.3,'Good'],[.5,'Fair'],[1,'Poor']]) {
+    await page.evaluate(v=>{window.rtt=v;return sample()},rtt);
+    assert((await page.textContent('#netPop')).includes(grade));
+  }
+  if (touch) {
+    await page.setViewportSize({width:320,height:640});
+    assert(await page.evaluate(()=>{
+      const rect=id=>document.getElementById(id).getBoundingClientRect();
+      return rect('room').right<=rect('clock').left && rect('netPop').right<=innerWidth &&
+        rect('lang').right<=innerWidth;
+    }));
+  }
+  await page.click('#netPill');
+  await show('netPop',false);
   await page.waitForSelector('#tiles video');
   await flip('flip',touch?'user':'video1');
   if(!touch){
@@ -110,6 +175,10 @@ async function cameraChecks(touch) {
   await page.evaluate(()=>document.querySelector('#flip').click());
   assert.equal(await count(),stopped);
   assert.equal(await page.evaluate(()=>camera.readyState),'ended');
+  await page.click('#leave');
+  const before=await page.evaluate(()=>samples);
+  await page.evaluate(()=>sample());
+  assert.equal(await page.evaluate(()=>samples),before);
   assert.deepEqual(errors,[]);
   await page.close();
   console.log(touch?'Phone lens switching passed':'Desktop camera switching passed');
@@ -123,6 +192,21 @@ async function cameraChecks(touch) {
     const page = await browser.newPage({viewport,isMobile:mobile,hasTouch:mobile,locale:mobile?'zh-CN':'en-US'});
     page.setDefaultTimeout(10000);
     const errors=[], events=[], requests=[];
+    if (!mobile) await page.addInitScript(()=>{
+      const set=RTCRtpSender.prototype.setParameters;
+      window.cameraPrefs=[];
+      RTCRtpSender.prototype.setParameters=function(p){
+        cameraPrefs.push(p);
+        return set.call(this,p);
+      };
+      window.hints=[];
+      for (const key of ['jitterBufferTarget','playoutDelayHint']) {
+        Object.defineProperty(RTCRtpReceiver.prototype,key,{configurable:true,set(value){
+          hints.push([this.track.kind,key,value]);
+          if(key==='jitterBufferTarget') throw Error('Unsupported receiver hint');
+        }});
+      }
+    });
     let offline=false,sock,participants=[person,host];
     const event = msg=>sock.send(JSON.stringify(msg));
     page.on('pageerror',e=>{console.error(e);errors.push(e)});
@@ -255,6 +339,12 @@ async function cameraChecks(touch) {
     assert.equal(state.video_muted,mobile);
     assert.equal(state.audio_muted,mobile);
     await size('stage');
+    await check('connecting');
+    await click('netPill');
+    await check('netPop');
+    assert.match(await page.textContent('#netPop'),mobile?/网络/:/Network/);
+    await click('netPill');
+    await check('netPop',false);
     assert.deepEqual(await page.locator('nav button').evaluateAll(buttons=>buttons.map(b=>b.id)),
       ['mic','cam','share','record','hand','copy','people','chat','leave']);
     assert.equal(await style('nav','borderRadius'),'10px');
@@ -294,6 +384,7 @@ async function cameraChecks(touch) {
       const c=await expectEvent('ice_candidate');
       await page.evaluate(c=>rtc.addIceCandidate({candidate:c.candidate,sdpMid:c.sdp_mid,sdpMLineIndex:c.sdp_mline_index}),c);
       await page.waitForFunction(()=>rtc.connectionState==='connected');
+      await check('connecting',false);
       const offer = await page.evaluate(async ()=>{
         const stream=await navigator.mediaDevices.getUserMedia({audio:true,video:true});
         for(const t of stream.getTracks())rtc.addTransceiver(t,{direction:'sendonly',streams:[stream]});
@@ -306,12 +397,25 @@ async function cameraChecks(touch) {
       await page.evaluate(sdp=>rtc.setRemoteDescription({type:'answer',sdp}),reply.sdp);
       await page.waitForFunction(()=>document.querySelectorAll('#tiles video')[1].videoWidth>0);
       await size('remote');
+      assert(await page.evaluate(()=>cameraPrefs.some(p=>p.encodings.some(e=>e.maxBitrate===1500000&&e.maxFramerate===30))));
+      assert.deepEqual(await page.evaluate(()=>hints),[['video','jitterBufferTarget',0],['video','playoutDelayHint',0]]);
+      await page.waitForFunction(()=>document.querySelector('#netPill').textContent.includes('ms'));
+      await page.evaluate(()=>{
+        window.preferences=[];
+        RTCRtpSender.prototype.setParameters=async function(p){
+          preferences.push(p);
+          throw new DOMException('Unsupported preference','NotSupportedError');
+        };
+      });
       await click('share');
       await expectEvent('update_media_state',m=>m.screen_sharing);
       await page.waitForSelector('.screen.focus video');
       await page.locator('.screen video').dispatchEvent('wheel',{deltaY:-150});
       assert.match(await page.locator('.screen video').getAttribute('style'),/scale\(1\./);
       await size('share');
+      await page.waitForFunction(()=>preferences.some(p=>p.degradationPreference==='maintain-resolution'&&
+        p.encodings.some(e=>e.maxBitrate===3000000&&e.maxFramerate===30)));
+      assert.equal(await page.evaluate(()=>document.querySelector('.screen video').srcObject.getVideoTracks()[0].contentHint),'detail');
       await page.locator('.screen video').dispatchEvent('wheel',{deltaY:-3000});
       assert.match(await page.locator('.screen video').getAttribute('style'),/scale\(5\)/);
       await click('view');
@@ -764,7 +868,7 @@ async function cameraChecks(touch) {
       event({type:'sdp_answer',sdp:answer});
       await click('share');
       await check('sharing');
-      assert.deepEqual(await page.evaluate(()=>window.displayOptions),{video:{frameRate:15},audio:false});
+      assert.deepEqual(await page.evaluate(()=>window.displayOptions),{video:{frameRate:{ideal:30,max:30},width:{ideal:1920,max:1920},height:{ideal:1080,max:1080}},audio:false});
       const next=await expectEvent('sdp_offer',m=>m.sdp.includes('a=msid:self-screen '));
       assert(next.sdp.split('\nm=')[3].includes('a=content:slides'));
       await click('stopShare');
