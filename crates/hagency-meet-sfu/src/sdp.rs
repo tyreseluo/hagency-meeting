@@ -116,6 +116,18 @@ fn sends(section: &str) -> bool {
             .any(|l| matches!(l, "a=recvonly" | "a=inactive"))
 }
 
+pub(super) fn receiving_mids(answer: &str) -> HashSet<Mid> {
+    answer
+        .split("\nm=")
+        .skip(1)
+        .filter(|s| {
+            s.split_ascii_whitespace().nth(1) != Some("0")
+                && !s.lines().any(|l| matches!(l, "a=sendonly" | "a=inactive"))
+        })
+        .filter_map(mid)
+        .collect()
+}
+
 pub(super) fn sending_mids(answer: &str) -> HashSet<Mid> {
     answer
         .split("\nm=")
@@ -135,6 +147,18 @@ pub(super) fn publications(offer: &str, answer: &str) -> Vec<TrackInfo> {
         if !video && !section.starts_with("audio ") {
             continue;
         }
+        // An inactive camera still occupies its original m-line slot.
+        // Explicit presentation tracks do not consume the camera slot.
+        let presentation = video
+            && (has_camera
+                || section.lines().any(|l| {
+                    l == "a=content:slides"
+                        || ((l.starts_with("a=msid:") || l.contains(" msid:"))
+                            && l.to_ascii_lowercase().contains("screen"))
+                }));
+        if video && !presentation {
+            has_camera = true;
+        }
         let Some(id) = mid(section) else { continue };
         let Some(local) = answer.split("\nm=").skip(1).find(|s| mid(s) == Some(id)) else {
             continue;
@@ -153,19 +177,10 @@ pub(super) fn publications(offer: &str, answer: &str) -> Vec<TrackInfo> {
         }
         let kind = if !video {
             Kind::Audio
+        } else if presentation {
+            Kind::ScreenShare
         } else {
-            if has_camera
-                || section.lines().any(|l| {
-                    l == "a=content:slides"
-                        || ((l.starts_with("a=msid:") || l.contains(" msid:"))
-                            && l.to_ascii_lowercase().contains("screen"))
-                })
-            {
-                Kind::ScreenShare
-            } else {
-                has_camera = true;
-                Kind::Camera
-            }
+            Kind::Camera
         };
         let rids = if let Some(list) = section
             .lines()
@@ -247,6 +262,17 @@ mod tests {
     #[test]
     fn answer_drops_rejected_and_non_sending_mids() {
         let answer = "v=0\nm=audio 0 RTP/AVP 9\na=mid:a\nm=video 9 RTP/AVP 96\na=mid:b\na=inactive\nm=video 9 RTP/AVP 96\na=mid:c\na=recvonly\nm=audio 9 RTP/AVP 9\na=mid:d\na=sendonly\n";
+        assert_eq!(receiving_mids(answer), HashSet::from([Mid::from("c")]));
         assert_eq!(sending_mids(answer), HashSet::from([Mid::from("d")]));
+    }
+
+    #[test]
+    fn inactive_or_rejected_camera_reserves_first_video_slot() {
+        for first in ["9 RTP/AVP 96\na=inactive", "0 RTP/AVP 96"] {
+            let sdp = format!("v=0\nm=video {first}\na=mid:0\na=rtpmap:96 VP8/90000\nm=video 9 RTP/AVP 96\na=mid:1\na=rtpmap:96 VP8/90000\n");
+            let tracks = publications(&sdp, &sdp);
+            assert_eq!(tracks.len(), 1);
+            assert_eq!(tracks[0].kind, Kind::ScreenShare);
+        }
     }
 }

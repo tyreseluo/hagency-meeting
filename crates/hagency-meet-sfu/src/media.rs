@@ -46,9 +46,16 @@ struct Output {
     mid: Mid,
     link: Option<DownlinkKey>,
     rid: Option<Rid>,
+    active: bool,
     last_ssrc: Option<u32>,
 }
 impl Output {
+    // A transport rebind alone is not a new logical subscription.
+    fn pause(&mut self) {
+        self.active = false;
+        self.last_ssrc = None;
+    }
+
     fn revoke(&mut self, r: &mut Router, s: &mut Shard) {
         if let Some(link) = self.link.take() {
             let _ = s.with_peer(link.peer, |p| {
@@ -84,6 +91,8 @@ struct Member {
     connected: bool,
     pending: bool,
     retired: HashSet<Mid>,
+    rejected: HashSet<Source>,
+    last_sdp_bytes: usize,
     changed: bool,
     outputs: HashMap<Source, Output>,
 }
@@ -97,6 +106,7 @@ struct Room {
 pub(super) struct State {
     origin: Instant,
     router: Router,
+    pending_leaves: VecDeque<PeerKey>,
     rooms: HashMap<RoomKey, Room>,
     audio: broadcast::Sender<AudioTapEvent>,
     demand: broadcast::Sender<LayerDemand>,
@@ -128,6 +138,7 @@ impl State {
     ) -> Self {
         Self {
             origin: Instant::now(),
+            pending_leaves: VecDeque::new(),
             // Only live edge snapshots are needed for opaque forwarding.
             router: Router::with_cache_limits(fluxrtc_core::CacheLimits {
                 packets: 0,
@@ -141,6 +152,25 @@ impl State {
     fn now(&self) -> Tick {
         Tick(self.origin.elapsed().as_micros() as u64)
     }
+    // In 5b65c33e Shard::leave fails only when reserving a route
+    // update, and wraps even a full channel as InvalidInput.
+    pub fn retry_leaves(&mut self, s: &mut Shard) -> bool {
+        for _ in 0..8 {
+            let Some(&key) = self.pending_leaves.front() else {
+                break;
+            };
+            if let Err(e) = s.leave(key) {
+                if e.kind() != io::ErrorKind::NotFound {
+                    break;
+                }
+            }
+            self.pending_leaves.pop_front();
+        }
+        !self.pending_leaves.is_empty()
+    }
+    pub fn has_pending_leaves(&self) -> bool {
+        !self.pending_leaves.is_empty()
+    }
     pub fn command(
         &mut self,
         s: &mut Shard,
@@ -148,6 +178,7 @@ impl State {
         id: String,
         cmd: Command,
     ) -> io::Result<()> {
+        self.retry_leaves(s);
         let now = self.now();
         let r = &mut self.router;
         if let Command::Join(code, signals) = cmd {
@@ -180,29 +211,50 @@ impl State {
                     pending: false,
                     changed: false,
                     retired: HashSet::new(),
+                    rejected: HashSet::new(),
+                    last_sdp_bytes: 0,
                     choices: Choices::default(),
                     outputs: HashMap::new(),
                 },
             );
             return Ok(());
         }
-        let room = self.rooms.get_mut(&wire).ok_or(io::ErrorKind::NotFound)?;
-        let key = room.key(&id).ok_or(io::ErrorKind::NotFound)?;
+        let Some((room, key)) = self
+            .rooms
+            .get_mut(&wire)
+            .and_then(|room| room.key(&id).map(|key| (room, key)))
+        else {
+            return if matches!(cmd, Command::Leave) {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::NotFound.into())
+            };
+        };
         match cmd {
             Command::Leave => {
-                s.leave(key)?;
-                room.members.remove(&key);
+                // Revoke grants (including queued TCP/UDP media) before any
+                // fallible route operation. Events from this generation can
+                // no longer publish once its membership has been removed.
+                let mut departed = room.members.remove(&key).unwrap();
+                for out in departed.outputs.values_mut() {
+                    out.revoke(r, s);
+                }
+                if s.leave(key)
+                    .is_err_and(|e| e.kind() != io::ErrorKind::NotFound)
+                {
+                    self.pending_leaves.push_back(key);
+                }
                 for m in room.members.values_mut() {
                     m.choices.0.retain(|(k, _), _| *k != key);
                 }
                 room.retire_if(r, s, key, |_| true);
-                r.remove_peer(key, &mut Vec::new()).map_err(routing)?;
+                let removed = r.remove_peer(key, &mut Vec::new()).map_err(routing);
                 if room.members.is_empty() {
-                    r.remove_room(room.local, &mut Vec::new())
-                        .map_err(routing)?;
+                    let closed = r.remove_room(room.local, &mut Vec::new()).map_err(routing);
                     self.rooms.remove(&wire);
-                    return Ok(());
+                    return removed.and(closed);
                 }
+                removed?;
             }
             Command::Signal(Client::SetSubscription {
                 peer_id,
@@ -214,12 +266,17 @@ impl State {
                     .key(&peer_id)
                     .filter(|k| *k != key)
                     .ok_or_else(|| invalid("publisher not in room"))?;
-                if !room
-                    .members
-                    .get_mut(&key)
-                    .unwrap()
+                let member = room.members.get_mut(&key).unwrap();
+                let before = member.rejected.len();
+                if enabled {
+                    member.rejected.retain(|src| {
+                        src.0 != publisher || room.tracks[src].info.kind != track_kind
+                    });
+                }
+                if !member
                     .choices
                     .set((publisher, track_kind), enabled.then_some(layer))
+                    && before == member.rejected.len()
                 {
                     return Ok(());
                 }
@@ -250,7 +307,9 @@ impl State {
                     .map_err(|_| io::ErrorKind::BrokenPipe)?;
                 let answer = s.with_peer(key, |p| p.answer(&sdp))?;
                 let info = sdp::publications(&sdp, &answer);
+                let bytes = answer.len();
                 permit.send(Server::SdpAnswer { sdp: answer });
+                room.members.get_mut(&key).unwrap().last_sdp_bytes = bytes;
                 room.renegotiated(r, key);
                 room.retire_if(r, s, key, |old| !info.contains(old));
                 for info in info {
@@ -294,6 +353,16 @@ impl State {
                 }
                 s.with_peer(key, |p| p.accept(&sdp))?;
                 room.renegotiated(r, key);
+                let receiving = sdp::receiving_mids(&sdp);
+                let member = room.members.get_mut(&key).unwrap();
+                member.outputs.retain(|src, out| {
+                    if receiving.contains(&out.mid) {
+                        return true;
+                    }
+                    member.retired.insert(out.mid);
+                    member.rejected.insert(*src);
+                    false
+                });
                 // The answer can also disable a previously published MID.
                 // Preserve the original send RID order and MSID for survivors.
                 let active = sdp::sending_mids(&sdp);
@@ -305,6 +374,7 @@ impl State {
         Ok(())
     }
     pub fn event(&mut self, s: &mut Shard, wire: RoomKey, key: PeerKey, event: PeerEvent) {
+        self.retry_leaves(s);
         let now = self.now();
         let Some(room) = self.rooms.get_mut(&wire) else {
             return;
@@ -354,6 +424,7 @@ impl State {
                 if t.codec != input.codec {
                     // A negotiated sender can change PT without a new offer.
                     for peer in room.members.values_mut() {
+                        peer.rejected.remove(&src);
                         if let Some(o) = peer.outputs.get_mut(&src) {
                             o.revoke(r, s);
                         }
@@ -408,6 +479,7 @@ impl Room {
                 return true;
             }
             for member in self.members.values_mut() {
+                member.rejected.remove(src);
                 if let Some(mut out) = member.outputs.remove(src) {
                     out.revoke(r, s);
                     member.retired.insert(out.mid);
@@ -444,18 +516,21 @@ impl Room {
                 let t = self.tracks.get_mut(&src).unwrap();
                 let choice = member.choices.get((src.0, t.info.kind));
                 let Some(out) = member.outputs.get_mut(&src) else {
-                    if choice.is_some() {
+                    if choice.is_some() && !member.rejected.contains(&src) {
                         add.get_or_insert(src);
                         t.waiting = true;
                     }
                     continue;
                 };
                 let Some(layer) = choice else {
+                    out.pause();
                     out.revoke(r, s);
                     continue;
                 };
                 let rid = t.info.rid(layer);
-                if out.link.is_some() && out.rid == rid {
+                if out.rid != rid {
+                    out.pause();
+                } else if out.link.is_some() {
                     continue;
                 }
                 out.revoke(r, s);
@@ -479,14 +554,19 @@ impl Room {
                 if let Ok(link) = result {
                     out.rid = rid;
                     out.link = Some(link);
-                    if t.info.kind != Kind::Audio {
+                    if !out.active && t.info.kind != Kind::Audio {
                         t.requests.insert(rid, KeyframeDemand::Pli);
                     }
+                    out.active = true;
                 } else if member.pending {
                     t.waiting = true;
                 }
             }
-            if !member.pending && (member.changed || add.is_some()) {
+            // Beyond the churn budget, fold retirements into the next real
+            // offer instead of allocating yet another dummy m-line.
+            let retire_only =
+                member.changed && member.retired.len() < 64 && member.last_sdp_bytes < 64 * 1024;
+            if !member.pending && (retire_only || add.is_some()) {
                 let Ok(permit) = member.signals.try_reserve() else {
                     tracing::warn!("SFU signaling queue unavailable");
                     continue;
@@ -518,6 +598,7 @@ impl Room {
                                 mid,
                                 link: None,
                                 rid: None,
+                                active: false,
                                 last_ssrc: None,
                             },
                         );
@@ -527,6 +608,7 @@ impl Room {
                     member.pending = true;
                     member.changed = false;
                     let sdp = sdp::offer(sdp, &member.retired, g722);
+                    member.last_sdp_bytes = sdp.len();
                     permit.send(Server::SdpOffer { sdp });
                 }
             }
@@ -562,6 +644,15 @@ impl Room {
                     t.demand = Some(layers);
                 }
                 t.requests.retain(|&rid, &mut kind| {
+                    // Drop requests for a layer disabled before its first RTP packet.
+                    if !t
+                        .demand
+                        .iter()
+                        .flatten()
+                        .any(|layer| t.info.rid(*layer) == rid)
+                    {
+                        return false;
+                    }
                     !s.with_peer(src.0, |p| p.request_keyframe(src.1, rid, kind))
                         .unwrap_or(false)
                 });
@@ -679,5 +770,155 @@ mod tests {
         ] {
             assert_eq!(choices.set(key, enabled.then_some(layer)), changed);
         }
+    }
+
+    fn publish_audio(
+        state: &mut State,
+        shard: &mut Shard,
+        room: RoomKey,
+        id: &str,
+    ) -> (
+        PeerKey,
+        Mid,
+        fluxrtc_transport::Peer,
+        mpsc::Receiver<Server>,
+    ) {
+        let (tx, mut rx) = mpsc::channel(4);
+        state
+            .command(shard, room, id.into(), Command::Join("test".into(), tx))
+            .unwrap();
+        let key = state.rooms[&room].key(id).unwrap();
+        let mut remote = fluxrtc_transport::Peer::new(key, false, false, Instant::now()).unwrap();
+        let (mid, sdp) = remote
+            .offer(Media::Audio, Direction::SendOnly, id.into())
+            .unwrap();
+        state
+            .command(
+                shard,
+                room,
+                id.into(),
+                Command::Signal(Client::SdpOffer { sdp }),
+            )
+            .unwrap();
+        let Server::SdpAnswer { sdp } = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        remote.accept(&sdp).unwrap();
+        (key, mid, remote, rx)
+    }
+
+    fn audio_packet(mid: Mid) -> PeerEvent {
+        PeerEvent::Media(Inbound {
+            mid,
+            rid: None,
+            codec: CodecKind::Opus,
+            header: Default::default(),
+            payload: vec![0xf8, 1].into(),
+            recovered: false,
+            arrival: Instant::now(),
+        })
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn full_route_channel_revokes_both_directions_before_reconnect() {
+        let mux = fluxrtc_transport::Mux::bind("127.0.0.1:0".parse().unwrap(), 1, |_, _, _, _| {})
+            .await
+            .unwrap();
+        let wire = RoomKey::new(0, 1);
+        let (mut state, old, mid, mut tap) = mux
+            .call(wire, move |s| {
+                let (audio, mut tap) = broadcast::channel(8);
+                let mut state = State::new(audio, broadcast::channel(8).0);
+                let (a, alice_mid, _, _rx) = publish_audio(&mut state, s, wire, "alice");
+                let (b, mid, mut remote, mut rx) = publish_audio(&mut state, s, wire, "bob");
+                state.event(s, wire, b, PeerEvent::Rtc(Box::new(Event::Connected)));
+                let Server::SdpOffer { sdp } = rx.try_recv().unwrap() else {
+                    panic!()
+                };
+                let answer = remote.answer(&sdp).unwrap();
+                state
+                    .command(
+                        s,
+                        wire,
+                        "bob".into(),
+                        Command::Signal(Client::SdpAnswer { sdp: answer }),
+                    )
+                    .unwrap();
+                let track = &state.rooms[&wire].tracks[&(a, alice_mid)];
+                let reader = track.reader.clone();
+                let snapshot = reader.load();
+                let edge = &snapshot.edges[0];
+                assert_eq!(edge.downlink.peer, b);
+                let track = track.track;
+                state.event(s, wire, b, audio_packet(mid));
+                assert_eq!(tap.try_recv().unwrap().peer_id, "bob");
+
+                // A single synchronous call on this runtime prevents the
+                // dispatcher from consuming any route updates while we fill it.
+                for _ in 0..4096 {
+                    if s.leave(PeerKey::new(999, 1)).is_err() {
+                        break;
+                    }
+                }
+                state
+                    .command(s, wire, "bob".into(), Command::Leave)
+                    .unwrap();
+                state
+                    .command(s, wire, "bob".into(), Command::Leave)
+                    .unwrap();
+                assert_eq!(state.pending_leaves, [b]);
+                assert!(s.with_peer(b, |_| Ok(())).is_ok());
+                assert!(reader.load().edges.is_empty());
+                assert!(!state.router.downlink_valid(track, edge, state.now()));
+                state.event(s, wire, b, audio_packet(mid));
+                assert!(tap.try_recv().is_err());
+                (state, b, mid, tap)
+            })
+            .await
+            .unwrap();
+        // Barrier through the same FIFO, without a timer or arbitrary sleep.
+        mux.arena_stats(wire).await.unwrap();
+        mux.call(wire, move |s| {
+            let (new, new_mid, _, _rx) = publish_audio(&mut state, s, wire, "bob");
+            assert_ne!(new, old);
+            assert!(!state.has_pending_leaves());
+            assert!(s.with_peer(old, |_| Ok(())).is_err());
+            state.event(s, wire, old, audio_packet(mid));
+            assert!(tap.try_recv().is_err());
+            state.event(s, wire, new, audio_packet(new_mid));
+            assert_eq!(tap.try_recv().unwrap().peer_id, "bob");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn retirement_only_offer_stops_at_either_churn_limit() {
+        let mux = fluxrtc_transport::Mux::bind("127.0.0.1:0".parse().unwrap(), 1, |_, _, _, _| {})
+            .await
+            .unwrap();
+        let wire = RoomKey::new(0, 1);
+        mux.call(wire, move |s| {
+            let mut state = State::new(broadcast::channel(8).0, broadcast::channel(8).0);
+            let (key, _, _, mut rx) = publish_audio(&mut state, s, wire, "alice");
+            for (count, bytes) in [(64, 0), (0, 65536), (63, 65535)] {
+                let member = state
+                    .rooms
+                    .get_mut(&wire)
+                    .unwrap()
+                    .members
+                    .get_mut(&key)
+                    .unwrap();
+                member.changed = true;
+                member.last_sdp_bytes = bytes;
+                member.retired = (0..count)
+                    .map(|i| Mid::from(i.to_string().as_str()))
+                    .collect();
+                state.event(s, wire, key, PeerEvent::Rtc(Box::new(Event::Connected)));
+                assert_eq!(rx.try_recv().is_ok(), count == 63);
+            }
+        })
+        .await
+        .unwrap();
     }
 }

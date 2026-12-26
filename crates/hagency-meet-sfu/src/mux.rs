@@ -92,25 +92,29 @@ impl Directory {
             });
             (code.clone(), wire)
         } else {
-            let code = self.peers.get(&id).ok_or(io::ErrorKind::NotFound)?;
+            let Some(code) = self.peers.get(&id) else {
+                return if leaving {
+                    Ok(())
+                } else {
+                    Err(io::ErrorKind::NotFound.into())
+                };
+            };
             if scope.as_ref().is_some_and(|v| v != code) {
                 return Err(io::ErrorKind::NotFound.into());
             }
             (code.clone(), self.rooms[code].0)
         };
-        let state = states[mux.shard_for(wire)].clone();
+        let owner = &states[mux.shard_for(wire)];
+        let state = owner.clone();
         let peer = id.clone();
-        mux.call(wire, move |shard| {
-            state
-                .lock()
-                .expect("media shard")
-                .command(shard, wire, peer, command)
-        })
-        .await??;
-        if joining {
-            self.peers.insert(id, code.clone());
-            self.rooms.entry(code).or_insert((wire, 0)).1 += 1;
-        } else if leaving {
+        let response = mux
+            .call(wire, move |shard| {
+                let mut state = state.lock().expect("media shard");
+                let result = state.command(shard, wire, peer, command);
+                (result, state.has_pending_leaves())
+            })
+            .await;
+        if leaving {
             self.peers.remove(&id);
             let count = &mut self.rooms.get_mut(&code).unwrap().1;
             *count -= 1;
@@ -118,6 +122,29 @@ impl Directory {
                 self.rooms.remove(&code);
             }
         }
-        Ok(())
+        let (result, mut pending) = response?;
+        if joining && result.is_ok() {
+            self.peers.insert(id, code.clone());
+            self.rooms.entry(code).or_insert((wire, 0)).1 += 1;
+        }
+        // Give the dispatcher a chance to free route capacity even when
+        // the departing peer was the last source of events on the shard.
+        for _ in 0..8 {
+            if !pending {
+                break;
+            }
+            tokio::task::yield_now().await;
+            let state = owner.clone();
+            let Ok(more) = mux
+                .call(wire, move |s| {
+                    state.lock().expect("media shard").retry_leaves(s)
+                })
+                .await
+            else {
+                break;
+            };
+            pending = more;
+        }
+        result
     }
 }

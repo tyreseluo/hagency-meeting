@@ -60,6 +60,8 @@ struct Endpoint {
     audio: Mid,
     video: Mid,
     received: Vec<(Codec, u32, Vec<u8>)>,
+    sequences: Vec<u16>,
+    reject_next_camera: bool,
     plis: usize,
     firs: usize,
     offers: usize,
@@ -134,6 +136,8 @@ impl Endpoint {
             audio,
             video,
             received: vec![],
+            sequences: vec![],
+            reject_next_camera: false,
             plis: 0,
             firs: 0,
             offers: 0,
@@ -173,6 +177,7 @@ impl Endpoint {
                         .unwrap()
                         .spec()
                         .codec;
+                    self.sequences.push(p.header.sequence_number);
                     self.received
                         .push((codec, p.header.timestamp, p.payload.to_vec()));
                 }
@@ -212,13 +217,19 @@ impl Endpoint {
             .sdp_api()
             .accept_offer(SdpOffer::from_sdp_string(&sdp).unwrap())
             .unwrap();
+        let mut response = answer.to_sdp_string();
+        if self.reject_next_camera && sdp.rsplit("\nm=").next().unwrap().starts_with("video ") {
+            let pos = response.rfind("\nm=video ").unwrap();
+            assert!(response[pos..].contains("a=recvonly"));
+            response = format!(
+                "{}{}",
+                &response[..pos],
+                response[pos..].replace("a=recvonly", "a=inactive")
+            );
+            self.reject_next_camera = false;
+        }
         self.room
-            .handle_signal(
-                self.id,
-                Client::SdpAnswer {
-                    sdp: answer.to_sdp_string(),
-                },
-            )
+            .handle_signal(self.id, Client::SdpAnswer { sdp: response })
             .await
             .unwrap();
         self.last_offer = sdp;
@@ -317,7 +328,12 @@ async fn udp_mux_renegotiates_forwards_rtp_and_requests_keyframes() {
         a.plis > plis && b.received.iter().any(|p| p.0 == Codec::Vp8)
     })
     .await;
-    assert!(!b.received.iter().any(|p| p.1 == 6000));
+    // Resuming re-anchors the VP8 frame at 6000. Only the disabled
+    // H.264 packet with that source timestamp must be absent.
+    assert!(!b.received.iter().any(|p| p.0 == Codec::H264 && p.1 == 6000));
+    assert!(b
+        .received
+        .contains(&(Codec::Vp8, 6000, vec![0x10, 0, 0, 0])));
     let _other = engine.join("other", "c").await.unwrap();
     assert!(engine
         .set_subscription("c", "a", Kind::Camera, Layer::Low, true)
@@ -442,10 +458,11 @@ async fn added_screen_track_switches_simulcast_rids() {
     let mut demand = engine.subscribe_layer_demand();
     let mut a = Endpoint::new(&engine, "alice", true).await;
     let mut b = Endpoint::new(&engine, "bob", false).await;
-    drive(&mut a, &mut b, |a, b| {
-        a.rtc.is_connected() && b.rtc.is_connected() && b.offers > 0
-    })
-    .await;
+    drive(&mut a, &mut b, |a, b| a.rtc.is_connected() && b.offers == 2).await;
+    a.send(a.video, Codec::H264, 1, 3000, &[0x65, 1]);
+    drive(&mut a, &mut b, |a, b| a.plis > 0 && !b.received.is_empty()).await;
+    let camera_plis = a.plis;
+    b.received.clear();
     let mut layers = Simulcast::new();
     for id in ["f", "h", "q"] {
         layers.add_send_layer(SimulcastLayer::new(id));
@@ -475,7 +492,7 @@ async fn added_screen_track_switches_simulcast_rids() {
         .sdp_api()
         .accept_answer(pending, SdpAnswer::from_sdp_string(&sdp).unwrap())
         .unwrap();
-    drive(&mut a, &mut b, |_, b| b.offers >= 2).await;
+    drive(&mut a, &mut b, |_, b| b.offers == 3).await;
 
     let pt = a
         .rtc
@@ -530,6 +547,10 @@ async fn added_screen_track_switches_simulcast_rids() {
         assert_eq!(video.len(), i + 1);
         assert_eq!(video[i].2, [0x65, expected]);
     }
+    assert_eq!(
+        a.plis, camera_plis,
+        "screen negotiation requested an unrelated camera keyframe"
+    );
     assert!(b.last_offer.contains("a=msid:alice-screen "));
     assert!(b.received.iter().any(|p| p.0 == Codec::PCMA));
     assert!(b.received.iter().any(|p| p.0 == Codec::PCMU));
@@ -704,6 +725,7 @@ async fn leaving_and_rejoining_reuses_slots_without_cross_room_membership() {
         assert!(b.join("alice").await.is_err());
         assert!(b.leave("alice").await.is_err());
         a.leave("alice").await.unwrap();
+        a.leave("alice").await.unwrap();
         assert!(old.recv().await.is_none());
         let _new = b.join("alice").await.unwrap();
         assert!(a.leave("alice").await.is_err());
@@ -741,4 +763,84 @@ async fn subscriber_pli_and_fir_reach_the_original_publisher_mid() {
         })
         .await;
     }
+}
+
+#[tokio::test]
+async fn rejected_camera_waits_for_explicit_retry_then_uses_a_fresh_mid() {
+    let engine = bind().await;
+    let mut a = Endpoint::new(&engine, "alice", true).await;
+    let mut b = Endpoint::new(&engine, "bob", false).await;
+    b.reject_next_camera = true;
+    drive(&mut a, &mut b, |a, b| a.rtc.is_connected() && b.offers == 2).await;
+    assert!(!b.reject_next_camera);
+    let last_mid = |s: &str| {
+        s.lines()
+            .rev()
+            .find_map(|l| l.strip_prefix("a=mid:"))
+            .unwrap()
+            .to_owned()
+    };
+    let rejected = last_mid(&b.last_offer);
+    assert!(b.signals.try_recv().is_err());
+    engine
+        .set_subscription("bob", "alice", Kind::Camera, Layer::High, false)
+        .await
+        .unwrap();
+    assert!(b.signals.try_recv().is_err());
+    engine
+        .set_subscription("bob", "alice", Kind::Camera, Layer::High, true)
+        .await
+        .unwrap();
+    drive(&mut a, &mut b, |_, b| b.offers == 3).await;
+    assert_ne!(last_mid(&b.last_offer), rejected);
+    assert!(b.signals.try_recv().is_err());
+    a.send(a.video, Codec::H264, 1, 3000, &[0x65, 42]);
+    drive(&mut a, &mut b, |_, b| !b.received.is_empty()).await;
+    assert_eq!(b.received, [(Codec::H264, 3000, vec![0x65, 42])]);
+}
+
+#[tokio::test]
+async fn same_ssrc_resume_skips_suppressed_audio_without_sequence_holes() {
+    let engine = bind().await;
+    let mut tap = engine.subscribe_audio();
+    let mut a = Endpoint::new(&engine, "alice", true).await;
+    let mut b = Endpoint::new(&engine, "bob", false).await;
+    drive(&mut a, &mut b, |a, b| a.rtc.is_connected() && b.offers == 2).await;
+    a.send(a.audio, Codec::Opus, 1, 960, &[0xf8, 1]);
+    drive(&mut a, &mut b, |_, b| !b.received.is_empty()).await;
+    engine
+        .set_subscription("bob", "alice", Kind::Audio, Layer::High, false)
+        .await
+        .unwrap();
+    for n in 2u8..=100 {
+        a.send(
+            a.audio,
+            Codec::Opus,
+            n.into(),
+            u32::from(n) * 960,
+            &[0xf8, n],
+        );
+        a.drain().await;
+    }
+    // Confirm that packet 100 passed through the SFU before resubscribing.
+    timeout(Duration::from_secs(3), async {
+        loop {
+            tokio::select! {
+                event = tap.recv() => if event.unwrap().rtp_timestamp == 96000 { break; },
+                _ = a.input() => a.drain().await,
+            }
+        }
+    })
+    .await
+    .unwrap();
+    engine
+        .set_subscription("bob", "alice", Kind::Audio, Layer::High, true)
+        .await
+        .unwrap();
+    a.send(a.audio, Codec::Opus, 101, 96960, &[0xf8, 101]);
+    drive(&mut a, &mut b, |_, b| {
+        b.received.iter().any(|p| p.2 == [0xf8, 101])
+    })
+    .await;
+    assert_eq!(b.sequences, [1, 2]);
 }
