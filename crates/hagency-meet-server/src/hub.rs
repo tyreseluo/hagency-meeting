@@ -384,8 +384,11 @@ impl Hub {
 impl Room {
     fn new(record: Stored) -> Self {
         Self {
+            // Sockets do not survive a restart. Only a never-joined quick room
+            // should receive the grace period for its first connection.
+            had_active_participant: record.info.live_started_at_ms.is_some()
+                || record.info.status == MeetingStatus::Live,
             record,
-            had_active_participant: false,
             created_instant: Instant::now(),
             sessions: HashMap::new(),
             waiting: HashMap::new(),
@@ -412,13 +415,12 @@ impl Room {
     pub fn is_pmi(&self) -> bool {
         self.record.info.meeting_code.starts_with('9')
     }
-    pub fn is_instant(&self, now: i64) -> bool {
-        !self.is_pmi()
-            && self
-                .record
-                .info
-                .scheduled_end_ms
-                .is_none_or(|end| end <= now)
+    pub fn has_schedule(&self) -> bool {
+        let info = &self.record.info;
+        info.scheduled_start_ms.is_some() || info.scheduled_end_ms.is_some()
+    }
+    pub fn is_instant(&self) -> bool {
+        !self.is_pmi() && !self.has_schedule()
     }
 
     // Called under the hub lock both on departures and on periodic sweeps.
@@ -435,7 +437,7 @@ impl Room {
         if self.active_count() > 0 {
             return Ok(());
         }
-        if self.is_instant(now) {
+        if self.is_instant() {
             if self.had_active_participant {
                 return self.end(db, "last_participant_left");
             }
@@ -584,6 +586,27 @@ mod tests {
         assert!(!record.accepts_host_pass(&cfg, Some(invalid)));
         record.host_pass_digest.clear();
         assert!(!record.accepts_host_pass(&cfg, Some(pass)));
+    }
+
+    #[test]
+    fn either_persisted_live_marker_ends_a_reloaded_quick_room() {
+        for (status, started) in [
+            (MeetingStatus::Live, None),
+            (MeetingStatus::Scheduled, Some(now_ms())),
+        ] {
+            let (_, mut hub, info) = unjoined();
+            let room = hub.rooms.get_mut(&info.meeting_code).unwrap();
+            room.change(&hub.db, |info| {
+                info.status = status;
+                info.live_started_at_ms = started;
+            })
+            .unwrap();
+            let record = hub.db.load().unwrap().pop().unwrap();
+            *room = Room::new(record);
+            hub.sweep().unwrap();
+            assert!(hub.rooms.is_empty());
+            assert!(hub.db.load().unwrap().is_empty());
+        }
     }
 
     #[test]

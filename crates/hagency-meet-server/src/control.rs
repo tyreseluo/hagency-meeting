@@ -1,6 +1,6 @@
 use crate::{
     hub::{Hub, Room},
-    now_ms, ApiError, Result,
+    ApiError, Result,
 };
 use hagency_meet_proto::{
     GuestJoinPolicy, HostControlCommand as Command, ParticipantRole as Role,
@@ -19,7 +19,7 @@ impl Hub {
         // A pending REST ticket must not be able to end another person's solo call.
         let solo_end = matches!(cmd, Command::EndMeetingForAll)
             && actor.tx.is_some()
-            && room.is_instant(now_ms())
+            && room.is_instant()
             && room.active_count() == 1;
         if !actor.moderator() && !solo_end {
             return Err(ApiError::forbidden("moderator_required"));

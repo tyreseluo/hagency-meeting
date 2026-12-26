@@ -108,7 +108,7 @@ async fn list(State(app): State<App>) -> Result<Json<Vec<MeetingInfo>>> {
             .filter(|r| {
                 !r.record.rtc
                     && r.record.info.status != MeetingStatus::Ended
-                    && (!r.is_pmi() || r.active_count() > 0)
+                    && (r.active_count() > 0 || (!r.is_pmi() && r.has_schedule()))
             })
             .map(|r| {
                 let mut info = r.info();

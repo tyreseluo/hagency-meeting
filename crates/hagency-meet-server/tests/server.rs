@@ -112,7 +112,18 @@ impl TestServer {
         self.status(path, body, 200).await
     }
     async fn room(&self) -> (String, Value, Value) {
-        let m=self.post(MEET,json!({"title":"Call","openid_access_token":"@host:hagency.org","passcode":"003210"})).await;
+        self.room_with_end(None).await
+    }
+    async fn room_with_end(&self, end: Option<i64>) -> (String, Value, Value) {
+        let m = self
+            .post(
+                MEET,
+                json!({
+                    "title":"Call","openid_access_token":"@host:hagency.org",
+                    "passcode":"003210","scheduled_end_ms":end
+                }),
+            )
+            .await;
         let path = format!("{MEET}/{}", m["meeting_code"].as_str().unwrap());
         let host = self
             .post(
@@ -227,12 +238,8 @@ async fn discovery_quick_scheduled_pmi_and_cooldown() {
     assert!(MeetingCode::parse(id).unwrap().is_pmi());
     s.status(MEET, pmi.clone(), 409).await;
     let list = s.get(MEET).await;
-    assert_eq!(list.as_array().unwrap().len(), 2);
-    assert!(list
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|v| v["meeting_code"] != id));
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["meeting_code"], scheduled["meeting_code"]);
     let preview = s.get(&format!("{path}/preview")).await;
     assert_eq!(preview["has_passcode"], true);
     for v in [list, preview] {
@@ -328,7 +335,8 @@ async fn direct_guest_requires_pin_and_shares_ip_lockout() {
 #[tokio::test]
 async fn waiting_room_ws_admission_mute_kick_and_persistent_ban() {
     let s = TestServer::new().await;
-    let (path, _, host) = s.room().await;
+    // Use a scheduled room so the ban can be checked after a restart.
+    let (path, _, host) = s.room_with_end(Some(4102444800000)).await;
     let mut moderator = s.ws(&host["session_ticket"], false).await;
     event(&mut moderator, "welcome").await;
     s.control(
@@ -767,12 +775,102 @@ impl TestServer {
 }
 
 #[tokio::test]
+async fn quick_room_is_joinable_by_pin_but_listed_only_with_an_active_socket() {
+    let s = TestServer::new().await;
+    let m = s.post(MEET, json!({"title":"Quick"})).await;
+    let code = m["meeting_code"].as_str().unwrap();
+    let path = format!("{MEET}/{code}");
+    assert_eq!(s.get(MEET).await, json!([]));
+    let guest = s
+        .post(
+            &format!("{path}/join-guest"),
+            json!({
+                "display_name":"Visitor","passcode":m["passcode"]
+            }),
+        )
+        .await;
+    assert_eq!(guest["state"], "joined");
+    assert_eq!(s.get(MEET).await, json!([]));
+    let mut ws = s.ws(&guest["session_ticket"], false).await;
+    event(&mut ws, "welcome").await;
+    let agenda = s.get(MEET).await;
+    assert_eq!(agenda.as_array().unwrap().len(), 1);
+    assert_eq!(agenda[0]["meeting_code"], code);
+    assert_eq!(agenda[0]["status"], "live");
+    assert_eq!(agenda[0]["participant_count"], 1);
+    ws.close(None).await.unwrap();
+    s.wait_for_preview(&path, None).await;
+    assert_eq!(s.get(MEET).await, json!([]));
+    s.assert_stored_status(code, "ended");
+}
+
+#[tokio::test]
+async fn restart_ends_a_live_quick_room_before_the_first_agenda_request() {
+    let s = TestServer::new().await;
+    let (path, m, host) = s.room().await;
+    let code = m["meeting_code"].as_str().unwrap();
+    let mut ws = s.ws(&host["session_ticket"], false).await;
+    let welcome = event(&mut ws, "welcome").await;
+    assert!(welcome["meeting"]["live_started_at_ms"].is_number());
+    s.assert_stored_status(code, "live");
+
+    // Snapshot the live WAL database before any socket can disconnect gracefully.
+    let dir = tempfile::tempdir().unwrap();
+    let db = rusqlite::Connection::open(s.dir.path().join("meet.db")).unwrap();
+    db.execute(
+        "VACUUM INTO ?",
+        [dir.path().join("meet.db").to_str().unwrap()],
+    )
+    .unwrap();
+    let restarted = TestServer::start(dir, None).await;
+    restarted.assert_stored_status(code, "ended");
+    restarted.wait_for_preview(&path, None).await;
+    assert_eq!(restarted.get(MEET).await, json!([]));
+}
+
+#[tokio::test]
+async fn either_schedule_boundary_keeps_a_room_on_the_agenda_before_during_and_after_use() {
+    for schedule in [
+        json!({"title":"Start only","scheduled_start_ms":1}),
+        json!({"title":"End only","scheduled_end_ms":4102444800000_i64}),
+    ] {
+        let s = TestServer::new().await;
+        let m = s.post(MEET, schedule).await;
+        let code = m["meeting_code"].as_str().unwrap();
+        let path = format!("{MEET}/{code}");
+        let idle = s.get(MEET).await;
+        assert_eq!(idle[0]["meeting_code"], code);
+        assert_eq!(idle[0]["status"], "scheduled");
+        assert_eq!(idle[0]["participant_count"], 0);
+        let guest = s
+            .post(
+                &format!("{path}/join-guest"),
+                json!({"display_name":"Visitor","passcode":m["passcode"]}),
+            )
+            .await;
+        let mut ws = s.ws(&guest["session_ticket"], true).await;
+        event(&mut ws, "welcome").await;
+        let live = s.get(MEET).await;
+        assert_eq!(live[0]["status"], "live");
+        assert_eq!(live[0]["participant_count"], 1);
+        s.control(&path, &guest, json!({"action":"end_meeting_for_all"}), 403)
+            .await;
+        ws.close(None).await.unwrap();
+        s.wait_for_preview(&path, Some("scheduled")).await;
+        let idle = s.get(MEET).await;
+        assert_eq!(idle[0]["meeting_code"], code);
+        assert_eq!(idle[0]["status"], "scheduled");
+        assert_eq!(idle[0]["participant_count"], 0);
+    }
+}
+
+#[tokio::test]
 async fn instant_dissolves_immediately_after_second_socket_leaves() {
     let s = TestServer::new().await;
     let (path, meeting, host) = s.room().await;
     let code = meeting["meeting_code"].as_str().unwrap();
     assert_eq!(meeting["status"], "scheduled");
-    assert_eq!(s.get(MEET).await[0]["status"], "scheduled");
+    assert_eq!(s.get(MEET).await, json!([]));
     assert_eq!(s.get("/healthz").await["active_meetings"], 0);
     let mut a = s.ws(&host["session_ticket"], false).await;
     let welcome = event(&mut a, "welcome").await;
@@ -1007,11 +1105,8 @@ async fn legacy_sqlite_invites_are_sanitized_on_restart() {
         )
         .await;
     let mut ws = s.ws(&join["session_ticket"], false).await;
-    for v in [
-        &s.get(MEET).await[0],
-        &join["meeting"],
-        &event(&mut ws, "welcome").await["meeting"],
-    ] {
+    let welcome = event(&mut ws, "welcome").await;
+    for v in [&s.get(MEET).await[0], &join["meeting"], &welcome["meeting"]] {
         assert_eq!(v["join_url"], m["join_url"]);
         assert_eq!(v["deep_link_url"], m["deep_link_url"]);
         assert!(v.get("passcode").is_none() && v.get("pwd_token").is_none());
