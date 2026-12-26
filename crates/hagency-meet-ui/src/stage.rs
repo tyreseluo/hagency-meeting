@@ -1,3 +1,4 @@
+mod advisor;
 mod members;
 use crate::{
     board::MeetBoard, common::*, video::tile, FrameError, MeetUiAction, ScreenShareSource,
@@ -140,6 +141,38 @@ script_mod! {
                             }
                         }
                     }
+                    advisor_panel := View{
+                        visible: false width: Fill height: Fill flow: Down spacing: 10
+                        StagePill{width: Fill height: 32 draw_bg +: {color: #x163B44}
+                            advisor_light := View{width: 12 height: 12 show_bg: true
+                                draw_bg +: {
+                                    pulse: instance(0.)
+                                    pixel: fn(){
+                                        let g = Sdf2d.viewport(self.pos*self.rect_size)
+                                        g.circle(6.,6.,3.5+self.pulse*2.)
+                                        g.fill(#x10B981.mix(#x67E8F9,self.pulse))
+                                        return g.result
+                                    }
+                                }
+                            }
+                            advisor_presence := StageNote{text: "静默旁听中 · 不抢话速记" draw_text +: {color: #xA7F3D0}}
+                            advisor_pause := StageButton{width: 48 height: 26 padding: 0 text: "暂停"}
+                        }
+                        View{width: Fill height: Fit spacing: 6
+                            ask_advisor_btn := StageButton{height: 38 width: Fill padding: 0 text: "请参谋给建议"}
+                            catch_up_btn := StageButton{height: 38 width: Fill padding: 0 text: "迟到 10 秒补课"}
+                        }
+                        advisor_scroll := ScrollYView{width: Fill height: Fill flow: Down spacing: 8
+                            advisor_topic := StageNote{visible: false flow: Flow.Right{wrap: true}}
+                            advisor_feed := View{height: Fit width: Fill flow: Down spacing: 8}
+                            task_heading := StageNote{visible: false text: "待确认派单" draw_text +: {color: #xFBBF24}}
+                            proposal_list := View{height: Fit width: Fill flow: Down spacing: 8}
+                        }
+                        View{width: Fill height: Fit spacing: 6
+                            advisor_input := StageInput{empty_text: "点名 @Claude 提问，或输入议题请参谋分析…"}
+                            advisor_send := StagePrimary{height: 36 width: 62 text: "提问"}
+                        }
+                    }
                     chat_panel := View{
                         visible: false width: Fill height: Fill flow: Down spacing: 8
                         messages_scroll := ScrollYView{width: Fill height: Fill flow: Down
@@ -179,6 +212,10 @@ script_mod! {
                     }
                     divider := StageRule{}
                     session := View{width: Fit height: 50 spacing: 6 align: Center
+                        View{width: Fit height: 50 flow: Overlay align: Align{x: 1.}
+                            advisor_btn := StageToolBtn{text: "AI 参谋" draw_bg +: {kind: 8.}}
+                            advisor_dot := StageIndicator{draw_bg +: {color: #xFBBF24}}
+                        }
                         invite := StageToolBtn{text: "邀请" draw_bg +: {kind: 3.}}
                         View{width: Fit height: 50 flow: Overlay align: Align{x: 1.}
                             members := StageToolBtn{text: "成员(0)" draw_bg +: {kind: 4.}}
@@ -215,6 +252,7 @@ enum Drawer {
     Closed,
     Members,
     Chat,
+    Advisor,
     Sources,
     Leave,
 }
@@ -250,11 +288,12 @@ struct Stage {
     compact: bool,
     page: usize,
     drawer: Drawer,
+    advisor: advisor::Advisor,
     messages: VecDeque<WidgetRef>,
     sources: Vec<ScreenShareSource>,
     source_rows: Vec<(String, WidgetRef)>,
     selected_source: Option<String>,
-    narrow_dock: Option<bool>,
+    dock_layout: Option<(bool, bool, bool)>,
     member_views: HashMap<String, WidgetRef>,
     waiting_views: HashMap<String, WidgetRef>,
     start: Option<Instant>,
@@ -291,11 +330,12 @@ impl Default for Stage {
             compact: Default::default(),
             page: Default::default(),
             drawer: Default::default(),
+            advisor: Default::default(),
             messages: Default::default(),
             sources: Default::default(),
             source_rows: Default::default(),
             selected_source: Default::default(),
-            narrow_dock: Default::default(),
+            dock_layout: Default::default(),
             member_views: HashMap::new(),
             waiting_views: HashMap::new(),
             start: Default::default(),
@@ -386,6 +426,7 @@ impl MeetingStageView {
                     sources: std::mem::take(&mut self.state.sources),
                     ..Default::default()
                 };
+                self.reset_advisor(cx);
                 replace_rows(cx, self.view(cx, ids!(messages)), vec![]);
                 self.widget(cx, ids!(draft)).set_text(cx, "");
                 self.widget(cx, ids!(member_search)).set_text(cx, "");
@@ -946,6 +987,8 @@ impl MeetingStageView {
             .set_visible(cx, drawer != Drawer::Closed);
         self.widget(cx, ids!(members_panel))
             .set_visible(cx, drawer == Drawer::Members);
+        self.widget(cx, ids!(advisor_panel))
+            .set_visible(cx, drawer == Drawer::Advisor);
         self.widget(cx, ids!(chat_panel))
             .set_visible(cx, drawer == Drawer::Chat);
         self.widget(cx, ids!(sources_panel))
@@ -956,6 +999,7 @@ impl MeetingStageView {
             cx,
             match drawer {
                 Drawer::Members => "参会成员 (0)",
+                Drawer::Advisor => "AI 会议参谋",
                 Drawer::Chat => "会中聊天",
                 Drawer::Sources => "选择要共享的内容",
                 _ => "结束或离开会议",
@@ -1050,6 +1094,8 @@ impl MeetingStageView {
             cx.action(MeetUiAction::SetHandRaised(self.state.hand_raised));
         } else if clicked(id!(members)) {
             self.show_drawer(cx, Drawer::Members);
+        } else if clicked(id!(advisor_btn)) {
+            self.show_drawer(cx, Drawer::Advisor);
         } else if clicked(id!(chat)) {
             self.show_drawer(cx, Drawer::Chat);
         } else if clicked(id!(close_panel)) {
@@ -1092,6 +1138,8 @@ impl MeetingStageView {
             }
         } else if self.state.drawer == Drawer::Members {
             self.member_actions(cx, a);
+        } else if self.state.drawer == Drawer::Advisor {
+            self.advisor_actions(cx, a);
         }
     }
 
@@ -1197,9 +1245,19 @@ impl MeetingStageView {
             };
         }
         self.widget(cx, ids!(divider)).set_visible(cx, !narrow);
-        if self.state.narrow_dock != Some(compact) {
-            self.state.narrow_dock = Some(compact);
-            let width = if compact { 52. } else { 68. };
+        let dock_layout = (compact, w < 840., w < 365.);
+        if self.state.dock_layout != Some(dock_layout) {
+            self.state.dock_layout = Some(dock_layout);
+            let width = if compact {
+                52.
+            } else if w < 840. {
+                58.
+            } else {
+                68.
+            };
+            let leave_width = if w < 365. { 62. } else { 84. };
+            let mut leave = self.widget(cx, ids!(leave));
+            script_apply_eval!(cx,leave,{width: #(leave_width)});
             let font = if compact { 9. } else { 10. };
             for row in [id!(media), id!(session)] {
                 if let Some(mut v) = self.view(cx, &[row]).borrow_mut() {
@@ -1216,6 +1274,7 @@ impl MeetingStageView {
                 id!(camera),
                 id!(share),
                 id!(record_btn),
+                id!(advisor_btn),
                 id!(invite),
                 id!(members),
                 id!(chat),
@@ -1237,8 +1296,11 @@ impl MeetingStageView {
             v.layout.flow = if compact { Flow::Down } else { Flow::right() };
         }
         let drawer = self.state.drawer != Drawer::Closed;
-        let replace =
-            drawer && (narrow || compact && (h < 650. || self.state.drawer == Drawer::Members));
+        let replace = drawer
+            && (narrow
+                || compact
+                    && (h < 650.
+                        || matches!(self.state.drawer, Drawer::Members | Drawer::Advisor)));
         self.widget(cx, ids!(canvas)).set_visible(cx, !replace);
         let empty = self.state.participants.is_empty() && self.state.early_share.is_none();
         self.widget(cx, ids!(empty_stage)).set_visible(cx, empty);
@@ -1388,6 +1450,7 @@ impl Widget for MeetingStageView {
             }
         }
         self.layout_stage(cx, walk);
+        self.animate_advisor(cx);
         self.update_board(cx);
         self.view.draw_walk(cx, scope, walk)
     }

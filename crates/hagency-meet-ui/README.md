@@ -53,3 +53,12 @@ Call `MeetingStageView::set_screen_share_sources` with stable, unique source IDs
 The stage updates optimistically. Start or stop capture in the host, then pass the actual device and sharing state to `set_media`, including after permission denial or an external stop.
 
 Run `CARGO_INCREMENTAL=0 cargo test -p hagency-meet-ui` for headless script, draw, texture and interaction checks. Native media devices and operating system windows require host integration tests.
+
+## Meeting advisor
+
+The AI 参谋 drawer belongs to `MeetingStageView`. Bind it after `set_meeting`. Changing the meeting ID clears the prompt, replies and task cards. Discard stale callbacks before updating the new stage.
+
+- Populate `UiAdvisorState` from the room session and call `set_advisor_state(cx, listening, thinking, &topic)`. Forward `SetAdvisorListening(bool)` to the session and refresh the confirmed state.
+- Map `AskMeetingAdvisor { prompt }` to `GiveOpinion`. Map `RequestAdvisorCatchUp` to `CatchMeUp` with the authenticated local peer ID. Call `push_advisor_reply(cx, title, body, is_private)` on the UI thread. Only send private replies to the requester's stage. The drawer shows the latest 50 replies as text.
+- For each non-dismissed task supply `UiAgentTaskProposal { proposal_id, target_label, title, detail, meta, dispatched }` using the target's label, full instruction, timestamp and speaker from `meta()`, and confirmed delivery status. Call `set_task_proposals(cx, proposals)` with the room snapshot.
+- Route `ApproveAdvisorTask { proposal_id }` and `DismissAdvisorTask { proposal_id }` to the matching session. Resubmit a snapshot when the action completes, including on error to enable retry. Use `show_toast` to surface delivery failures. The widget never calls a model or sends tasks itself.

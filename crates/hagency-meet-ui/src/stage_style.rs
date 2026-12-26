@@ -110,12 +110,19 @@ script_mod! {
                     g.line_to(7.,-6.) g.line_to(7.,4.) g.line_to(6.,7.) g.line_to(3.,10.)
                     g.line_to(-3.,10.) g.line_to(-10.,1.) g.line_to(-9.,-1.) g.line_to(-7.,-1.)
                     g.close_path() g.stroke(ink.mix(#xFBBF24,self.off_state),1.65)
-                } else {
+                } else if self.kind < 7.5 {
                     let record = ink.mix(#xEF4444,self.off_state)
                     g.circle(0.,0.,9.5) g.stroke(record,1.7)
                     if self.off_state > 0.5 {g.box(-4.,-4.,8.,8.,1.)}
                     else {g.circle(0.,0.,4.5)}
                     g.fill(record)
+                } else {
+                    g.move_to(-2.,-9.) g.line_to(0.5,-1.) g.line_to(8.,1.5)
+                    g.line_to(0.5,4.) g.line_to(-2.,11.) g.line_to(-4.5,4.)
+                    g.line_to(-11.,1.5) g.line_to(-4.5,-1.) g.close_path()
+                    g.stroke(#x72D3DF,1.7)
+                    g.move_to(7.,-10.) g.line_to(7.,-4.) g.stroke(ink,1.6)
+                    g.move_to(4.,-7.) g.line_to(10.,-7.) g.stroke(ink,1.6)
                 }
                 if self.kind < 1.5 && self.off_state > 0.5 {
                     g.move_to(-10.,-10.) g.line_to(10.,10.) g.stroke(#x1B2636,4.5)
@@ -133,6 +140,32 @@ script_mod! {
         draw_bg +: {color: #x253348 border_radius: 4.0}
         author := mod.widgets.StageNote{draw_text +: {color: #x72D3DF}}
         body := Label{width: Fill padding: 0 draw_text +: {color: #xEDF2FA}}
+    }
+    let AdvisorLine = mod.widgets.StageNote {
+        flow: Flow.Right{wrap: true}
+        draw_text +: {color: #xEDF2FA}
+    }
+    mod.widgets.AdvisorInsight = RoundedView{
+        width: Fill height: Fit padding: 12 flow: Down spacing: 6
+        draw_bg +: {color: #x253348 border_radius: 4.0}
+        insight_label := mod.widgets.StageNote{draw_text +: {color: #x72D3DF}}
+        insight_title := AdvisorLine{draw_text +: {text_style: theme.font_bold{font_size: 11}}}
+        insight_body := AdvisorLine{}
+    }
+    mod.widgets.AdvisorTask = RoundedView{
+        width: Fill height: Fit padding: 10 flow: Down spacing: 7
+        draw_bg +: {color: #x253348 border_radius: 4.0 border_color: #x45546B border_size: 1.}
+        RoundedView{width: Fill height: Fit padding: 5 draw_bg +: {color: #x163B44 border_radius: 2.0}
+            task_target := AdvisorLine{draw_text +: {color: #x72D3DF}}
+        }
+        task_title := AdvisorLine{draw_text +: {text_style: theme.font_bold{font_size: 11}}}
+        task_detail := AdvisorLine{}
+        task_meta := mod.widgets.StageNote{flow: Flow.Right{wrap: true}}
+        task_status := AdvisorLine{visible: false draw_text +: {color: #x72D3DF}}
+        task_actions := View{width: Fill height: Fit spacing: 6
+            approve_task := mod.widgets.StagePrimary{width: Fill height: 36 text: "批准派发"}
+            dismiss_task := mod.widgets.StageButton{width: 72 height: 36 text: "忽略"}
+        }
     }
     let MiniAvatar = MeetAvatar {
         width: 30 height: 30
