@@ -1,0 +1,48 @@
+#!/bin/sh
+# Test protocol peer. No desktop access and no interpreted commands.
+set -eu
+case "$1" in
+    doctor) echo "freefall 0.3.0 doctor";;
+    run)
+        case "$2" in
+            --live) if [ "$3" = "stall" ]; then exec sleep 30; fi
+                    [ "$3" = 'one action' ] || exit 11;;
+            --dry-run) [ "$3" = '--text' ] && [ "$4" = 'hello world' ] || exit 12;;
+            *) exit 13;;
+        esac
+        echo '{"summary":"Move","action":{"kind":"input","event":{"type":"mouse_move","x_norm":0.1,"y_norm":0.9}}}'
+        echo '{"summary":"Confirm","requires_confirmation":true,"action":{"kind":"click","x_norm":0.1,"y_norm":0.3}}'
+        ;;
+    mcp|stock)
+        while IFS= read -r line; do
+            case "$line" in
+                *notifications/initialized*) ready=yes; continue;;
+                *'"method":"initialize"'*) result='{"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}';;
+                *tools/list*) [ "$ready" = yes ]
+                    if [ "$1" = "stock" ]; then
+                        result='{"tools":[{"name":"freefall_run_task"},{"name":"freefall_task_status"},{"name":"freefall_stop"}]}'
+                    else result='{"tools":[{"name":"freefall_observe"},{"name":"freefall_plan"},{"name":"freefall_act"},{"name":"freefall_stop"}]}'
+                    fi;;
+                *freefall_run_task*) case "$line" in
+                    *'"mode":"dry-run"'*) result='{"structuredContent":{"task_id":113}}';;
+                    *) exit 16;;
+                esac;;
+                *freefall_task_status*) case "$line" in
+                    *'"id":113'*) result='{"structuredContent":{"outcome":"completed","notes":["clicked the toolbar","publish"]}}';;
+                    *) exit 17;;
+                esac;;
+                *freefall_observe*) echo '{"jsonrpc":"2.0","method":"notifications/progress","params":{}}'; result='{"content":[{"type":"text","text":"frame"}]}';;
+                *freefall_plan*) result='{"structuredContent":{"steps":[{"summary":"Inspect","action":{"kind":"mcp","line":"move 20 30"}}]}}';;
+                *freefall_act*) case "$line" in
+                    *'"lines":["move 20 30"]'*) result='{"content":[{"type":"text","text":"moved"}]}';;
+                    *'"lines":["stall"]'*) exec sleep 30;;
+                    *) exit 14;;
+                esac;;
+                *freefall_stop*) exit 0;;
+                *) exit 15;;
+            esac
+            id=$(echo "$line" | sed -E 's/^[^{]*\{[^{}]*"id":([0-9]+).*/\1/')
+            printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+        done;;
+    *) exit 16;;
+esac
