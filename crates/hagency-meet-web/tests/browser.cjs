@@ -7,8 +7,9 @@ const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const path = name=>join(__dirname,'../assets/',name);
 const html = readFileSync(path('index.html'),'utf8');
-const hash = require('node:crypto').createHash('sha256').update(readFileSync(join(__dirname,'../src/app.js'))).digest('hex');
-assert(readFileSync(path('app.js'),'utf8').split('\n')[0].includes(hash),'Rebuild assets/app.js with sh bundle.sh');
+const sources=['app.js','styles.css','index.html'].map(f=>readFileSync(join(__dirname,'../src',f),'utf8'));
+const hash = require('node:crypto').createHash('sha256').update(sources.join('')).digest('base64url');
+assert(readFileSync(path('app.js'),'utf8').split('\n')[0].includes(hash),'Rebuild assets with sh bundle.sh');
 const meeting = {live_started_at_ms:5000,server_now_ms:3666000,title:'Engineering weekly',host_display_name:'Anna Lee',participant_count:2,
   has_passcode:true,guest_screen_share_allowed:true,status:'live',locked:false};
 const person = {peer_id:'self',display_name:'Guest',audio_muted:false,video_muted:false};
@@ -33,7 +34,7 @@ async function cameraChecks(touch) {
       const stream=await capture({[k]:true});
       const [track]=stream.getTracks();
       const facingMode=options.facingMode?.ideal;
-      track.getSettings=()=>({deviceId:options.deviceId?.exact||k+'0',facingMode});
+      track.getSettings=()=>({deviceId:options.deviceId?.ideal||options.deviceId?.exact||k+'0',facingMode});
       if (k==='video') window.camera=track;
       return stream;
     };
@@ -106,7 +107,7 @@ async function cameraChecks(touch) {
   await page.click('#audioOff');
   await page.click('#videoOff');
   await show('switch');
-  assert.equal(await page.evaluate(()=>calls.at(-2).audio.deviceId.exact),'audio1');
+  assert.equal(await page.evaluate(()=>calls.at(-2).audio.deviceId.ideal),'audio1');
   if(!touch)assert.equal(await page.evaluate(()=>calls.at(-1).video.deviceId.exact),'video1');
   const flip=async (id,expected)=>{
     await page.evaluate(()=>window.beforeFlip=camera);
@@ -183,9 +184,195 @@ async function cameraChecks(touch) {
   await page.close();
   console.log(touch?'Phone lens switching passed':'Desktop camera switching passed');
 }
+// Exercise a real navigation, a new peer connection and a new WebSocket after reload.
+async function refreshChecks() {
+  const page=await browser.newPage({viewport:{width:390,height:844},hasTouch:true,isMobile:true});
+  page.setDefaultTimeout(6000);
+  const errors=[],events=[],requests=[];
+  page.on('pageerror',e=>errors.push(e));
+  await page.addInitScript(()=>{
+    const md=navigator.mediaDevices, capture=md.getUserMedia.bind(md);
+    window.calls=[];
+    md.getUserMedia=async constraints=>{
+      if (constraints.audio) {
+        calls.push(constraints.audio);
+        if (window.failOnce) {
+          window.failOnce=false;
+          throw new DOMException('Busy','NotReadableError');
+        }
+      }
+      const result=await capture(constraints);
+      if (constraints.audio) window.micTrack=result.getAudioTracks()[0];
+      return result;
+    };
+    const add=RTCPeerConnection.prototype.addTransceiver;
+    RTCPeerConnection.prototype.addTransceiver=function(track,options) {
+      const slot=add.call(this,track,options);
+      if ((track.kind||track)==='audio') window.sender=slot.sender;
+      return slot;
+    };
+    window.SpeechRecognition=class {
+      start(){window.speech=this}
+      abort(){window.speech=null}
+    };
+    window.addEventListener('hagency-whisper',({detail})=>{
+      window.inbox=[detail.agents,detail.text];
+      if (detail.text.startsWith('private')) detail.answer('Private response');
+    });
+  });
+  let socket,expired=0,release;
+  const gate=new Promise(r=>release=r);
+  const event=msg=>socket.send(JSON.stringify(msg));
+  const stored=()=>page.evaluate(()=>JSON.parse(sessionStorage.getItem('hm_s_839204518')));
+  await page.routeWebSocket('**/api/v1/ws',ws=>{
+    socket=ws;
+    ws.onMessage(data=>{
+      const m=JSON.parse(data);
+      events.push(m);
+      if(m.type==='auth')event({type:'welcome',meeting,self_peer_id:'self',participants:[person,host]});
+    });
+  });
+  await page.route('**/*',async route=>{
+    const req=route.request(), pathname=new URL(req.url()).pathname;
+    if(pathname.startsWith('/assets/'))return route.fulfill({path:path(pathname.split('/').pop())});
+    if(pathname.endsWith('/preview'))return route.fulfill({json:meeting});
+    if(req.method()==='POST'){
+      requests.push([pathname,req.postDataJSON()]);
+      const resume=pathname.endsWith('/guest-join');
+      if(resume)await gate;
+      if(expired)return route.fulfill({status:expired,json:{error:'expired'}});
+      return route.fulfill({json:{state:'joined',session_ticket:resume?'next':'ticket',meeting}});
+    }
+    return route.fulfill({body:html,contentType:'text/html'});
+  });
+  await page.goto('https://refresh.invalid/j/839204518?simcam=1');
+  await page.waitForSelector('#audioOff[aria-pressed=true]');
+  await page.waitForSelector('#preview video');
+  await page.fill('#name','Pat');
+  await page.fill('#pin','013579');
+  await page.click('#enter');
+  await page.waitForFunction(()=>window.sender?.track?.enabled);
+  const processing={echoCancellation:true,noiseSuppression:true,autoGainControl:true};
+  assert.deepEqual(await page.evaluate(()=>calls[0]),processing);
+  await page.waitForFunction(()=>document.querySelector('#audio').value);
+  // An OS interruption ends the hardware track without a user mute action.
+  await page.evaluate(()=>{
+    window.failOnce=true;
+    window.previous=micTrack;
+    previous.stop();
+    window.dispatchEvent(new Event('focus'));
+  });
+  await page.waitForFunction(()=>sender.track===micTrack&&micTrack!==previous&&micTrack.enabled);
+  const attempts=await page.evaluate(()=>calls);
+  assert.equal(attempts.length,3);
+  assert(attempts[1].deviceId.ideal);
+  assert.deepEqual(attempts[1],{...processing,deviceId:attempts[1].deviceId});
+  assert.deepEqual(attempts[2],processing);
+  await page.evaluate(()=>{micTrack.stop();micTrack.dispatchEvent(new Event('ended'))});
+  await page.waitForFunction(()=>calls.length===4&&sender.track===micTrack&&micTrack.readyState==='live');
+  await page.click('#people');
+  await page.click('#agents summary');
+  const bots=['Claude','WorkBuddy'];
+  for(const name of bots)await page.check('#agents input[value="'+name+'"]');
+  await page.click('#close');
+  const badge=page.locator('.tile b').first();
+  assert.equal(await badge.textContent(),'✦ 2 Agent');
+  assert.equal(await badge.getAttribute('title'),'Claude, WorkBuddy');
+  assert(await badge.evaluate(b=>{
+    const tile=b.parentNode.getBoundingClientRect(),r=b.getBoundingClientRect();
+    return tile.right-r.right<=10 && tile.bottom-r.bottom<=10;
+  }));
+  event({type:'peer_agents_updated',peer_id:'host',personal_agent_count:2,personal_agents:bots});
+  await page.waitForSelector('.tile:last-child b:visible');
+  assert.equal(await page.locator('.tile b:visible').count(),2);
+  await page.click('#view');
+  await page.waitForSelector('.spot #grid b:visible');
+  event({type:'peer_agents_updated',peer_id:'host',personal_agent_count:0,personal_agents:[]});
+  await page.waitForSelector('#hero b',{state:'hidden'});
+  assert.deepEqual(await stored(),{t:'ticket',n:'Pat',m:true,v:true,a:bots});
+  await page.reload();
+  await page.waitForSelector('#enter.busy');
+  assert.match(await page.textContent('#enter'),/Rejoining/);
+  assert(!await page.isVisible('#pin'));
+  release();
+  await page.waitForFunction(()=>window.sender?.track?.enabled);
+  await page.waitForSelector('.tile b:visible');
+  await page.waitForFunction(()=>document.querySelector('#tiles video')?.videoWidth===320);
+  assert.deepEqual(requests,[
+    ['/api/v1/meetings/839204518/join-guest',{display_name:'Pat',passcode:'013579'}],
+    ['/api/v1/meetings/839204518/guest-join',{display_name:'Pat',resume_ticket:'ticket'}]
+  ]);
+  assert.equal(page.url(),'https://refresh.invalid/j/839204518?simcam=1');
+  assert.deepEqual(await stored(),{t:'next',n:'Pat',m:true,v:true,a:bots});
+  assert.deepEqual(events.filter(m=>m.type==='update_personal_agents').at(-1).agents,bots);
+  await page.click('#whisper');
+  assert(await page.isVisible('#private'));
+  assert(await page.isDisabled('#mic'));
+  assert(!await page.evaluate(()=>sender.track.enabled));
+  assert.equal((await stored()).m,false);
+  await page.fill('#instruction','private instruction');
+  await page.press('#instruction','Enter');
+  assert.deepEqual(await page.evaluate(()=>inbox),[bots,'private instruction']);
+  assert.match(await page.textContent('#reply'),/Private response/);
+  await page.evaluate(()=>speech.onresult({results:[[{transcript:'private voice'}]],resultIndex:0}));
+  assert.deepEqual(await page.evaluate(()=>inbox),[bots,'private voice']);
+  assert(!events.some(m=>m.type==='chat_message'||JSON.stringify(m).includes('private')));
+  assert.equal(events.filter(m=>m.type==='update_media_state').at(-1).audio_muted,true);
+  const delayed=await page.evaluate(async()=>{
+    const start=performance.now();
+    document.querySelector('#whisper').click();
+    while(!sender.track.enabled && performance.now()-start<1500) await new Promise(requestAnimationFrame);
+    return performance.now()-start;
+  });
+  assert(delayed>=149&&delayed<1500);
+  await page.click('#whisper');
+  event({type:'host_control_applied',command:{action:'mute_peer',peer_id:'self'}});
+  await page.waitForFunction(()=>sender.track===null);
+  await page.click('#whisper');
+  await page.waitForSelector('#private',{state:'hidden'});
+  assert.equal(await page.evaluate(()=>sender.track),null);
+  await page.click('#cam');
+  await page.reload();
+  await page.waitForSelector('.tile b:visible');
+  assert.equal(await page.evaluate(()=>calls.length),0);
+  assert(!await page.isVisible('#tiles video'));
+  assert.deepEqual(await stored(),{t:'next',n:'Pat',m:false,v:false,a:bots});
+  // Text-only without speech support, no external reply and no public mic to restore.
+  await page.evaluate(()=>window.SpeechRecognition=window.webkitSpeechRecognition=undefined);
+  await page.click('#whisper');
+  await page.fill('#instruction','List attendees');
+  await page.press('#instruction','Enter');
+  assert.match(await page.textContent('#reply'),/Anna Lee/);
+  assert(!events.some(m=>JSON.stringify(m).includes('List attendees')));
+  await page.click('#whisper');
+  await page.waitForSelector('#private',{state:'hidden'});
+  assert.equal(await page.evaluate(()=>calls.length),0);
+  await page.click('#leave');
+  assert.equal(await stored(),null);
+  for(const type of ['meeting_ended','kicked']){
+    await page.evaluate(()=>sessionStorage.setItem('hm_s_839204518',JSON.stringify({n:'Pat',t:'live'})));
+    await page.reload();
+    await page.waitForSelector('#whisper:enabled');
+    event({type});
+    await page.waitForSelector('#notice');
+    assert.equal(await stored(),null);
+  }
+  for(expired of [401,403,404]){
+    await page.evaluate(()=>sessionStorage.setItem('hm_s_839204518',JSON.stringify({n:'Pat',t:'expired'})));
+    await page.reload();
+    await page.waitForSelector('#pin');
+    assert.equal(await stored(),null);
+    assert.equal(await page.inputValue('#pin'),'');
+    assert(await page.isEnabled('#enter'));
+  }
+  assert.deepEqual(errors,[]);
+  await page.close();
+  console.log('Refresh, mic recovery, agents and Whisper passed');
+}
 (async()=>{
   browser = await chromium.launch({executablePath:process.env.CHROME_PATH,args:[
     '--use-fake-device-for-media-stream','--use-fake-ui-for-media-stream','--auto-select-desktop-capture-source=Entire screen']});
+  await refreshChecks();
   for (const touch of [false,true]) await cameraChecks(touch);
   for (const mobile of [false,true]) {
     const viewport = mobile?{width:360,height:780}:{width:1300,height:800};
@@ -346,7 +533,7 @@ async function cameraChecks(touch) {
     await click('netPill');
     await check('netPop',false);
     assert.deepEqual(await page.locator('nav button').evaluateAll(buttons=>buttons.map(b=>b.id)),
-      ['mic','cam','share','record','hand','copy','people','chat','leave']);
+      ['mic','whisper','cam','share','record','hand','copy','people','chat','leave']);
     assert.equal(await style('nav','borderRadius'),'10px');
     assert.equal(await style('body','backgroundColor'),'rgb(16, 23, 34)');
     const gallery = async (count,columns)=>{
@@ -868,7 +1055,7 @@ async function cameraChecks(touch) {
       event({type:'sdp_answer',sdp:answer});
       await click('share');
       await check('sharing');
-      assert.deepEqual(await page.evaluate(()=>window.displayOptions),{video:{frameRate:{ideal:30,max:30},width:{ideal:1920,max:1920},height:{ideal:1080,max:1080}},audio:false});
+      assert.deepEqual(await page.evaluate(()=>window.displayOptions),{video:{cursor:'always',frameRate:{ideal:30,max:30},width:{ideal:1920,max:1920},height:{ideal:1080,max:1080}},audio:false});
       const next=await expectEvent('sdp_offer',m=>m.sdp.includes('a=msid:self-screen '));
       assert(next.sdp.split('\nm=')[3].includes('a=content:slides'));
       await click('stopShare');

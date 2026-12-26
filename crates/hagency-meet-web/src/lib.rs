@@ -1,5 +1,5 @@
 //! Embedded `<50 KB` zero-framework responsive Web guest frontend for `meet.hagency.org`.
-//! Edit `src/app.js` and run `sh bundle.sh` in this crate to refresh the shipped script.
+//! Edit the assets in `src/`, then run `sh bundle.sh` in this crate to refresh `assets/`.
 //! Building and serving a checkout requires no JavaScript tooling.
 
 pub const INDEX_HTML: &str = include_str!("../assets/index.html");
@@ -23,6 +23,15 @@ mod tests {
             "/api/v1/meetings/",
             "preview",
             "join-guest",
+            "guest-join",
+            "resume_ticket",
+            "sessionStorage",
+            "update_personal_agents",
+            "peer_agents_updated",
+            "SpeechRecognition",
+            "autoGainControl",
+            "noiseSuppression",
+            "echoCancellation",
             "live_started_at_ms",
             "server_now_ms",
             "request_screen_share",
@@ -87,7 +96,7 @@ mod tests {
         ] {
             assert!(APP_JS.contains(marker), "missing {marker}");
         }
-        assert!(include_str!("app.js").contains("captureStream(15)"));
+        assert!(include_str!("app.js").contains("animation(1280,15,paintMeeting)"));
         assert!(!APP_JS.contains("pwd_token"));
         for marker in [
             "/assets/styles.css",
