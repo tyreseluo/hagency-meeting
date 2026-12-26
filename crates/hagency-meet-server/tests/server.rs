@@ -158,6 +158,10 @@ async fn event(socket: &mut Ws, kind: &str) -> Value {
                 return data;
             }
             assert_ne!(
+                data["type"], "host_claim_result",
+                "unexpected private claim reply while awaiting {kind}"
+            );
+            assert_ne!(
                 data["type"], "error",
                 "unexpected error {data} awaiting {kind}"
             );
@@ -373,7 +377,9 @@ async fn waiting_room_ws_admission_mute_kick_and_persistent_ban() {
         true
     );
     send(&mut peer, unmute).await;
-    assert_eq!(event(&mut peer, "error").await["code"], "muted_by_host");
+    let correction = event(&mut peer, "peer_media_updated").await;
+    assert_eq!(correction["audio_muted"], true);
+    assert_eq!(correction["unmute_blocked"], true);
     s.control(
         &path,
         &decision,
@@ -681,6 +687,9 @@ async fn native_bearer_control_and_guest_media_permissions() {
         200,
     )
     .await;
+    let permission = event(&mut ws, "peer_media_updated").await;
+    assert_eq!(permission["audio_muted"], true);
+    assert_eq!(permission["unmute_blocked"], false);
     send(&mut ws, json!({"type":"raise_hand","raised":true})).await;
     let state = event(&mut ws, "peer_media_updated").await;
     assert_eq!(state["audio_muted"], true);
@@ -1254,4 +1263,389 @@ async fn recording_snapshots_broadcast_and_disconnect_cleanup() {
         false
     );
     assert!(s.get(MEET).await[0]["recording_by_name"].is_null());
+}
+
+async fn claim(ws: &mut Ws, pin: &str) -> Value {
+    send(ws, json!({"type":"claim_host","host_passcode":pin})).await;
+    event(ws, "host_claim_result").await
+}
+
+fn denied(reason: &str) -> Value {
+    json!({"type":"host_claim_result","approved":false,"reason":reason})
+}
+
+#[tokio::test]
+async fn host_passcode_is_validated_and_only_its_digest_is_stored() {
+    let s = TestServer::new().await;
+    let generated = s.post(MEET, json!({"title":"Generated"})).await;
+    assert!(hagency_meet_proto::validate_passcode(
+        generated["host_passcode"].as_str().unwrap()
+    ));
+    assert_eq!(generated["has_host_passcode"], true);
+    for invalid in ["", "12345", "1234567", "12345x", "１２３４５６"] {
+        let error = s
+            .status(
+                MEET,
+                json!({"title":"Invalid","host_passcode":invalid}),
+                400,
+            )
+            .await;
+        assert_eq!(error["code"], "invalid_host_passcode");
+    }
+    let meeting = s
+        .post(
+            MEET,
+            json!({"title":"Secret","passcode":"003210","host_passcode":" 004357 "}),
+        )
+        .await;
+    assert_eq!(meeting["host_passcode"], "004357");
+    let code = meeting["meeting_code"].as_str().unwrap();
+    let path = format!("{MEET}/{code}");
+    let db = rusqlite::Connection::open(s.dir.path().join("meet.db")).unwrap();
+    let raw: String = db
+        .query_row("SELECT data FROM meetings WHERE code=?", [code], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let row: Value = serde_json::from_str(&raw).unwrap();
+    assert!(row["info"].get("host_passcode").is_none());
+    assert!(!row["host_pass_digest"].as_str().unwrap().is_empty());
+    assert_ne!(row["host_pass_digest"], "004357");
+    // The persisted flag is advisory. Loading derives it from the verifier.
+    db.execute(
+        "UPDATE meetings SET data=json_set(data,'$.info.has_host_passcode',json('false')) WHERE code=?",
+        [code],
+    ).unwrap();
+    drop(db);
+    let s = s.restart().await;
+    let join = s
+        .post(
+            &format!("{path}/join"),
+            json!({"display_name":"Owner","pwd_token":meeting["pwd_token"]}),
+        )
+        .await;
+    let mut owner = s.ws(&join["session_ticket"], false).await;
+    let welcome = event(&mut owner, "welcome").await;
+    let guest = s
+        .post(
+            &format!("{path}/join-guest"),
+            json!({"display_name":"Guest","passcode":"003210"}),
+        )
+        .await;
+    let list = s.get(MEET).await;
+    let preview = s.get(&format!("{path}/preview")).await;
+    for info in list.as_array().unwrap().iter().chain([
+        &preview,
+        &join["meeting"],
+        &guest["meeting"],
+        &welcome["meeting"],
+    ]) {
+        assert_eq!(info["has_host_passcode"], true);
+        assert!(info.get("host_passcode").is_none());
+        assert!(info.get("host_pass_digest").is_none());
+    }
+    let mut ws = s.ws(&guest["session_ticket"], false).await;
+    event(&mut ws, "welcome").await;
+    assert_eq!(
+        claim(&mut ws, "003210").await,
+        denied("invalid_host_passcode")
+    );
+    assert_eq!(
+        claim(&mut ws, " 004357 ").await,
+        json!({"type":"host_claim_result","approved":true,"host_passcode":"004357"})
+    );
+}
+
+#[tokio::test]
+async fn legacy_rooms_without_host_verifier_reject_claims_privately() {
+    let s = TestServer::new().await;
+    let (path, old, _) = s.room().await;
+    let (empty, blank, _) = s.room().await;
+    let db = rusqlite::Connection::open(s.dir.path().join("meet.db")).unwrap();
+    db.execute(
+        "UPDATE meetings SET data=json_remove(data,'$.host_pass_digest','$.info.has_host_passcode') WHERE code=?",
+        [old["meeting_code"].as_str().unwrap()],
+    ).unwrap();
+    db.execute(
+        "UPDATE meetings SET data=json_set(data,'$.host_pass_digest','','$.info.host_passcode','004357') WHERE code=?",
+        [blank["meeting_code"].as_str().unwrap()],
+    ).unwrap();
+    drop(db);
+    let s = s.restart().await;
+    for room in [path, empty] {
+        let (mut ws, welcome) = s.guest_socket(&room, "Visitor").await;
+        assert_eq!(welcome["meeting"]["has_host_passcode"], false);
+        assert!(welcome["meeting"].get("host_passcode").is_none());
+        assert_eq!(
+            claim(&mut ws, "004357").await,
+            denied("host_passcode_not_configured")
+        );
+    }
+}
+
+fn allow_unmute(id: &Value, allowed: bool) -> Value {
+    json!({"action":"set_peer_unmute_allowed","peer_id":id,"allow_self_unmute":allowed})
+}
+
+async fn assert_mic(ws: &mut Ws, id: &Value, muted: bool, blocked: bool) -> Value {
+    let state = event(ws, "peer_media_updated").await;
+    assert_eq!(state["peer_id"], *id);
+    assert_eq!(state["audio_muted"], muted);
+    assert_eq!(state["unmute_blocked"], blocked);
+    state
+}
+
+async fn assert_role(ws: &mut Ws, id: &Value, role: &str) {
+    assert_eq!(
+        event(ws, "peer_role_updated").await,
+        json!({"type":"peer_role_updated","peer_id":id,"role":role})
+    );
+}
+
+#[tokio::test]
+async fn hard_mute_reconciles_the_mic_without_dropping_camera_and_share_changes() {
+    let s = TestServer::new().await;
+    let (path, _, host) = s.room().await;
+    let mut owner = s.ws(&host["session_ticket"], true).await;
+    let owner_id = event(&mut owner, "welcome").await["self_peer_id"].clone();
+    let (mut guest, welcome) = s.guest_socket(&path, "Visitor").await;
+    let id = &welcome["self_peer_id"];
+    let mic = json!({"type":"update_media_state","audio_muted":false,"video_muted":true,"screen_sharing":false});
+    send(&mut guest, mic.clone()).await;
+    for ws in [&mut owner, &mut guest] {
+        assert_mic(ws, id, false, false).await;
+    }
+    let block = allow_unmute(id, false);
+    s.control(&path, &host, block.clone(), 200).await;
+    for ws in [&mut owner, &mut guest] {
+        assert_mic(ws, id, true, true).await;
+        let applied = event(ws, "host_control_applied").await;
+        assert_eq!(applied["by_peer_id"], owner_id);
+        assert_eq!(applied["command"], block);
+    }
+    send(&mut guest, mic.clone()).await;
+    assert_mic(&mut guest, id, true, true).await;
+    let combined = json!({"type":"update_media_state","audio_muted":false,"video_muted":false,"screen_sharing":true});
+    send(&mut guest, combined).await;
+    for ws in [&mut owner, &mut guest] {
+        let state = assert_mic(ws, id, true, true).await;
+        assert_eq!(state["video_muted"], false);
+        assert_eq!(state["screen_sharing"], true);
+    }
+    let (_late, roster) = s.guest_socket(&path, "Late").await;
+    let target = roster["participants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["peer_id"] == *id)
+        .unwrap();
+    assert_eq!(target["unmute_blocked"], true);
+    assert_eq!(target["audio_muted"], true);
+    s.control(&path, &host, allow_unmute(id, true), 200).await;
+    assert_mic(&mut guest, id, true, false).await;
+    send(&mut guest, mic).await;
+    assert_mic(&mut guest, id, false, false).await;
+    s.control(&path, &host, block, 200).await;
+    assert_mic(&mut guest, id, true, true).await;
+    s.control(
+        &path,
+        &host,
+        json!({"action":"request_unmute","peer_id":id}),
+        200,
+    )
+    .await;
+    assert_mic(&mut guest, id, true, false).await;
+}
+
+#[tokio::test]
+async fn cohost_can_hard_mute_only_lower_roles_and_demotion_restores_room_policy() {
+    let s = TestServer::new().await;
+    let (path, _, host) = s.room().await;
+    let host_id = &host["self_participant"]["peer_id"];
+    s.control(
+        &path,
+        &host,
+        json!({"action":"mute_all","allow_self_unmute":false}),
+        200,
+    )
+    .await;
+    let mut members = Vec::new();
+    for name in ["Alice", "Bob", "Carol"] {
+        let member=s.post(&format!("{path}/join"),json!({"display_name":name,"openid_access_token":format!("@{name}:hagency.org"),"passcode":"003210"})).await;
+        assert_eq!(member["self_participant"]["unmute_blocked"], true);
+        members.push(member);
+    }
+    let mut alice = s.ws(&members[0]["session_ticket"], false).await;
+    event(&mut alice, "welcome").await;
+    let alice_id = &members[0]["self_participant"]["peer_id"];
+    let bob_id = &members[1]["self_participant"]["peer_id"];
+    let carol_id = &members[2]["self_participant"]["peer_id"];
+    let set_role = |id: &Value, enabled: bool| json!({"action":"set_co_host","peer_id":id,"is_cohost":enabled});
+    s.control(&path, &members[0], allow_unmute(carol_id, false), 403)
+        .await;
+    for id in [alice_id, bob_id] {
+        s.control(&path, &host, set_role(id, true), 200).await;
+        assert_role(&mut alice, id, "co_host").await;
+        assert_mic(&mut alice, id, true, false).await;
+    }
+    for id in [host_id, alice_id, bob_id] {
+        s.control(&path, &members[0], allow_unmute(id, false), 403)
+            .await;
+    }
+    s.control(&path, &host, allow_unmute(host_id, false), 403)
+        .await;
+    let (mut guest, welcome) = s.guest_socket(&path, "Guest").await;
+    let guest_id = &welcome["self_peer_id"];
+    for id in [carol_id, guest_id] {
+        for allowed in [true, false] {
+            s.control(&path, &members[0], allow_unmute(id, allowed), 200)
+                .await;
+            assert_mic(&mut alice, id, true, !allowed).await;
+            assert_mic(&mut guest, id, true, !allowed).await;
+        }
+    }
+    s.control(&path, &host, set_role(alice_id, false), 200)
+        .await;
+    assert_role(&mut alice, alice_id, "member").await;
+    assert_mic(&mut alice, alice_id, true, true).await;
+    s.control(&path, &members[0], allow_unmute(guest_id, true), 403)
+        .await;
+}
+
+#[tokio::test]
+async fn host_claim_throttles_each_identity_across_tickets_without_closing_the_socket() {
+    let s = TestServer::new().await;
+    let (path, m, host) = s.room().await;
+    let mut owner = s.ws(&host["session_ticket"], false).await;
+    event(&mut owner, "welcome").await;
+    let (mut guest, _) = s.guest_socket(&path, "Visitor").await;
+    let correct = m["host_passcode"].as_str().unwrap();
+    let wrong = if correct == "000000" {
+        "999999"
+    } else {
+        "000000"
+    };
+    for _ in 0..4 {
+        assert_eq!(
+            claim(&mut guest, wrong).await,
+            denied("invalid_host_passcode")
+        );
+    }
+    assert_eq!(claim(&mut guest, wrong).await, denied("too_many_attempts"));
+    assert_eq!(
+        claim(&mut guest, correct).await,
+        denied("too_many_attempts")
+    );
+    send(&mut guest, json!({"type":"ping","ts_ms":7})).await;
+    assert_eq!(event(&mut guest, "pong").await["ts_ms"], 7);
+    guest.close(None).await.unwrap();
+    event(&mut owner, "peer_left").await;
+    let (mut retry, _) = s.guest_socket(&path, "Visitor").await;
+    assert_eq!(
+        claim(&mut retry, correct).await,
+        denied("too_many_attempts")
+    );
+    // An independent claimant on the same LAN can still claim. The event helper
+    // rejects any private result that appears on the observer socket.
+    let (mut other, welcome) = s.guest_socket(&path, "Other").await;
+    assert_eq!(claim(&mut other, correct).await["approved"], true);
+    assert_role(&mut owner, &host["self_participant"]["peer_id"], "co_host").await;
+    assert_role(&mut owner, &welcome["self_peer_id"], "host").await;
+}
+
+#[tokio::test]
+async fn successful_claim_transfers_control_privately_and_lifts_unmute_block() {
+    let s = TestServer::new().await;
+    let (path, m, host) = s.room().await;
+    let mut owner = s.ws(&host["session_ticket"], false).await;
+    let old_id = event(&mut owner, "welcome").await["self_peer_id"].clone();
+    let (mut guest, welcome) = s.guest_socket(&path, "Successor").await;
+    let id = &welcome["self_peer_id"];
+    let (mut observer, roster) = s.guest_socket(&path, "Observer").await;
+    let observer_id = &roster["self_peer_id"];
+    s.control(&path, &host, allow_unmute(id, false), 200).await;
+    for ws in [&mut owner, &mut guest, &mut observer] {
+        assert_mic(ws, id, true, true).await;
+        event(ws, "host_control_applied").await;
+    }
+    let pin = m["host_passcode"].as_str().unwrap();
+    let result = claim(&mut guest, pin).await;
+    assert_eq!(
+        result,
+        json!({"type":"host_claim_result","approved":true,"host_passcode":pin})
+    );
+    for ws in [&mut owner, &mut observer] {
+        assert_role(ws, &old_id, "co_host").await;
+    }
+    for ws in [&mut owner, &mut guest, &mut observer] {
+        assert_role(ws, id, "host").await;
+        assert_mic(ws, id, true, false).await;
+    }
+    let lock = json!({"action":"set_locked","locked":true});
+    send(&mut guest, json!({"type":"host_control","command":lock})).await;
+    for ws in [&mut owner, &mut guest, &mut observer] {
+        let applied = event(ws, "host_control_applied").await;
+        assert_eq!(applied["command"], lock);
+        assert_eq!(applied["by_peer_id"], *id);
+    }
+    let preview = s.get(&format!("{path}/preview")).await;
+    assert_eq!(preview["host_display_name"], "Successor");
+    assert_eq!(preview["locked"], true);
+    assert!(preview.get("host_passcode").is_none());
+    s.control(&path, &host, allow_unmute(id, false), 403).await;
+    send(
+        &mut guest,
+        json!({"type":"host_control","command":allow_unmute(observer_id,false)}),
+    )
+    .await;
+    assert_mic(&mut observer, observer_id, true, true).await;
+    // Only the new host can target a co-host.
+    send(
+        &mut guest,
+        json!({"type":"host_control","command":allow_unmute(&old_id,false)}),
+    )
+    .await;
+    assert_mic(&mut owner, observer_id, true, true).await;
+    assert_mic(&mut owner, &old_id, true, true).await;
+}
+
+#[tokio::test]
+async fn admission_uses_the_mute_policy_at_the_time_of_admission() {
+    let s = TestServer::new().await;
+    let (path, _, host) = s.room().await;
+    s.control(
+        &path,
+        &host,
+        json!({"action":"set_waiting_room","enabled":true}),
+        200,
+    )
+    .await;
+    let queued = s
+        .post(
+            &format!("{path}/join-guest"),
+            json!({"display_name":"Visitor","passcode":"003210"}),
+        )
+        .await;
+    let mut lobby = s.ws(&queued["wait_ticket"], true).await;
+    s.control(
+        &path,
+        &host,
+        json!({"action":"mute_all","allow_self_unmute":false}),
+        200,
+    )
+    .await;
+    s.control(&path, &host, json!({"action":"admit_all_waiting"}), 200)
+        .await;
+    let decision = event(&mut lobby, "waiting_room_decision").await;
+    let mut ws = s.ws(&decision["session_ticket"], false).await;
+    let welcome = event(&mut ws, "welcome").await;
+    assert_eq!(welcome["participants"][0]["unmute_blocked"], true);
+    s.control(
+        &path,
+        &host,
+        json!({"action":"mute_all","allow_self_unmute":true}),
+        200,
+    )
+    .await;
+    assert_mic(&mut ws, &welcome["self_peer_id"], true, false).await;
 }

@@ -189,14 +189,17 @@ impl Room {
 }
 
 impl Hub {
-    fn message(&mut self, code: &str, ticket: &str, msg: Client) -> Result<()> {
-        if let Client::HostControl { command } = msg {
-            self.control(code, ticket, command)
-        } else {
-            self.rooms
+    fn message(&mut self, cfg: &Config, code: &str, ticket: &str, msg: Client) -> Result<()> {
+        match msg {
+            Client::HostControl { command } => self.control(code, ticket, command),
+            Client::ClaimHost { host_passcode } => {
+                self.claim_host(cfg, code, ticket, &host_passcode)
+            }
+            msg => self
+                .rooms
                 .get_mut(code)
                 .ok_or(ApiError::MISSING)?
-                .signal(ticket, msg)
+                .signal(ticket, msg),
         }
     }
 }
@@ -298,7 +301,7 @@ async fn active(
                         }
                         Ok(msg) => {
                             let (code, ticket) = (code.to_owned(), ticket.to_owned());
-                            app.run(move |hub, _| hub.message(&code, &ticket, msg)).await
+                            app.run(move |hub, cfg| hub.message(cfg, &code, &ticket, msg)).await
                         }
                     };
                     if let Err(e) = result {

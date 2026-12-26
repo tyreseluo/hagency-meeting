@@ -62,7 +62,7 @@ impl Hub {
                         return false;
                     }
                     peer.summary.audio_muted = true;
-                    peer.can_unmute = allow_self_unmute;
+                    peer.set_unmute_allowed(allow_self_unmute);
                     true
                 });
             }
@@ -71,6 +71,7 @@ impl Hub {
             Command::RejectWaiting { wait_id } => room.decide(Some(&wait_id), false)?,
             Command::MutePeer { ref peer_id }
             | Command::RequestUnmute { ref peer_id }
+            | Command::SetPeerUnmuteAllowed { ref peer_id, .. }
             | Command::KickPeer { ref peer_id, .. }
             | Command::SetCoHost { ref peer_id, .. } => {
                 let (target, p) = room
@@ -84,24 +85,26 @@ impl Hub {
                 {
                     return Err(ApiError::forbidden("protected_peer"));
                 }
+                let mut role_event = None;
                 match cmd {
-                    Command::MutePeer { .. } => {
-                        p.summary.audio_muted = true;
-                        let event = p.update();
-                        room.broadcast(event);
-                    }
+                    Command::MutePeer { .. } => p.summary.audio_muted = true,
                     // Permission to unmute never turns on a participant's microphone.
-                    Command::RequestUnmute { .. } => p.can_unmute = true,
+                    Command::RequestUnmute { .. } => p.set_unmute_allowed(true),
+                    Command::SetPeerUnmuteAllowed {
+                        allow_self_unmute, ..
+                    } => {
+                        p.set_unmute_allowed(allow_self_unmute);
+                    }
                     Command::SetCoHost { is_cohost, .. } => {
                         if !host || p.summary.user_id.is_none() {
                             return Err(ApiError::forbidden("host_and_member_required"));
                         }
-                        p.summary.role = if is_cohost {
+                        let role = if is_cohost {
                             Role::CoHost
                         } else {
                             Role::Member
                         };
-                        p.can_unmute = is_cohost || room.allow_self_unmute;
+                        role_event = Some(p.set_role(role, room.allow_self_unmute));
                     }
                     Command::KickPeer { ban_rejoin, .. } => {
                         let key = target.clone();
@@ -134,6 +137,11 @@ impl Hub {
                     }
                     _ => unreachable!(),
                 }
+                let update = p.update();
+                if let Some(event) = role_event {
+                    room.broadcast(event);
+                }
+                room.broadcast(update);
             }
         }
         room.broadcast(applied);
@@ -172,7 +180,7 @@ impl Room {
                     crate::auth::random_id()
                 );
                 p.created = w.created;
-                p.can_unmute = self.allow_self_unmute;
+                p.set_unmute_allowed(self.allow_self_unmute);
                 self.sessions.insert(t.clone(), p);
                 t
             });

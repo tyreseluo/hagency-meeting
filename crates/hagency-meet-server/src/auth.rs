@@ -150,15 +150,24 @@ const WINDOW: Duration = Duration::from_secs(600);
 const LIMIT: u8 = 5;
 const LOCKED: ApiError = ApiError(StatusCode::TOO_MANY_REQUESTS, "passcode_rate_limited");
 
+// A correct guest PIN must never reset the host credential lockout.
+#[derive(Clone, Hash, PartialEq, Eq)]
+pub(crate) enum AttemptKey {
+    Join(IpAddr, String),
+    HostClaim {
+        identity: String,
+        meeting_id: String,
+    },
+}
+
 #[derive(Default)]
-pub(crate) struct Attempts(HashMap<(IpAddr, String), (u8, Instant)>);
+pub(crate) struct Attempts(HashMap<AttemptKey, (u8, Instant)>);
 
 impl Attempts {
     pub(crate) fn prune(&mut self) {
         self.0.retain(|_, (_, last)| last.elapsed() < WINDOW);
     }
-    pub(crate) fn check(&mut self, ip: IpAddr, code: &str, correct: bool) -> Result<()> {
-        let key = (ip, code.to_owned());
+    pub(crate) fn check(&mut self, key: AttemptKey, correct: bool) -> Result<()> {
         let (left, last) = self.0.entry(key.clone()).or_insert((LIMIT, Instant::now()));
         if last.elapsed() >= WINDOW {
             *left = LIMIT;
@@ -220,26 +229,26 @@ mod tests {
     #[test]
     fn valid_attempt_resets_failures_and_lock_expires_after_ten_minutes() {
         let mut a = Attempts::default();
-        let ip = IpAddr::from([127, 0, 0, 1]);
+        let key = AttemptKey::Join(IpAddr::from([127, 0, 0, 1]), "a".into());
         for _ in 0..4 {
             assert_eq!(
-                a.check(ip, "a", false).unwrap_err().0,
+                a.check(key.clone(), false).unwrap_err().0,
                 StatusCode::FORBIDDEN
             )
         }
-        a.check(ip, "a", true).unwrap();
+        a.check(key.clone(), true).unwrap();
         for _ in 0..4 {
             assert_eq!(
-                a.check(ip, "a", false).unwrap_err().0,
+                a.check(key.clone(), false).unwrap_err().0,
                 StatusCode::FORBIDDEN
             )
         }
         assert_eq!(
-            a.check(ip, "a", false).unwrap_err().0,
+            a.check(key.clone(), false).unwrap_err().0,
             StatusCode::TOO_MANY_REQUESTS
         );
-        let entry = a.0.get_mut(&(ip, "a".into())).unwrap();
+        let entry = a.0.get_mut(&key).unwrap();
         entry.1 -= WINDOW;
-        a.check(ip, "a", true).unwrap();
+        a.check(key, true).unwrap();
     }
 }
