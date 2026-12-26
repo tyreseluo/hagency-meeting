@@ -53,7 +53,13 @@ mod tests {
             "meeting_ended",
             "RTCPeerConnection",
             "getDisplayMedia",
-            "captureStream(15)",
+            "captureStream",
+            "getStats",
+            "netPill",
+            "netPop",
+            "jitterBufferTarget",
+            "playoutDelayHint",
+            "maintain-resolution",
             "640,10",
             "simcam",
             "-screen",
@@ -81,6 +87,7 @@ mod tests {
         ] {
             assert!(APP_JS.contains(marker), "missing {marker}");
         }
+        assert!(include_str!("app.js").contains("captureStream(15)"));
         assert!(!APP_JS.contains("pwd_token"));
         for marker in [
             "/assets/styles.css",

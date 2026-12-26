@@ -1,6 +1,7 @@
 (() => {
 'use strict';
 
+const {document,navigator,Math,Date,clearTimeout,setTimeout,clearInterval,setInterval}=window;
 const $ = id => document.getElementById(id);
 const query = selector => document.querySelector(selector);
 function el(tag, text, cls) {
@@ -21,19 +22,19 @@ const nickname=$('name'),
   codeInput=$('code'),
   recordButton=$('record');
 const paths = {
-  video:'M15 10l6-4v12l-6-4z M4 5h9q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V7q0-2 2-2z',
+  video:'M15 10l6-4v12l-6-4zM2 5h13v14H2z',
   mic:'M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0z M5 10v2a7 7 0 0 0 14 0v-2 M12 19v3',
-  flip:'M4 6h3l2-3h6l2 3h3q2 0 2 2v11q0 2-2 2H4q-2 0-2-2V8q0-2 2-2z M8 12a4 4 0 1 1 1 4M8 9v3h3',
+  flip:'M2 6h5l2-3h6l2 3h5v15H2z M8 12a4 4 0 1 1 1 4M8 9v3h3',
   share:'M8 17H2V3h20v14h-6 M12 21V9m-4 4 4-4 4 4',
-  people:'M13 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0 M2 21v-2a4 4 0 0 1 4-4h6a4 4 0 0 1 4 4v2 M17 4q6 4 0 8m2 4q3 1 3 5',
+  people:'M5 8a4 4 0 1 0 8 0 4 4 0 1 0-8 0 M2 21c0-9 14-9 14 0M17 4q6 4 0 8m2 4q3 1 3 5',
   chat:'M6 19l-3 3V3h18v16zM8 9h8M8 13h5',
-  hand:'M6 13V6a2 2 0 0 1 4 0v5-7a2 2 0 0 1 4 0v7-5a2 2 0 0 1 4 0v6-3a2 2 0 0 1 4 0v6c0 8-11 10-15 4l-5-7q-1-4 3-1z',
+  hand:'M6 13V6q2-4 4 0v5-7q2-4 4 0v7-5q2-4 4 0v6-3q2-4 4 0v6c0 8-11 10-15 4l-5-7q-1-4 3-1z',
   copy:'M9 9h13v13H9zM5 15H2V2h13v3',
   external:'M15 3h6v6M21 3 10 14M10 4H3v17h17v-7',
   shield:'M12 2q4 3 8 3v7q0 6-8 10-8-4-8-10V5q4 0 8-3z M9 12l2 2 4-5',
   leave:'M2 2l20 20M3 3q-2 1-1 4a21 21 0 0 0 15 15q3 1 4-1M8 8l-1 2q2 5 7 7l2-1M16 14l6 1v3M6 2h3l1 4',
   micOff:'M9 5a3 3 0 0 1 6 0v5M9 9v3a3 3 0 0 0 5 2M5 10v2a7 7 0 0 0 12 5M19 13v-3M12 19v3M2 2l20 20',
-  videoOff:'M10 5h3q2 0 2 2v3l6-4v12l-3-2M15 15v2q0 2-2 2H4q-2 0-2-2V7q0-2 2-2h1M2 2l20 20',
+  videoOff:'M10 5h5v5l6-4v12l-3-2M15 15v4H2V5h3M2 2l20 20',
   grid:'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
   speaker:'M2 4h14v16H2zM20 5h2M20 12h2M20 19h2',
   send:'M3 3l19 9-19 9 3-9zM6 12h16',
@@ -66,16 +67,11 @@ function translate() {
     if (n.dataset.icon) icon(n,n.dataset.icon,n.dataset.t);
     else n.textContent = t(n.dataset.t);
   }
-  hostPin.placeholder=t('Host PIN|主持人密码');
-  hostPin.setAttribute('aria-label',hostPin.placeholder);
-  searchBox.placeholder=t('Search members...|搜索参会成员...');
-  searchBox.setAttribute('aria-label',searchBox.placeholder);
+  for (const [field,label] of [[hostPin,'Host PIN|主持人密码'],[searchBox,'Search members...|搜索参会成员...'],[composer,'Message everyone|发送给所有人']])
+    field.setAttribute('aria-label',field.placeholder=t(label));
   historyBox.dataset.empty=t('No messages yet|暂无聊天消息，发送消息与参会者交流');
-  composer.placeholder = t('Message everyone|发送给所有人');
-  composer.setAttribute('aria-label',composer.placeholder);
   for (const k of kinds) {
     $(k).setAttribute('aria-label',t(labels[k]));
-    if (!$(k).length) $(k).add(new Option(t(labels[k]),''));
   }
   if (page === 'lobby') { showInfo(); devices(); }
   if (page === 'entry') formatCode();
@@ -173,6 +169,7 @@ function showInfo() {
   $('error').textContent = t(blocked || error || previewError);
   $('refresh').hidden = !offline;
   $('refresh').disabled = checking || joining;
+  $('enter').classList.toggle('busy',joining);
   $('enter').disabled = !!blocked || joining;
   $('enter').textContent = t(joining?'Joining…|正在加入…':'Join Meeting|加入会议');
 }
@@ -304,7 +301,6 @@ function resume() {
 function measure(track) {
   if (!track || meters.has(track)) return;
   resume();
-  if (!ctx) return;
   try {
     const input = ctx.createMediaStreamSource(new MediaStream([track]));
     const analyser = ctx.createAnalyser();
@@ -377,7 +373,7 @@ function demoCamera(g,t) {
   g.fillStyle='#102c48';
   g.fillRect(0,0,320,180);
   for (let i=0;i<4;i++) {
-    g.fillStyle=['#655fff88','#148eba88','#12cbb888','#0f766e88'][i];
+    g.fillStyle='#14b8a64d';
     g.beginPath();
     g.moveTo(0,180);
     for (let x=0;x<=320;x+=2)
@@ -637,7 +633,7 @@ function presentation(g,t) {
   g.fillRect(0,0,640,360);
   title(g,'Hagency Meeting · Pure-Rust SFU',30,48,23);
   const live=Math.floor(t/6)%2;
-  const data=live?[['Participants',peers.size],['Cameras',[...peers.values()].filter(p=>!p.video_muted).length],['Time',clockNode.textContent]]:
+  const data=live?[['Guests',peers.size],['Tiles',tiles.size],['Time',clockNode.textContent]]:
     [['Publish','WebRTC'],['Relay','Rust SFU'],['Receive','Clients']];
   data.forEach(([label,value],i)=>{
     const x=30+i*202;
@@ -679,9 +675,11 @@ async function capture(approved=false) {
   sharing=true;
   const demo=params.get('simscreen')==='1' || !md?.getDisplayMedia;
   try {
+    const limit=ideal=>({ideal,max:ideal});
     const track=demo ? animation(640,10,presentation) :
-      (await md.getDisplayMedia({video:{frameRate:15},audio:false})).getVideoTracks()[0];
+      (await md.getDisplayMedia({video:{frameRate:limit(30),width:limit(1920),height:limit(1080)},audio:false})).getVideoTracks()[0];
     if (serial!==seq.screen) return track.stop();
+    try { track.contentHint='detail'; } catch {}
     setTrack('screen',track);
     $('demoLabel').hidden=!demo;
   } catch (e) {
@@ -734,6 +732,8 @@ function connect(result) {
     $('subject').textContent = result.meeting_title || meeting?.title || format(code);
   }
   else {
+    connecting.hidden=false;
+    quality();
     syncClock(result.meeting || meeting || {});
     show('stage');
     controls();
@@ -953,6 +953,8 @@ function finish(pair) {
   notice(pair);
   disposeSocket();
   self = null;
+  clearInterval(sampler);
+  pop.hidden=true;
   pc?.close();
   pc = null;
   signal = publish = null;
@@ -998,7 +1000,8 @@ let publish, signal;
 function startRTC(iceServers) {
   let rtc;
   try { rtc = pc = new RTCPeerConnection({iceServers}); }
-  catch { return toast(unavailableRTC); }
+  catch { connecting.hidden=true; return toast(unavailableRTC); }
+  monitor(rtc);
   const pending = [];
   const display = new MediaStream();
   let chain = Promise.resolve();
@@ -1030,13 +1033,33 @@ function startRTC(iceServers) {
     });
   };
   rtc.onconnectionstatechange = () => {
-    if (rtc===pc && rtc.connectionState==='failed') {
+    if (rtc!==pc) return;
+    connecting.hidden=rtc.connectionState==='connected';
+    if (rtc.connectionState==='failed') {
       toast(unavailableRTC);
       rtc.restartIce?.();
     }
   };
   let slides, described=false;
-  rtc.ontrack = e => { if (rtc===pc) receive(e,slides); };
+  rtc.ontrack = e => {
+    if (rtc!==pc) return;
+    if (e.track.kind==='video')
+      for (const key of ['jitterBufferTarget','playoutDelayHint'])
+        try { if (key in e.receiver) e.receiver[key]=0; } catch {}
+    receive(e,slides);
+  };
+  async function tune(k) {
+    try {
+      const sender=slots[k].sender, params=sender.getParameters();
+      const share=k==='screen';
+      for (const enc of params.encodings) {
+        enc.maxFramerate=30;
+        enc.maxBitrate=share?3000000:1500000;
+      }
+      if (share) params.degradationPreference='maintain-resolution';
+      await sender.setParameters(params);
+    } catch {} // Optional encoder preferences must never interrupt publishing.
+  }
   async function negotiate() {
     if (rtc.signalingState!=='stable') return;
     await rtc.setLocalDescription(await rtc.createOffer());
@@ -1055,6 +1078,7 @@ function startRTC(iceServers) {
         }
       }
       await slot.sender.replaceTrack(track);
+      if (track && k!=='audio') await tune(k);
       if (screen && track && !described) await negotiate();
     } catch (e) {
       if (rtc===pc && track && track===local[k]) stop(k);
@@ -1088,6 +1112,8 @@ function startRTC(iceServers) {
       await rtc.setLocalDescription(await rtc.createAnswer());
       describe();
     }
+    await tune('video');
+    await tune('screen');
     while (pending.length) await rtc.addIceCandidate(pending.shift());
     if (local.screen && !described) await negotiate();
   });
@@ -1146,6 +1172,80 @@ function forget(track) {
     unmeasure(track);
   }
   remote.delete(track);
+}
+
+const pill=$('netPill'), pop=$('netPop'), connecting=$('connecting');
+let sampler;
+pill.onclick=()=>pop.hidden=!pop.hidden;
+pill.onblur=()=>pop.hidden=true;
+function quality([rtt,jitter,up,down,tx,rx]=[],video='',protocol='') {
+  const loss=Math.max(up,down);
+  const grade=rtt==null?0:rtt<=80&&jitter<=15&&loss<=1?4:
+    rtt<=150&&jitter<=30&&loss<=3?3:rtt<=300&&jitter<=60&&loss<=8?2:1;
+  const label=t(['Measuring…|测量中…','Poor|较差','Fair|一般','Good|良好','Excellent|极佳'][grade]);
+  const ms=n=>Math.round(n)+' ms';
+  pill.title=t('Network|网络')+' · '+label;
+  pill.textContent='';
+  for (let i=1;i<=4;i++) {
+    const bar=el('i');
+    bar.style.height=i*4+'px';
+    bar.style.background=i>grade?'#526175':grade>2?'#10b981':grade===2?'orange':'#f87171';
+    pill.append(bar);
+  }
+  pill.append(grade?ms(rtt):'—');
+  const pair=(a,b,unit)=>'  ↑ '+a.toFixed(1)+unit+' / ↓ '+b.toFixed(1)+unit;
+  pop.textContent=pill.title;
+  if (grade) pop.append('\n'+t('RTT |延迟 ')+ms(rtt)+' · '+t('Jitter |抖动 ')+ms(jitter)+
+    '\n'+t('Loss|丢包')+pair(up,down,'%')+'\n'+t('Bitrate|码率')+pair(tx,rx,' Mbps')+
+    '\n'+video+' · '+protocol);
+}
+function monitor(rtc) {
+  let last,avg,busy;
+  const timer=sampler=setInterval(async()=>{
+    if (rtc.connectionState==='closed') return clearInterval(timer);
+    if (busy || rtc!==pc) return;
+    busy=true;
+    try {
+      const stats=await rtc.getStats();
+      if (pc!==rtc) return;
+      let pair,fallback,jitter=0,tx=0,rx=0,sent=0,received=0,lost=0,remoteLost=0,video;
+      for (const r of stats.values()) {
+        const old=last?.get(r.id);
+        const delta=k=>Math.max(0,r[k]-old?.[k]||0);
+        const elapsed=r.timestamp-old?.timestamp;
+        const rate=k=>elapsed>0?delta(k)*.008/elapsed:0;
+        switch (r.type) {
+          case 'transport': pair ||= stats.get(r.selectedCandidatePairId); break;
+          case 'candidate-pair': if (r.nominated && r.state==='succeeded') fallback=r; break;
+          case 'outbound-rtp':
+            tx+=rate('bytesSent');
+            sent+=delta('packetsSent');
+            break;
+          case 'remote-inbound-rtp':
+            remoteLost+=delta('packetsLost');
+            break;
+          case 'inbound-rtp':
+            rx+=rate('bytesReceived');
+            received+=delta('packetsReceived');
+            lost+=delta('packetsLost');
+            jitter=Math.max(jitter,r.jitter||0);
+        }
+        if ((r.type==='inbound-rtp'||r.type==='outbound-rtp') && r.frameWidth>(video?.frameWidth||0)) video=r;
+      }
+      const baseline=!last;
+      last=stats;
+      pair ||= fallback;
+      const candidate=stats.get(pair?.localCandidateId);
+      const rtt=pair?.currentRoundTripTime;
+      if (rtt==null) return quality();
+      avg=[rtt*1000,jitter*1000,Math.min(100,100*remoteLost/(sent||1)),100*lost/(received+lost||1),tx,rx]
+        .map((v,i)=>avg?.[i]!=null?avg[i]*.7+v*.3:v);
+      quality(avg,video?video.frameWidth+'×'+video.frameHeight+' @ '+Math.round(video.framesPerSecond||0)+'fps':'—',
+        candidate?.protocol?candidate.protocol.toUpperCase()+' '+candidate.candidateType:'—');
+      // The first report has no packet or byte deltas to smooth.
+      if (baseline) avg.length=2;
+    } catch {} finally { busy=false; }
+  },1000);
 }
 
 let speaker, lastChange=0;
