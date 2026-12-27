@@ -128,7 +128,7 @@ function remember() {
   if (!sessionTicket) return;
   try {
     sessionStorage.setItem(key,JSON.stringify({t:sessionTicket,n:nickname.value.trim(),
-      m:!!local.audio?.enabled,v:!!local.video,a:agents}));
+      m:micEnabled(),v:!!local.video,a:agents}));
   } catch {}
 }
 function clearSession() {
@@ -313,6 +313,7 @@ const kinds = ['audio','video'];
 const labels = {audio:'Microphone|麦克风',video:'Camera|摄像头'};
 const md = navigator.mediaDevices;
 const local = {}, seq = {audio:0,video:0,screen:0}, failed = {};
+const micEnabled=()=>!!local.audio?.enabled;
 const unavailable = 'Media needs HTTPS|采集需 HTTPS';
 const unavailableRTC = 'Media unavailable|音视频不可用';
 const screenDenied = 'Sharing disabled|禁止共享';
@@ -717,7 +718,7 @@ function send(type, fields={}) {
   return true;
 }
 function updateMedia() {
-  const media = {audio_muted:!local.audio?.enabled,video_muted:!local.video,screen_sharing:!!local.screen};
+  const media = {audio_muted:!micEnabled(),video_muted:!local.video,screen_sharing:!!local.screen};
   if (me()) Object.assign(me(),media,{hand_raised:raised});
   remember();
   if (self) send('update_media_state',media);
@@ -899,7 +900,7 @@ function connect(result) {
   };
 }
 const whisper=$('whisper'), panel=$('agents'), privateBar=$('private'), input=$('instruction'), reply=$('reply');
-let privateMode=false, speech, tail;
+let privateMode=false, resumePublicMic=false, speech, tail;
 const supplied=window.HAGENCY_PERSONAL_AGENTS;
 const availableAgents=new Map();
 for (const entry of Array.isArray(supplied)?supplied:[]) {
@@ -927,7 +928,12 @@ function syncAgents(selected,fromHost) {
   }
   me().personal_agents=agents;
   me().personal_agent_count=agents.length;
-  if (privateMode && !agents.length) endWhisper(true);
+  // The user may still be dictating. Losing the last recipient must never open
+  // the room mic, even during the normal stop delay.
+  if (privateMode && !agents.length) {
+    endWhisper(false);
+    stop('audio');
+  }
   if (!fromHost) send('update_personal_agents',{agents});
   remember();
 }
@@ -948,24 +954,24 @@ privateBar.onsubmit=e=>{e.preventDefault();instruct(input.value.trim())};
 function stopSpeech() {
   clearTimeout(tail);
   speech?.abort();
-  speech=null;
+  speech=tail=null;
 }
 function endWhisper(restore) {
   stopSpeech();
-  privateMode=false;
+  privateMode=resumePublicMic=false;
   input.value=reply.textContent='';
   privateBar.hidden=true;
   $('list').prepend(panel);
-  if (restore) {
-    if (local.audio) local.audio.enabled=true;
-    updateMedia();
-  }
+  if (restore && local.audio) local.audio.enabled=true;
 }
 whisper.onclick=()=>{
-  if (!self || !availableAgents.size) return;
+  if (!self || !availableAgents.size || tail) return;
   if (privateMode) {
     stopSpeech();
-    tail=setTimeout(endWhisper,150,true);
+    tail=setTimeout(()=>{
+      endWhisper(resumePublicMic);
+      updateMedia();
+    },150);
     return;
   }
   if (!agents.length) {
@@ -975,8 +981,9 @@ whisper.onclick=()=>{
   }
   // Silence the published sender before initiating speech recognition.
   privateMode=true;
-  if (local.audio) local.audio.enabled=false;
-  else ++seq.audio;
+  resumePublicMic=micEnabled();
+  ++seq.audio;
+  if (resumePublicMic) local.audio.enabled=false;
   updateMedia();
   privateBar.hidden=false;
   panel.open=false;
@@ -1703,7 +1710,7 @@ function controls() {
   flipButtons();
   whisper.disabled=!self;
   $('mic').disabled=privateMode;
-  icon($('mic'),'mic',local.audio?.enabled?'Mute|静音':'Unmute|解除静音',!local.audio?.enabled);
+  icon($('mic'),'mic',micEnabled()?'Mute|静音':'Unmute|解除静音',!micEnabled());
   icon($('cam'),'video',local.video?'Stop video|停止视频':'Start video|开启视频',!local.video);
   icon($('share'),'share',local.screen?'Stop share|停止共享':'Share|共享屏幕');
   icon($('hand'),'hand',raised?'Lower|手放下':'Raise|举手');

@@ -211,6 +211,15 @@ async function refreshChecks() {
       if ((track.kind||track)==='audio') window.sender=slot.sender;
       return slot;
     };
+    const schedule=window.setTimeout;
+    window.stopTimers=0;
+    window.setTimeout=(fn,ms,...args)=>{
+      if (ms===150) window.stopTimers++;
+      return schedule(fn,ms,...args);
+    };
+    window.closedAndMuted=()=>!window.speech && !sender.track?.enabled &&
+      document.querySelector('#private').hidden && !document.querySelector('#mic').disabled &&
+      document.querySelector('#whisper').getAttribute('aria-pressed')==='false';
     window.HAGENCY_PERSONAL_AGENTS=['Claude',' WorkBuddy ',null,'',42,'Claude'];
     window.SpeechRecognition=class {
       start(){window.speech=this}
@@ -326,40 +335,75 @@ async function refreshChecks() {
   assert.deepEqual(await page.evaluate(()=>inbox),[bots,'private voice']);
   assert(!events.some(m=>m.type==='chat_message'||JSON.stringify(m).includes('private')));
   assert.equal(events.filter(m=>m.type==='update_media_state').at(-1).audio_muted,true);
-  const delayed=await page.evaluate(async()=>{
+  const [delayed,timers]=await page.evaluate(async()=>{
     const start=performance.now();
+    window.stopTimers=0;
     document.querySelector('#whisper').click();
+    document.querySelector('#whisper').click();
+    const stops=window.stopTimers;
     while(!sender.track.enabled && performance.now()-start<1500) await new Promise(requestAnimationFrame);
-    return performance.now()-start;
+    return [performance.now()-start,stops];
   });
+  assert.equal(timers,1);
   assert(delayed>=149&&delayed<1500);
+  assert.equal((await stored()).m,true);
 
-  // The last local uncheck must release the mic in the same event, even
-  // during the normal 150 ms stop delay.
+  // A disabled but still attached track must not be re-enabled by a normal stop.
+  // Inspect every routed media update, not only the final mute state.
+  function assertMutedSince(start,scenario) {
+    const updates=events.slice(start).filter(m=>m.type==='update_media_state');
+    assert(updates.length>0 && updates.every(m=>m.audio_muted===true),scenario);
+  }
+  await page.evaluate(()=>{ sender.track.enabled=false; });
+  const beforeMuted=events.length;
   await page.click('#whisper');
-  assert(await page.evaluate(()=>{
-    const [first,last]=document.querySelectorAll('#agents input');
-    first.click();
-    if (!window.speech || sender.track.enabled) return false;
-    document.querySelector('#whisper').click();
-    last.click();
-    return !window.speech && sender.track.enabled && document.querySelector('#private').hidden;
-  }));
-  await page.waitForFunction(()=>!document.querySelector('#mic').disabled);
-  assert.deepEqual((await stored()).a,[]);
-  const restoreAgents=async()=>{
+  await page.waitForSelector('#private');
+  await page.click('#whisper');
+  await page.waitForSelector('#private',{state:'hidden'});
+  assert(await page.evaluate(()=>closedAndMuted() && sender.track.enabled===false));
+  assertMutedSince(beforeMuted,'disabled public track');
+  assert.equal((await stored()).m,false);
+  await page.click('#mic');
+  await page.waitForFunction(()=>sender.track===null);
+
+  // Exercise both removal sources, with and without an outstanding stop timer.
+  // Start each case with a live public track to prove the forced stop overrides it.
+  for (const fromHost of [false,true]) for (const duringTail of [false,true]) {
+    const scenario=(fromHost?'host':'local')+(duringTail?' during tail':' during speech');
+    await page.click('#mic');
+    await page.waitForFunction(()=>sender.track?.enabled);
+    await page.click('#whisper');
+    assert(await page.evaluate(()=>!!window.speech && !sender.track.enabled),scenario);
+    const beforeRemoval=events.length;
+    const priorUpdates=events.filter(m=>m.type==='update_personal_agents').length;
+    assert(await page.evaluate(({fromHost,duringTail})=>{
+      const [first,last]=document.querySelectorAll('#agents input');
+      if (!fromHost) first.click();
+      if (!window.speech || sender.track.enabled) return false;
+      if (duringTail) document.querySelector('#whisper').click();
+      if (fromHost) return !sender.track.enabled;
+      last.click();
+      return closedAndMuted();
+    },{fromHost,duringTail}),scenario);
+    if (fromHost) {
+      event({type:'peer_agents_updated',peer_id:'self',personal_agent_count:0,personal_agents:[]});
+      await page.waitForFunction(()=>document.querySelector('#private').hidden);
+    }
+    assert(await page.evaluate(()=>closedAndMuted()),scenario);
+    assert.equal((await stored()).m,false);
+    assertMutedSince(beforeRemoval,scenario);
+    await page.waitForTimeout(200);
+    assert(await page.evaluate(()=>closedAndMuted() && sender.track===null),scenario);
+    assertMutedSince(beforeRemoval,scenario);
+    assert.deepEqual((await stored()).a,[]);
+    assert.equal((await stored()).m,false);
+    if (fromHost) assert.equal(events.filter(m=>m.type==='update_personal_agents').length,priorUpdates);
     event({type:'peer_agents_updated',peer_id:'self',personal_agent_count:2,personal_agents:bots});
     await page.waitForFunction(()=>document.querySelectorAll('#agents input:checked').length===2);
-  };
-  await restoreAgents();
-  await page.click('#whisper');
-  assert(await page.evaluate(()=>!!window.speech && !sender.track.enabled));
-  const priorUpdates=events.filter(m=>m.type==='update_personal_agents').length;
-  event({type:'peer_agents_updated',peer_id:'self',personal_agent_count:0,personal_agents:[]});
-  await page.waitForFunction(()=>!window.speech && sender.track.enabled && document.querySelector('#private').hidden);
-  assert.deepEqual((await stored()).a,[]);
-  assert.equal(events.filter(m=>m.type==='update_personal_agents').length,priorUpdates);
-  await restoreAgents();
+    assert(await page.evaluate(()=>closedAndMuted()),scenario);
+  }
+  await page.click('#mic');
+  await page.waitForFunction(()=>sender.track?.enabled);
   await page.click('#whisper');
   event({type:'host_control_applied',command:{action:'mute_peer',peer_id:'self'}});
   await page.waitForFunction(()=>sender.track===null);
