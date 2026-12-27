@@ -743,6 +743,7 @@ async fn network_quality_is_latest_only_and_resets_after_disconnect() {
     let monitor = async {
         let (session, mut ws, offer) = admitted_session().await;
         assert_eq!(session.network_quality(), NetworkQualitySnapshot::default());
+        assert_eq!(session.estimated_uplink_bps(), None);
         let mut transport = Transport::bind("127.0.0.1".parse().unwrap()).await.unwrap();
         let mut peer = Engine::new(transport.addr, Arc::new(MediaBridge::default()), None).unwrap();
         send_event(
@@ -783,6 +784,7 @@ async fn network_quality_is_latest_only_and_resets_after_disconnect() {
         .await;
         session.closed().await;
         assert_eq!(session.network_quality(), NetworkQualitySnapshot::default());
+        assert_eq!(session.estimated_uplink_bps(), None);
     };
     timeout(Duration::from_secs(6), monitor).await.unwrap();
 }

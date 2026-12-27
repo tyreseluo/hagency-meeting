@@ -1,5 +1,9 @@
 //! The only owner of str0m and codec state is the RTC thread.
-use super::{quality::Quality, transport::Transport, NetworkQualitySnapshot, Result};
+use super::{
+    quality::{Quality, QualityReport},
+    transport::Transport,
+    Result,
+};
 use crate::{
     audio::*,
     flux_media::{FluxPlayout, G722Pcm},
@@ -198,7 +202,7 @@ pub(super) struct Engine {
     video_deadline: Option<Instant>,
     first_track: usize,
     quality: Quality,
-    pub snapshot: Arc<ArcSwap<NetworkQualitySnapshot>>,
+    pub snapshot: Arc<ArcSwap<QualityReport>>,
     pub enabled: [bool; 3],
 }
 
@@ -211,7 +215,7 @@ impl Engine {
         let mut config = Rtc::builder()
             .set_crypto_provider(crypto_provider())
             .set_rtp_mode(true)
-            .enable_bwe(Some(str0m::bwe::Bitrate::kbps(6000)))
+            .enable_bwe(Some(str0m::bwe::Bitrate::kbps(8000)))
             .set_stats_interval(Some(Duration::from_secs(1)))
             .clear_codecs()
             .enable_opus(opus.is_some(), false)
@@ -220,7 +224,7 @@ impl Engine {
             .enable_pcma(true, false);
         config
             .codec_config()
-            .add_h264(108.into(), Some(109.into()), true, 0x42e02a);
+            .add_h264(108.into(), Some(109.into()), true, 0x42e033);
         let mut rtc = config.build(Instant::now());
         rtc.add_local_candidate(Candidate::host(addr, "udp")?);
         let tcp = Candidate::builder()
@@ -248,7 +252,7 @@ impl Engine {
             video_deadline: None,
             first_track: 0,
             quality: Quality::default(),
-            snapshot: Arc::new(ArcSwap::from_pointee(NetworkQualitySnapshot::default())),
+            snapshot: Arc::new(ArcSwap::from_pointee(QualityReport::default())),
             enabled: [false; 3],
         })
     }
@@ -626,7 +630,7 @@ impl Engine {
                         self.snapshot.store(Arc::new(if self.rtc.is_connected() {
                             sample
                         } else {
-                            NetworkQualitySnapshot::default()
+                            QualityReport::default()
                         }));
                     }
                     // Direct RTP writes aren't eligible to transmit until

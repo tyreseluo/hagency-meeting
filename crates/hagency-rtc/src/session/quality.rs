@@ -24,6 +24,13 @@ pub struct NetworkQualitySnapshot {
     pub transport: String,
 }
 
+/// Publish both metrics together, without changing the public snapshot layout.
+#[derive(Default)]
+pub(super) struct QualityReport {
+    pub network: NetworkQualitySnapshot,
+    pub estimated_uplink_bps: Option<u64>,
+}
+
 #[derive(Default)]
 struct Direction {
     packets: HashMap<(Mid, Option<Rid>), u64>,
@@ -117,7 +124,7 @@ impl Quality {
             }
         }
     }
-    pub fn finish(&mut self) -> Option<NetworkQualitySnapshot> {
+    pub fn finish(&mut self) -> Option<QualityReport> {
         let s = self.peer.take()?;
         let mut out = NetworkQualitySnapshot::default();
         if let Some((then, tx, rx)) = self.previous.replace((s.timestamp, s.bytes_tx, s.bytes_rx)) {
@@ -154,7 +161,10 @@ impl Quality {
                 sample.map(|value| previous.map_or(value, |last| 0.65 * last + 0.35 * value));
         }
         out.bars = grade(self.smoothed);
-        Some(out)
+        Some(QualityReport {
+            network: out,
+            estimated_uplink_bps: s.bwe_tx.map(|rate| rate.as_u64()),
+        })
     }
 }
 
@@ -185,11 +195,25 @@ mod tests {
         }
     }
     #[test]
+    fn estimated_uplink_is_distinct_from_actual_payload_rate() {
+        let mut q = Quality::default();
+        let now = Instant::now();
+        let mut stats = peer(now);
+        stats.bwe_tx = Some(str0m::bwe::Bitrate::kbps(6500));
+        q.begin(stats);
+        let report = q.finish().unwrap();
+        assert_eq!(report.estimated_uplink_bps, Some(6_500_000));
+        assert_eq!(report.network.bitrate_up_kbps, 0);
+        q.begin(peer(now + Duration::from_secs(1)));
+        assert_eq!(q.finish().unwrap().estimated_uplink_bps, None);
+    }
+
+    #[test]
     fn network_quality_rates_stun_and_smoothing() {
         let mut q = Quality::default();
         let now = Instant::now();
         q.begin(peer(now));
-        let first = q.finish().unwrap();
+        let first = q.finish().unwrap().network;
         assert_eq!(
             (first.rtt_ms, first.bars, first.bitrate_up_kbps),
             (Some(32), 4, 0)
@@ -205,7 +229,7 @@ mod tests {
             .unwrap()
             .current_round_trip_time = Some(Duration::from_millis(310));
         q.begin(next);
-        let sample = q.finish().unwrap();
+        let sample = q.finish().unwrap().network;
         assert_eq!(
             (sample.bitrate_up_kbps, sample.bitrate_down_kbps),
             (1000, 2000)
@@ -240,7 +264,7 @@ mod tests {
             },
             Some(8000),
         );
-        let out = q.finish().unwrap();
+        let out = q.finish().unwrap().network;
         assert_eq!(out.transport, "TCP");
         assert_eq!(
             (out.rtt_ms, out.jitter_ms, out.loss_down_pct, out.bars),
@@ -284,7 +308,7 @@ mod tests {
                 },
                 Some(90000),
             );
-            let out = q.finish().unwrap();
+            let out = q.finish().unwrap().network;
             if i == 0 {
                 assert_eq!(
                     (out.jitter_ms, out.rtt_ms, out.loss_up_pct),

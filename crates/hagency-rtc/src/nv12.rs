@@ -293,6 +293,39 @@ mod tests {
     }
 
     #[test]
+    fn full_2k_capture_preserves_last_luma_and_chroma_samples() {
+        let bridge = crate::media::MediaBridge::default();
+        for height in [1440, 1600] {
+            for (width, rgb, y, uv) in [
+                (2560, [0, 1, 2], 82, [90, 240]),
+                (2816, [2, 1, 0], 41, [240, 110]),
+            ] {
+                // A padded, native RGBA source and a 110% BGRA source with a
+                // contrasting bottom edge detect both cropping and truncation.
+                let rows = height * width / 2560;
+                let stride = width * 4 + 16;
+                let mut bytes = vec![0; stride * rows];
+                for row in bytes.chunks_exact_mut(stride).rev().take(4) {
+                    for pixel in row[..4 * width].as_chunks_mut::<4>().0 {
+                        pixel.copy_from_slice(&[255, 0, 0, 255]);
+                    }
+                }
+                let frame =
+                    rgba_to_nv12_frame(&bytes, width, rows, stride, rgb, 2560, height, 123, true)
+                        .unwrap();
+                assert!(bridge.capture(frame));
+                let f = bridge.pop_frame().unwrap();
+                assert!(f.valid_nv12() && f.is_screen_share);
+                assert_eq!((f.width, f.height, f.pts_us), (2560, height as u32, 123));
+                let pixels = 2560 * height;
+                assert_eq!((f.y_plane.len(), f.uv_plane.len()), (pixels, pixels / 2));
+                assert_eq!((f.y_plane[0], f.y_plane[pixels - 1]), (16, y));
+                assert_eq!(f.uv_plane[pixels / 2 - 2..], uv);
+            }
+        }
+    }
+
+    #[test]
     fn odd_padded_bgra_crops_last_row_and_column() {
         let mut bytes = [255; 48];
         bytes[..8].copy_from_slice(&[0, 0, 0, 10, 0, 0, 255, 0]);

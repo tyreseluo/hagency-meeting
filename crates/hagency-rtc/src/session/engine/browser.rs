@@ -1,13 +1,13 @@
-//! Exercise browser-sized RTP directly, bypassing the native 1140-byte packetizer.
+//! Exercise browser-sized RTP and paced native screen frames over SRTP.
 use super::*;
 use tokio::time::{sleep_until, timeout};
 
 // Parameter set 0, picture set 0 referencing it, and slices using picture set 0.
 const SETS: &[u8] = &[
-    0x78, 0, 6, 0x67, 0x42, 0xe0, 0x2a, 0xda, 0x79, 0, 4, 0x68, 0xce, 0x3c, 0x80,
+    0x78, 0, 6, 0x67, 0x42, 0xe0, 0x33, 0xda, 0x79, 0, 4, 0x68, 0xce, 0x3c, 0x80,
 ];
 const ANNEX_SETS: &[u8] = &[
-    0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x2a, 0xda, 0x79, 0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80,
+    0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x33, 0xda, 0x79, 0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80,
 ];
 const IDR: &[u8] = &[0x65, 0x88, 0x84, 0x21];
 
@@ -47,12 +47,88 @@ fn send_idr(sender: &mut Engine, track: usize, frame: u8) {
 
 #[tokio::test]
 async fn encrypted_browser_profiles_and_bare_idrs() {
-    timeout(Duration::from_secs(5), browser_loopback())
-        .await
-        .unwrap();
+    let mut received = [0u8; 2];
+    let encrypted = browser_loopback(
+        &[109; 64],
+        |sender| {
+            for track in 1..=2 {
+                send_idr(sender, track, 0);
+                send_idr(sender, track, 1);
+            }
+        },
+        |unit| {
+            let i = unit.is_screen_share as usize;
+            let frame = received[i];
+            // An ordinary bare IDR should not be prefixed from the recovery cache.
+            let mut expected = if frame == 0 {
+                ANNEX_SETS.to_vec()
+            } else {
+                Vec::new()
+            };
+            expected.extend([0, 0, 0, 1]);
+            expected.extend_from_slice(IDR);
+            expected.extend([109 + i as u8 + frame; 2393]);
+            assert_eq!(unit.annex_b, expected);
+            received[i] += 1;
+            received == [2, 2]
+        },
+    )
+    .await;
+    assert_eq!(received, [2, 2]);
+    assert_eq!(encrypted, 10);
 }
 
-async fn browser_loopback() {
+#[tokio::test]
+async fn encrypted_2560x1440_screen_idr_survives_multi_fu_a() {
+    let au = crate::synthetic::screen_2k_idr(1440);
+    let units = crate::rtp_h264::split_annex_b(&au);
+    assert_eq!(&units[0][..4], &[0x67, 0x42, 0xe0, 0x33]);
+    assert!(units[2].len() > 65536 && is_refresh(&au));
+    let packets = crate::rtp_h264::packetize(&au).unwrap();
+    assert!(packets[1..].iter().all(|p| p[0] & 31 == 28));
+    let mut received = false;
+    let encrypted = browser_loopback(
+        &packets[1][..64],
+        |sender| {
+            sender.set_enabled([false, false, true]);
+            sender.media.take_keyframe_request(true);
+            sender.media.push_encoded(VideoAccessUnit {
+                peer_id: "alice".into(),
+                is_screen_share: true,
+                pts_us: 1_000_000,
+                annex_b: au.clone(),
+            });
+            sender.drain_video();
+        },
+        |unit| {
+            assert!(!received && unit.is_screen_share);
+            assert_eq!(unit.pts_us, 1_000_000);
+            assert_eq!(unit.annex_b.len(), au.len());
+            assert!(unit.annex_b == au);
+            received = true;
+            true
+        },
+    )
+    .await;
+    assert!(received);
+    assert_eq!(encrypted, packets.len());
+}
+
+async fn browser_loopback(
+    plaintext: &[u8],
+    publish: impl FnOnce(&mut Engine),
+    verify: impl FnMut(VideoAccessUnit) -> bool,
+) -> usize {
+    timeout(Duration::from_secs(5), exchange(plaintext, publish, verify))
+        .await
+        .unwrap()
+}
+
+async fn exchange(
+    plaintext: &[u8],
+    publish: impl FnOnce(&mut Engine),
+    mut verify: impl FnMut(VideoAccessUnit) -> bool,
+) -> usize {
     let ip = "127.0.0.1".parse().unwrap();
     let mut ta = Transport::bind(ip).await.unwrap();
     let mut tb = Transport::bind(ip).await.unwrap();
@@ -66,7 +142,7 @@ async fn browser_loopback() {
         "108 H264/90000",
         "109 rtx/90000",
         "a=fmtp:109 apt=108",
-        "profile-level-id=42e02a",
+        "profile-level-id=42e033",
         "level-asymmetry-allowed=1",
         "transport-cc",
     ] {
@@ -78,43 +154,27 @@ async fn browser_loopback() {
     a.accept(&answer).unwrap();
     let mut ba = Box::new([0; 65536]);
     let mut bb = Box::new([0; 65536]);
-    let mut published = false;
-    let mut received = [0u8; 2];
+    let mut publish = Some(publish);
     let mut encrypted = 0;
     let mut finish = Instant::now() + Duration::from_secs(6);
     loop {
         let at = a.poll(&mut ta).await.unwrap();
         let bt = b.poll(&mut tb).await.unwrap();
-        if !published && a.rtc.is_connected() && b.rtc.is_connected() {
-            published = true;
-            for track in 1..=2 {
-                ma.take_keyframe_request(track == 2);
-                send_idr(&mut a, track, 0);
-                send_idr(&mut a, track, 1);
+        if a.rtc.is_connected() && b.rtc.is_connected() {
+            if let Some(send) = publish.take() {
+                ma.take_keyframe_request(false);
+                ma.take_keyframe_request(true);
+                send(&mut a);
+                continue;
             }
-            continue;
         }
         while let Some(unit) = mb.pop_encoded() {
-            let i = unit.is_screen_share as usize;
-            let frame = received[i];
-            // Ordinary bare IDRs stay byte-for-byte bare. Only a decoder
-            // awaiting recovery may receive cached parameter sets.
-            let mut expected = if frame == 0 {
-                ANNEX_SETS.to_vec()
-            } else {
-                Vec::new()
-            };
-            expected.extend([0, 0, 0, 1]);
-            expected.extend_from_slice(IDR);
-            expected.extend([109 + i as u8 + frame; 2393]);
             assert_eq!(unit.peer_id, "alice");
-            assert_eq!(unit.annex_b, expected);
-            received[i] += 1;
-            if received == [2, 2] {
+            if verify(unit) {
                 finish = Instant::now() + Duration::from_millis(100);
             }
         }
-        if published {
+        if publish.is_none() {
             assert!(!ma.take_keyframe_request(false));
             assert!(!ma.take_keyframe_request(true));
         }
@@ -125,8 +185,8 @@ async fn browser_loopback() {
             }
             data=tb.recv(&mut bb)=>{
                 let (proto,src,dst,n)=data.unwrap();
-                if n>1200 && bb[1]&127 == 108 {
-                    assert!(!bb[..n].windows(64).any(|w| (109..=111).contains(&w[0]) && w == [w[0];64]));
+                if n>12 && bb[0]>>6 == 2 && bb[1]&127 == 108 {
+                    assert!(!bb[..n].windows(plaintext.len()).any(|w| w == plaintext));
                     encrypted+=1;
                 }
                 b.input(proto,src,dst,&bb[..n]).unwrap();
@@ -136,9 +196,8 @@ async fn browser_loopback() {
             _=sleep_until(finish.into())=>break,
         }
     }
-    assert_eq!(received, [2, 2]);
-    assert_eq!(encrypted, 8);
     assert!(b.video.values().all(|v| v.dep.deadline().is_none()));
+    encrypted
 }
 
 #[test]
@@ -168,16 +227,23 @@ fn bare_fragmented_idr_ends_recovery_without_a_second_pli() {
 
 #[test]
 fn mixed_browser_offer_negotiates_only_constrained_baseline() {
+    check_browser_offer(0x42e01f, true);
+    check_browser_offer(0x42e02a, false);
+}
+
+fn check_browser_offer(profile: u32, include_baseline: bool) {
     let mut config = Rtc::builder()
         .set_crypto_provider(crypto_provider())
         .clear_codecs()
         .enable_vp8(true);
+    if include_baseline {
+        config
+            .codec_config()
+            .add_h264(100.into(), Some(101.into()), true, 0x42001f);
+    }
     config
         .codec_config()
-        .add_h264(100.into(), Some(101.into()), true, 0x42001f);
-    config
-        .codec_config()
-        .add_h264(102.into(), Some(103.into()), true, 0x42e01f);
+        .add_h264(102.into(), Some(103.into()), true, profile);
     let mut browser = config.build(Instant::now());
     let mut change = browser.sdp_api();
     let mid = change.add_media(
@@ -190,8 +256,14 @@ fn mixed_browser_offer_negotiates_only_constrained_baseline() {
     let (offer, pending) = change.apply().unwrap();
     let sdp = offer.to_sdp_string();
     let video = sdp.lines().find(|l| l.starts_with("m=video ")).unwrap();
-    assert!(video.ends_with("96 97 100 101 102 103"), "{video}");
-    assert!(sdp.contains("profile-level-id=42001f") && sdp.contains("profile-level-id=42e01f"));
+    let pts = if include_baseline {
+        "96 97 100 101 102 103"
+    } else {
+        "96 97 102 103"
+    };
+    assert!(video.ends_with(pts), "{video}");
+    assert_eq!(sdp.contains("profile-level-id=42001f"), include_baseline);
+    assert!(sdp.contains(&format!("profile-level-id={profile:06x}")));
     let mut engine = Engine::new(
         "127.0.0.1:4000".parse().unwrap(),
         Arc::new(MediaBridge::default()),

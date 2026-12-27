@@ -18,9 +18,28 @@ pub fn encode_cavlc_i16x16_annex_b(
         return None;
     }
 
+    Some(encode_tiles(width_mbs, height_mbs, tiles, idr_pic_id, 31))
+}
+
+// Exercise the actual encoder at Level 5.1 without widening the public
+// simulator's Level 3.1 limits. Alternating dark/light tiles force a large IDR.
+#[cfg(test)]
+pub(crate) fn screen_2k_idr(height: usize) -> Vec<u8> {
+    assert!(matches!(height, 1440 | 1600));
+    let tiles = [[16, 128, 128], [235, 128, 128]].repeat(160 * (height / 16) / 2);
+    encode_tiles(160, height / 16, &tiles, 0, 51)
+}
+
+fn encode_tiles(
+    width_mbs: usize,
+    height_mbs: usize,
+    tiles: &[[u8; 3]],
+    idr_pic_id: u16,
+    level: u8,
+) -> Vec<u8> {
     // QPy=28 and QPc=22 make inverse DC scaling exact: LevelScale=16
     // times 2^4 / 4 (luma) or 2^3 / 2 (chroma), then divide by 64.
-    let mut out = prefix(width_mbs, height_mbs, -6);
+    let mut out = prefix(width_mbs, height_mbs, -6, level);
     let mut s = slice(idr_pic_id, 2);
     for (i, tile) in tiles.iter().enumerate() {
         // With deblocking disabled, the entire left/top edge is constant.
@@ -45,7 +64,7 @@ pub fn encode_cavlc_i16x16_annex_b(
         }
     }
     s.finish(&mut out, 0x65);
-    Some(out)
+    out
 }
 
 // CAVLC for a single possible nonzero at scan index 0. All neighboring
