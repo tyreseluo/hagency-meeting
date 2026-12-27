@@ -510,11 +510,31 @@ impl MeetingStageView {
         self.redraw(cx);
     }
 
-    /// Outside the header the host decides. Inside it, buttons own their hits.
+    /// Outside a live header the host decides. Buttons and overlays own their hits.
     pub fn is_header_drag_point(&self, cx: &Cx, abs: Vec2d) -> Option<bool> {
-        let header = self.widget(cx, ids!(header));
-        if !header.visible() || !header.area().rect(cx).contains(abs) {
+        if !self.view.visible() || !self.widget(cx, ids!(stage_content)).visible() {
             return None;
+        }
+        let hit = |widget: &WidgetRef| {
+            let area = widget.area();
+            if !widget.visible() || !area.is_valid(cx) {
+                return false;
+            }
+            let rect = area.rect(cx);
+            rect.size.x > 0. && rect.size.y > 0. && rect.contains(abs)
+        };
+        let header = self.widget(cx, ids!(header));
+        if !hit(&header) {
+            return None;
+        }
+        // Match exclusive event routing even before a newly opened modal draws.
+        // The network popover only intercepts points within its own bounds.
+        if self.is_source_picker_open()
+            || self.widget(cx, ids!(sources_backdrop)).visible()
+            || self.widget(cx, ids!(takeover)).visible()
+            || hit(&self.widget(cx, ids!(net_popover)))
+        {
+            return Some(false);
         }
         for id in [
             id!(net_pill),
@@ -524,8 +544,7 @@ impl MeetingStageView {
             id!(flip),
             id!(mini),
         ] {
-            let control = header.widget(cx, &[id]);
-            if control.visible() && control.area().rect(cx).contains(abs) {
+            if hit(&header.widget(cx, &[id])) {
                 return Some(false);
             }
         }

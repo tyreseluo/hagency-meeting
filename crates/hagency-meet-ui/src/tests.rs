@@ -3673,3 +3673,117 @@ fn pip_uses_one_rounded_surface_even_during_takeover() {
         assert_eq!(s.radius(id!(hover_dock)), 22.);
     });
 }
+
+impl Scene {
+    fn header_drag(&self, point: Vec2d) -> Option<bool> {
+        self.root
+            .borrow::<MeetingStageView>()
+            .unwrap()
+            .is_header_drag_point(&self.cx, point)
+    }
+}
+
+#[test]
+fn header_drag_ignores_undrawn_hidden_and_empty_headers() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingStageView{}}));
+        assert_eq!(s.header_drag(dvec2(0., 0.)), None);
+        s.draw(1120., 720.);
+        let header = s.root.widget(&s.cx, ids!(header));
+        let point = s.rect(id!(subject)).center();
+        for parent in [
+            s.root.clone(),
+            s.root.widget(&s.cx, ids!(stage_content)),
+            header.clone(),
+        ] {
+            assert_eq!(s.header_drag(point), Some(true));
+            parent.set_visible(&mut s.cx, false);
+            assert_eq!(s.header_drag(point), None);
+            parent.set_visible(&mut s.cx, true);
+        }
+        let rect = header.area().rect(&s.cx);
+        for size in [dvec2(0., rect.size.y), dvec2(rect.size.x, 0.)] {
+            header.area().set_rect(
+                &mut s.cx,
+                &Rect {
+                    pos: rect.pos,
+                    size,
+                },
+            );
+            assert_eq!(s.header_drag(rect.pos), None);
+        }
+    });
+}
+
+#[test]
+fn header_drag_yields_to_source_picker_and_takeover_until_dismissed() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingStageView{}}));
+        {
+            let mut stage = s.root.borrow_mut::<MeetingStageView>().unwrap();
+            stage.set_integrated_titlebar(&mut s.cx, true, 70., 0.);
+            stage.set_screen_share_sources(
+                &mut s.cx,
+                vec![source("desktop", true), source("editor", false)],
+            );
+        }
+        s.draw(680., 600.);
+        let bare = dvec2(675., 5.);
+        assert_eq!(s.header_drag(bare), Some(true));
+        s.click(id!(share));
+        assert_eq!(s.header_drag(bare), Some(false));
+        s.draw(680., 600.);
+        let refresh = s.rect(id!(refresh_sources)).center();
+        let close = s.rect(id!(close_sources)).center();
+        for point in [refresh, close] {
+            assert!(s.rect(id!(header)).contains(point));
+            assert_eq!(s.header_drag(point), Some(false));
+        }
+        assert_eq!(s.header_drag(s.rect(id!(start_share)).center()), None);
+        assert!(matches!(
+            emitted(&s.pointer_click(refresh)),
+            Some(MeetUiAction::RefreshScreenShareSources)
+        ));
+        s.pointer_click(close);
+        assert_eq!(s.header_drag(bare), Some(true));
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_screen_share_request(&mut s.cx, Some(("request".into(), "Bob".into())));
+        assert_eq!(s.header_drag(bare), Some(false));
+        s.draw(680., 600.);
+        assert_eq!(s.header_drag(bare), Some(false));
+        assert!(matches!(
+            emitted(&s.pointer_click(s.rect(id!(reject)).center())),
+            Some(MeetUiAction::RespondScreenShareTakeover {
+                approved: false,
+                ..
+            })
+        ));
+        assert_eq!(s.header_drag(bare), Some(true));
+    });
+}
+
+#[test]
+fn header_drag_only_yields_to_the_network_popover_where_it_overlaps() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingStageView{}}));
+        s.draw(1120., 720.);
+        s.click(id!(net_pill));
+        s.draw(1120., 720.);
+        let title = s.rect(id!(subject));
+        assert_eq!(s.header_drag(title.center()), Some(true));
+        // Simulate a host repositioning the floating details over the title.
+        s.root
+            .widget(&s.cx, ids!(net_popover))
+            .area()
+            .set_rect(&mut s.cx, &title);
+        assert_eq!(s.header_drag(title.center()), Some(false));
+        assert_eq!(
+            s.header_drag(s.rect(id!(header)).pos + dvec2(2., 2.)),
+            Some(true)
+        );
+        s.click(id!(net_close));
+        assert_eq!(s.header_drag(title.center()), Some(true));
+    });
+}
