@@ -7,50 +7,18 @@ pub(crate) use video_reassembly::is_refresh;
 pub use video_reassembly::{packetize, packetize_into, split_annex_b, MAX_PAYLOAD, MTU};
 pub use video_reassembly::{parse_idr_pps_id, parse_pps_ids, parse_sps_id};
 
-// str0m 0.26 paces in bursts of up to 63 kB, spaced by up to 40 ms.
-// Allow one pacing interval during a sustained, contiguous FU-A run only.
-// Gaps, lone FU starts and ordinary packets retain FluxRTC's 15 ms deadline.
-const MIN_BURST_FRAGMENTS: u8 = 8;
-const PACING: Duration = Duration::from_millis(40);
-const HOLD: Duration = Duration::from_millis(15);
-
 #[derive(Default)]
 pub struct Depacketizer {
     origin: Option<Instant>,
-    next_fu: Option<(u16, u32)>,
-    run: u8,
-    paced_at: Option<Instant>,
     inner: video_reassembly::Depacketizer,
 }
 
 impl Depacketizer {
     fn tick(&mut self, now: Instant) -> Tick {
-        // Once the pause expires, settle it into the origin. This keeps
-        // subsequent PLI retries on wall time even if no more packets arrive.
-        if self
-            .paced_at
-            .is_some_and(|start| now >= start + PACING + HOLD)
-        {
-            self.finish_pause(now);
-        }
-        let now = now - self.pause(now);
         Tick(
             now.saturating_duration_since(*self.origin.get_or_insert(now))
                 .as_micros() as u64,
         )
-    }
-    fn pause(&self, now: Instant) -> Duration {
-        // Keep the normal clock for short gaps within a burst.
-        self.paced_at.map_or(Duration::ZERO, |start| {
-            now.saturating_duration_since(start)
-                .saturating_sub(HOLD / 2)
-                .min(PACING)
-        })
-    }
-    fn finish_pause(&mut self, now: Instant) {
-        let pause = self.pause(now);
-        self.origin = self.origin.map(|t| t + pause);
-        self.paced_at = None;
     }
     pub fn take_pli(&mut self) -> bool {
         self.take_pli_at(Instant::now())
@@ -60,19 +28,11 @@ impl Depacketizer {
         self.inner.poll(at)
     }
     pub(crate) fn request_recovery(&mut self) {
-        self.paced_at = None;
-        self.next_fu = None;
         self.inner.request_recovery();
     }
     pub(crate) fn deadline(&self) -> Option<Instant> {
-        let due = self
-            .origin?
-            .checked_add(Duration::from_micros(self.inner.deadline()?.0))?;
-        if self.paced_at.is_some() {
-            due.checked_add(PACING)
-        } else {
-            Some(due)
-        }
+        self.origin?
+            .checked_add(Duration::from_micros(self.inner.deadline()?.0))
     }
     pub(crate) fn expire(&mut self, now: Instant) {
         let at = self.tick(now);
@@ -86,44 +46,15 @@ impl Depacketizer {
         self.inner.pop_ready()
     }
     pub(crate) fn push_at(&mut self, now: Instant, seq: u16, ts: u32, marker: bool, data: &[u8]) {
-        if self
-            .next_fu
-            .is_some_and(|(next, _)| seq.wrapping_sub(next) >= 32768)
-        {
-            // A duplicate must not renew the pause.
-            let at = self.tick(now);
-            self.inner.push_at(at, seq, ts, marker, data);
-            return;
-        }
-        let consecutive = self.next_fu == Some((seq, ts));
-        if self.paced_at.is_some() {
-            if consecutive {
-                self.finish_pause(now);
-            } else {
-                self.paced_at = None;
-            }
-        }
         let at = self.tick(now);
         self.inner.push_at(at, seq, ts, marker, data);
-        // Count only a run starting at an FU start. In particular, a batch
-        // of fragments held behind a sequence hole is not forward progress.
-        let fu = !marker && data.len() >= 1000 && data[0] & 31 == 28 && data[1] & 0x40 == 0;
-        self.run = if fu && data[1] & 0x80 != 0 {
-            1
-        } else if fu && consecutive {
-            self.run.saturating_add(1)
-        } else {
-            0
-        };
-        self.next_fu = (self.run > 0).then_some((seq.wrapping_add(1), ts));
-        if self.run >= MIN_BURST_FRAGMENTS
-            && self.inner.deadline() == Some(at.saturating_add_us(HOLD.as_micros() as u64))
-        {
-            self.paced_at = Some(now);
-        }
     }
 }
 
+#[cfg(test)]
+const HOLD: Duration = Duration::from_millis(15);
+#[cfg(test)]
+const PACING: Duration = Duration::from_millis(40);
 #[cfg(test)]
 const PLI_INTERVAL: Duration = Duration::from_millis(250);
 #[cfg(test)]
@@ -175,29 +106,104 @@ mod tests {
         assert!(!d.take_pli())
     }
     #[test]
-    fn paced_2560x1600_idr_survives_bursts_and_sequence_wrap() {
-        let au = crate::synthetic::screen_2k_idr(1600);
-        let packets = packetize(&au).unwrap();
-        let mut dep = Depacketizer::default();
-        let mut now = Instant::now();
-        for (i, packet) in packets.iter().enumerate() {
-            if i > 0 && i % 24 == 0 {
-                now += PACING;
-                dep.expire(now);
-                assert!(!dep.take_pli_at(now));
+    fn paced_2k_idr_survives_reordered_resume_and_sequence_wrap() {
+        for height in [1440, 1600] {
+            let au = crate::synthetic::screen_2k_idr(height);
+            assert!(split_annex_b(&au)[2].len() > 64 * 1024);
+            let packets = packetize(&au).unwrap();
+            let mut dep = Depacketizer::default();
+            let start = Instant::now();
+            let resume = start + PACING;
+            let repaired = resume + Duration::from_millis(1);
+            let last = repaired + PACING;
+            // The first burst crosses u16::MAX. The next burst begins
+            // with fragment 25, then the missing fragment 24 one ms later.
+            let order = (0..24).chain([25, 24]).chain(26..packets.len());
+            for i in order {
+                let now = match i {
+                    0..=23 => start,
+                    25 => resume,
+                    24..=47 => repaired,
+                    _ => last,
+                };
+                dep.push_at(
+                    now,
+                    65520u16.wrapping_add(i as u16),
+                    90_000,
+                    i + 1 == packets.len(),
+                    &packets[i],
+                );
+                assert!(
+                    !dep.take_pli_at(now),
+                    "unexpected PLI at fragment {i}, height {height}"
+                );
+                if i == 25 {
+                    assert_eq!(dep.deadline(), Some(resume + HOLD));
+                }
             }
-            dep.push_at(
-                now,
-                65520u16.wrapping_add(i as u16),
-                90000,
-                i + 1 == packets.len(),
-                packet,
-            );
+            let (ts, got) = dep.pop_ready().unwrap();
+            assert_eq!(ts, 90_000);
+            assert!(got == au, "reassembled IDR changed at height {height}");
+            assert!(dep.deadline().is_none());
+            assert!(!dep.take_pli_at(last + PLI_INTERVAL));
         }
-        let (ts, got) = dep.pop_ready().unwrap();
-        assert_eq!(ts, 90000);
-        assert!(got == au);
-        assert!(dep.deadline().is_none());
+    }
+
+    #[test]
+    fn held_fu_start_and_seven_fragments_do_not_extend_gap_deadline() {
+        let mut dep = Depacketizer::default();
+        let start = Instant::now();
+        dep.push_at(start, 99, 1, true, &[1]);
+        assert!(dep.pop_ready().is_some());
+        // Sequence 100 is absent. None of 101..=108 is ordered yet.
+        let mut fu = [1; MTU];
+        fu[..2].copy_from_slice(&[0x7c, 0x85]);
+        for seq in 101..=108 {
+            dep.push_at(start, seq, 2, false, &fu);
+            fu[1] = 0x05;
+        }
+        let due = start + HOLD;
+        assert_eq!(dep.deadline(), Some(due));
+        assert!(!dep.take_pli_at(due - Duration::from_micros(1)));
+        assert!(dep.take_pli_at(due));
+    }
+
+    #[test]
+    fn stalled_paced_au_preserves_wall_clock_pli_retry() {
+        let mut dep = Depacketizer::default();
+        let start = Instant::now();
+        dep.request_recovery();
+        assert!(dep.take_pli_at(start));
+        let retry = start + PLI_INTERVAL;
+        assert_eq!(dep.deadline(), Some(retry));
+
+        let packets = packetize(&crate::synthetic::screen_2k_idr(1440)).unwrap();
+        let burst = start + Duration::from_millis(100);
+        for (i, packet) in packets.iter().take(24).enumerate() {
+            dep.push_at(burst, i as u16, 1, false, packet);
+        }
+        dep.push_at(burst + PACING, 24, 1, false, &packets[24]);
+        let expired = burst + PACING + PACING + HOLD;
+        assert_eq!(dep.deadline(), Some(expired));
+        assert!(!dep.take_pli_at(expired));
+        assert_eq!(dep.deadline(), Some(retry));
+        assert!(!dep.take_pli_at(retry - Duration::from_micros(1)));
+        assert!(dep.take_pli_at(retry));
+    }
+
+    #[test]
+    fn paced_progress_cannot_extend_an_au_beyond_120_ms() {
+        let mut dep = Depacketizer::default();
+        let start = Instant::now();
+        let packets = packetize(&crate::synthetic::screen_2k_idr(1440)).unwrap();
+        for (i, packet) in packets.iter().take(48).enumerate() {
+            let now = start + PACING * (i / 16) as u32;
+            dep.push_at(now, i as u16, 1, false, packet);
+        }
+        let cap = start + Duration::from_millis(120);
+        assert_eq!(dep.deadline(), Some(cap));
+        assert!(!dep.take_pli_at(cap - Duration::from_micros(1)));
+        assert!(dep.take_pli_at(cap));
     }
 
     #[test]
