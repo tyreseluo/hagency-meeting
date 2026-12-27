@@ -5,6 +5,7 @@ mod transport;
 use arc_swap::ArcSwap;
 use engine::Engine;
 pub use quality::NetworkQualitySnapshot;
+use quality::QualityReport;
 use transport::Transport;
 
 use crate::{audio::OpusFactory, media::MediaBridge, DecodedVideoFrame, RtcClientEvent as Event};
@@ -35,7 +36,7 @@ struct Ui {
     events: ArrayQueue<Event>,
     signals: ArrayQueue<Server>,
     media: Arc<MediaBridge>,
-    quality: Arc<ArcSwap<NetworkQualitySnapshot>>,
+    quality: Arc<ArcSwap<QualityReport>>,
 }
 impl Ui {
     fn emit(&self, event: Event) {
@@ -62,7 +63,7 @@ impl RtcSessionController {
             events: ArrayQueue::new(128),
             signals: ArrayQueue::new(128),
             media,
-            quality: Arc::new(ArcSwap::from_pointee(NetworkQualitySnapshot::default())),
+            quality: Arc::new(ArcSwap::from_pointee(QualityReport::default())),
         });
         let worker = ui.clone();
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -79,9 +80,7 @@ impl RtcSessionController {
                         }
                     }
                 });
-                worker
-                    .quality
-                    .store(Arc::new(NetworkQualitySnapshot::default()));
+                worker.quality.store(Arc::new(QualityReport::default()));
                 worker.emit(Event::Disconnected { reason });
             })?;
         Ok(Self {
@@ -121,11 +120,17 @@ impl RtcSessionController {
     }
     /// Read the last complete stats cycle without draining either UI queue.
     pub fn network_quality(&self) -> NetworkQualitySnapshot {
-        self.ui.quality.load().as_ref().clone()
+        self.ui.quality.load().network.clone()
+    }
+    /// Latest str0m bandwidth estimate in bits/s for all outgoing media combined.
+    /// Screen encoders should reserve room for audio and camera traffic. Returns
+    /// None when no estimate is available or the session has disconnected.
+    pub fn estimated_uplink_bps(&self) -> Option<u64> {
+        self.ui.quality.load().estimated_uplink_bps
     }
     /// Project the same complete stats cycle into the FluxRTC schema.
     pub fn flux_network_quality(&self) -> fluxrtc_proto::PeerNetworkSnapshot {
-        self.ui.quality.load().as_ref().into()
+        (&self.ui.quality.load().network).into()
     }
     pub fn pop_event(&self) -> Option<Event> {
         self.ui.events.pop()

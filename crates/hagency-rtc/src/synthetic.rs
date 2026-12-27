@@ -7,6 +7,8 @@ use crate::{
     DecodedVideoFrame,
 };
 pub use cavlc::encode_cavlc_i16x16_annex_b;
+#[cfg(test)]
+pub(crate) use cavlc::screen_2k_idr;
 
 const W: usize = 64;
 const H: usize = 48;
@@ -73,10 +75,10 @@ impl Bits {
         }
     }
 }
-fn prefix(width_mbs: usize, height_mbs: usize, chroma_offset: i32) -> Vec<u8> {
+fn prefix(width_mbs: usize, height_mbs: usize, chroma_offset: i32, level: u8) -> Vec<u8> {
     let mut out = Vec::new();
     let mut s = Bits::default();
-    s.v.extend([66, 0xe0, 31]);
+    s.v.extend([66, 0xe0, level]);
     for v in [0, 0, 2, 1] {
         s.ue(v)
     }
@@ -134,7 +136,7 @@ impl HardwareVideoCodec for PatternCodec {
         if !f.valid_nv12() || f.width as usize != W || f.height as usize != H {
             return None;
         }
-        let mut out = prefix(W / 16, H / 16, 0);
+        let mut out = prefix(W / 16, H / 16, 0, 31);
         let mut s = slice(0, 0);
         for y in 0..H / 16 {
             for x in 0..W / 16 {
@@ -153,7 +155,7 @@ impl HardwareVideoCodec for PatternCodec {
         Some(out)
     }
     fn decode(&self, u: &VideoAccessUnit) -> Option<DecodedVideoFrame> {
-        if !u.annex_b.starts_with(&prefix(W / 16, H / 16, 0)) || u.annex_b.len() > 10000 {
+        if !u.annex_b.starts_with(&prefix(W / 16, H / 16, 0, 31)) || u.annex_b.len() > 10000 {
             return None;
         }
         let units = split_annex_b(&u.annex_b);
