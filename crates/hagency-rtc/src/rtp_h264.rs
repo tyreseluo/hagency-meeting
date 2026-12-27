@@ -61,7 +61,10 @@ const PREFIX: &[u8] = &[0, 0, 0, 1];
 mod tests {
     use super::*;
     fn sample() -> Vec<u8> {
-        let mut b = vec![0, 0, 0, 1, 0x67, 42, 0, 0, 0, 1, 0x48, 9, 0, 0, 0, 1, 0x65];
+        let mut b = vec![
+            0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x2a, 0xda, 0x79, 0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80, 0,
+            0, 0, 1, 0x65, 0x88, 0x84, 0x21,
+        ];
         b.extend([12; 4100]);
         b
     }

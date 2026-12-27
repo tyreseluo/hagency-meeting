@@ -22,8 +22,8 @@ use std::{
 };
 use str0m::{
     change::{SdpAnswer, SdpOffer, SdpPendingOffer},
-    format::{Codec, FormatParams},
-    media::{Direction, Frequency, KeyframeRequestKind, MediaKind, MediaTime, Mid, Pt},
+    format::Codec,
+    media::{Direction, KeyframeRequestKind, MediaKind, MediaTime, Mid, Pt},
     net::{Protocol, Receive, TcpType},
     rtp::{RtpPacket, RtpWrite, Ssrc},
     Candidate, Event, Input, Output, Rtc,
@@ -213,33 +213,14 @@ impl Engine {
             .set_rtp_mode(true)
             .enable_bwe(Some(str0m::bwe::Bitrate::kbps(6000)))
             .set_stats_interval(Some(Duration::from_secs(1)))
-            .clear_codecs();
-        // The default Opus PT 111 is reserved for Baseline RTX on this
-        // bundled transport. Keep Opus first in the audio preference order.
-        if opus.is_some() {
-            config.codec_config().add_config(
-                112.into(),
-                None,
-                Codec::Opus,
-                Frequency::FORTY_EIGHT_KHZ,
-                Some(2),
-                FormatParams {
-                    min_p_time: Some(10),
-                    use_inband_fec: Some(true),
-                    ..Default::default()
-                },
-            );
-        }
-        let mut config = config
+            .clear_codecs()
+            .enable_opus(opus.is_some(), false)
             .enable_g722(true, false)
             .enable_pcmu(true, false)
             .enable_pcma(true, false);
         config
             .codec_config()
-            .add_h264(108.into(), Some(109.into()), true, 0x42e01f);
-        config
-            .codec_config()
-            .add_h264(110.into(), Some(111.into()), true, 0x42001f);
+            .add_h264(108.into(), Some(109.into()), true, 0x42e02a);
         let mut rtc = config.build(Instant::now());
         rtc.add_local_candidate(Candidate::host(addr, "udp")?);
         let tcp = Candidate::builder()
