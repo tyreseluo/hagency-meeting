@@ -958,7 +958,7 @@ fn interop_client(browser_profiles: Option<&[u32]>) -> Rtc {
         // Match the native client's sole video codec and payload assignments.
         builder
             .codec_config()
-            .add_h264(108.into(), Some(109.into()), true, 0x42e01f);
+            .add_h264(108.into(), Some(109.into()), true, 0x42e033);
     }
     builder.build(Instant::now())
 }
@@ -1122,5 +1122,118 @@ async fn vp8_first_browser_sends_camera_and_slides_to_h264_only_native() {
                 assert_eq!(payload, &fragments[n], "MID {mid} fragment {n}");
             }
         }
+    }
+}
+
+fn symmetric_receiver(asymmetry: Option<bool>) -> Rtc {
+    let mut builder = Rtc::builder()
+        .set_crypto_provider(Arc::new(rind_str0m::default_provider()))
+        .set_rtp_mode(true)
+        .clear_codecs()
+        .enable_pcmu(true, false);
+    builder.codec_config().add_config(
+        102.into(),
+        Some(103.into()),
+        Codec::H264,
+        str0m::media::Frequency::NINETY_KHZ,
+        None,
+        str0m::format::FormatParams {
+            profile_level_id: Some(0x42e01f),
+            packetization_mode: Some(1),
+            level_asymmetry_allowed: asymmetry,
+            ..Default::default()
+        },
+    );
+    builder.build(Instant::now())
+}
+
+#[tokio::test]
+async fn symmetric_receiver_blocks_high_sps_and_resumes_without_renegotiation() {
+    for asymmetry in [None, Some(false)] {
+        let engine = bind().await;
+        let mut publisher =
+            Endpoint::with_rtc(&engine, "source", true, interop_client(None), false).await;
+        assert!(publisher.initial_offer.contains("profile-level-id=42e033"));
+        let mut strict = Endpoint::with_rtc(
+            &engine,
+            "strict",
+            false,
+            symmetric_receiver(asymmetry),
+            false,
+        )
+        .await;
+        assert_eq!(
+            strict.initial_offer.contains("level-asymmetry-allowed=0"),
+            asymmetry.is_some()
+        );
+        assert!(!strict.initial_offer.contains("level-asymmetry-allowed=1"));
+        assert!(strict.answer_sdp.contains("profile-level-id=42e01f"));
+        assert!(!strict.answer_sdp.contains("profile-level-id=42e033"));
+        assert!(!strict.answer_sdp.contains("level-asymmetry-allowed=1"));
+        drive(&mut publisher, &mut strict, |_, b| b.offers == 2).await;
+
+        let mut browser = Endpoint::with_rtc(
+            &engine,
+            "browser",
+            false,
+            interop_client(Some(&[0x42001f, 0x42e01f])),
+            false,
+        )
+        .await;
+        assert!(browser.initial_offer.contains("level-asymmetry-allowed=1"));
+        drive(&mut publisher, &mut browser, |_, b| b.offers == 2).await;
+
+        // Put the SPS after an AUD to exercise the full STAP-A walk.
+        let high = [
+            0x78, 0, 2, 9, 0xf0, 0, 4, 0x67, 0x42, 0xe0, 0x33, 0, 2, 0x68, 1,
+        ];
+        let low = [0x67, 0x42, 0xe0, 0x1f];
+        let mut allowed = Vec::new();
+        for (i, sps) in [high.as_slice(), low.as_slice(), &high, &low]
+            .into_iter()
+            .enumerate()
+        {
+            let idr = [0x65, 0x88, 0x84, i as u8];
+            if sps == low {
+                allowed.push(low.to_vec());
+                allowed.push(idr.to_vec());
+            }
+            let seq = 2 * i as u64 + 1;
+            let ts = (i as u32 + 1) * 3000;
+            publisher.send_packet(publisher.video, Codec::H264, seq, ts, sps, false);
+            publisher.send(publisher.video, Codec::H264, seq + 1, ts, &idr);
+            drive(&mut publisher, &mut browser, |_, b| {
+                b.received.iter().any(|(_, t, p)| *t == ts && p == &idr)
+            })
+            .await;
+            assert!(browser.received.contains(&(Codec::H264, ts, sps.to_vec())));
+
+            // Use an independent encrypted audio packet as a progress barrier
+            // even when the strict subscriber has no video grant.
+            publisher.send(
+                publisher.audio,
+                Codec::PCMU,
+                i as u64 + 1,
+                (i as u32 + 1) * 160,
+                &[i as u8; 160],
+            );
+            drive(&mut publisher, &mut strict, |_, b| {
+                b.received
+                    .iter()
+                    .any(|(c, _, p)| *c == Codec::PCMU && p[0] == i as u8)
+                    && b.received.iter().filter(|p| p.0 == Codec::H264).count() >= allowed.len()
+            })
+            .await;
+            // SequenceMapper rebases timestamps across a suspended grant.
+            // Compare every payload including the frame-specific IDR tag.
+            let video: Vec<_> = strict
+                .received
+                .iter()
+                .filter(|p| p.0 == Codec::H264)
+                .map(|p| p.2.clone())
+                .collect();
+            assert_eq!(video, allowed);
+        }
+        assert_eq!(strict.offers, 2);
     }
 }
