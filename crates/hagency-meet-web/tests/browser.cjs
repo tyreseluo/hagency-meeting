@@ -46,19 +46,20 @@ async function cameraChecks(touch) {
       if(ms===1000) window.sample=fn;
       return schedule(fn,ms===1000?60000:ms,...args);
     };
-    let i=0;
+    let i=0,extraLost=0;
     RTCPeerConnection.prototype.getStats=async()=>{
       if (window.delay) await new Promise(r=>window.release=r);
       const n=++i;
+      extraLost+=window.extraLoss||0;
       window.samples=n;
       return new Map([
         ['transport',{type:'transport',selectedCandidatePairId:'pair'}],
-        ['pair',{type:'candidate-pair',localCandidateId:'local',currentRoundTripTime:window.rtt??.019}],
+        ['pair',{type:'candidate-pair',localCandidateId:'local',currentRoundTripTime:window.rtt===null?undefined:window.rtt??.019}],
         ['local',{protocol:'udp',candidateType:'host'}],
         ['in',{type:'inbound-rtp',id:'in',timestamp:n*1000,bytesReceived:n*262500,jitter:.002,
           packetsLost:n,packetsReceived:n*999,frameWidth:1920,frameHeight:1080,framesPerSecond:30}],
         ['out',{type:'outbound-rtp',id:'out',timestamp:n*1000,bytesSent:n*225000,packetsSent:n*1000}],
-        ['remote',{type:'remote-inbound-rtp',id:'remote',packetsLost:n*2}]
+        ['remote',{type:'remote-inbound-rtp',id:'remote',packetsLost:n*2+extraLost}]
       ]);
     };
   });
@@ -162,6 +163,7 @@ async function cameraChecks(touch) {
   }
   await page.click('#netPill');
   await show('netPop',false);
+  await clarityChecks(page,touch);
   await page.waitForSelector('#tiles video');
   await flip('flip',touch?'user':'video1');
   if(!touch){
@@ -184,6 +186,91 @@ async function cameraChecks(touch) {
   await page.close();
   console.log(touch?'Phone lens switching passed':'Desktop camera switching passed');
 }
+async function clarityChecks(page,touch) {
+  await page.evaluate(reject=>{
+    window.displayRequests=[];
+    window.encodings=[];
+    navigator.mediaDevices.getDisplayMedia=async options=>{
+      displayRequests.push(options);
+      if(reject && options.video!==true) throw new DOMException('Unsupported','OverconstrainedError');
+      const canvas=document.createElement('canvas');
+      canvas.width=2560;
+      canvas.height=1440;
+      const stream=canvas.captureStream(1);
+      canvas.getContext('2d').fillRect(0,0,50,50);
+      window.presentation=stream.getVideoTracks()[0];
+      return stream;
+    };
+    const original=RTCRtpSender.prototype.setParameters;
+    RTCRtpSender.prototype.setParameters=function(params) {
+      if(this.track===window.presentation) {
+        encodings.push({...params.encodings[0],preference:params.degradationPreference});
+      }
+      return original.call(this,params);
+    };
+  },touch);
+  await page.click('#share');
+  await page.waitForSelector('#sharing');
+  await page.waitForSelector('.spot #grid .tile');
+  const requests=await page.evaluate(()=>displayRequests);
+  assert.equal(requests.length,touch?2:1);
+  assert.deepEqual(requests[0].video,{cursor:'always',width:{ideal:2560,max:2560},height:{ideal:1440,max:1600},frameRate:{ideal:60,max:60}});
+  if(touch) assert.deepEqual(requests[1],{video:true,audio:false});
+  assert(await page.evaluate(()=>{
+    const r=document.querySelector('.spot #grid .tile').getBoundingClientRect();
+    const bar=document.querySelector('#sharing');
+    return Math.abs(r.width/r.height-16/9)<.02 && bar.scrollWidth<=bar.clientWidth;
+  }));
+  const check=async(label,bitrate,fps,scale)=>{
+    assert.equal(await page.textContent('#shareTier'),label);
+    await page.waitForFunction(b=>encodings.at(-1)?.maxBitrate===b,bitrate);
+    const actual=await page.evaluate(()=>encodings.at(-1));
+    assert.equal(actual.maxFramerate,fps);
+    assert.equal(actual.preference,'balanced');
+    assert(Math.abs(actual.scaleResolutionDownBy-scale)<.001,JSON.stringify(actual));
+  };
+  const ultra=()=>check('1440p60',12000000,60,1);
+  const fhd=()=>check('1080p60',6000000,60,4/3);
+  const hd=()=>check('720p30',2200000,30,2);
+  const step=(rtt,count,extra=0)=>page.evaluate(async ([value,n,loss])=>{
+    window.rtt=value;
+    window.extraLoss=loss;
+    for(let i=0;i<n;i++)await sample();
+  },[rtt,count,extra]);
+  await ultra();
+  await step(.12,1);
+  await ultra();
+  await step(.12,1);
+  await fhd();
+  await step(null,2,40);
+  await hd();
+  await step(.11,5);
+  await hd();
+  await step(.11,1);
+  await fhd();
+  await step(.05,5);
+  await fhd();
+  await step(.05,1);
+  await ultra();
+  await step(.2,2);
+  await hd();
+  await page.selectOption('#shareQuality','ultra');
+  await step(.24,4);
+  await ultra();
+  await page.selectOption('#shareQuality','fhd');
+  await fhd();
+  await page.selectOption('#shareQuality','hd');
+  await step(.03,7);
+  await hd();
+  await page.selectOption('#shareQuality','auto');
+  await step(.03,6);
+  await ultra();
+  assert.equal(await page.evaluate(()=>displayRequests.length),requests.length);
+  await page.click('#stopShare');
+  await page.waitForSelector('#sharing',{state:'hidden'});
+  console.log((touch?'Phone':'Desktop')+' filmstrip and adaptive clarity passed');
+}
+
 // Exercise a real navigation, a new peer connection and a new WebSocket after reload.
 async function refreshChecks() {
   const page=await browser.newPage({viewport:{width:390,height:844},hasTouch:true,isMobile:true});
@@ -684,7 +771,7 @@ async function refreshChecks() {
       assert.match(await page.locator('.screen video').getAttribute('style'),/scale\(1\./);
       await size('share');
       await page.waitForFunction(()=>preferences.some(p=>p.degradationPreference==='balanced'&&
-        p.encodings.some(e=>e.maxBitrate===6000000&&e.maxFramerate===60)));
+        p.encodings.some(e=>e.maxBitrate===12000000&&e.maxFramerate===60)));
       assert.notEqual(await page.evaluate(()=>document.querySelector('.screen video').srcObject.getVideoTracks()[0].contentHint),'detail');
       assert(await page.evaluate(()=>{
         const tile=document.querySelector('#hero .screen'),hero=tile.parentElement;
@@ -719,6 +806,8 @@ async function refreshChecks() {
     assert.equal(events.filter(m=>m.type==='update_media_state').at(-1).screen_sharing,false);
     await click('view');
     await page.waitForSelector('.spot .focus');
+    const filmstrip=await page.locator('.spot #grid .tile').evaluateAll(tiles=>tiles.map(t=>t.getBoundingClientRect()));
+    assert(filmstrip.length>0 && filmstrip.every(r=>Math.abs(r.width/r.height-16/9)<.02));
     await click('view');
     await page.waitForSelector('.spot',{state:'detached'});
     event({type:'recording_state_changed',recording_active:true,by_peer_id:'host',by_name:'Anna'});
@@ -1163,7 +1252,7 @@ async function refreshChecks() {
       event({type:'sdp_answer',sdp:answer});
       await click('share');
       await check('sharing');
-      assert.deepEqual(await page.evaluate(()=>window.displayOptions),{video:{cursor:'always',frameRate:{ideal:60,max:60},width:{ideal:1920,max:1920},height:{ideal:1080,max:1080}},audio:false});
+      assert.deepEqual(await page.evaluate(()=>window.displayOptions),{video:{cursor:'always',frameRate:{ideal:60,max:60},width:{ideal:2560,max:2560},height:{ideal:1440,max:1600}},audio:false});
       const next=await expectEvent('sdp_offer',m=>m.sdp.includes('a=msid:self-screen '));
       assert(next.sdp.split('\nm=')[3].includes('a=content:slides'));
       await click('stopShare');

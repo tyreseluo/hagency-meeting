@@ -1240,11 +1240,7 @@ fn solo_host_dissolves_and_multi_host_can_leave_without_ending() {
 }
 
 fn source(id: &str, display: bool) -> ScreenShareSource {
-    ScreenShareSource {
-        id: id.to_string(),
-        title: format!("Source {id}"),
-        is_display: display,
-    }
+    ScreenShareSource::new(id, format!("Source {id}"), display)
 }
 #[test]
 fn source_picker_selects_exact_target_and_stops_from_banner() {
@@ -3195,5 +3191,189 @@ fn option_space_is_hold_only_and_releases_on_alt_space_or_focus_loss() {
         s.cx.show_text_ime(area, dvec2(0., 0.));
         assert!(emitted(&send(&mut s, down(true, false))).is_none());
         s.cx.hide_text_ime();
+    });
+}
+
+#[test]
+fn board_cards_fit_aspect_and_center_each_row() {
+    for (w, h) in [(1280., 760.), (1600., 700.), (320., 650.), (820., 1180.)] {
+        let bounds = Rect {
+            pos: dvec2(12., 17.),
+            size: dvec2(w, h),
+        };
+        for gallery in [false, true] {
+            for n in 2..=if gallery { 9 } else { 6 } {
+                let cells: Vec<_> = (usize::from(!gallery)..n)
+                    .map(|i| crate::board::position(bounds, n, i, gallery))
+                    .collect();
+                for cell in &cells {
+                    assert!((cell.size.x / cell.size.y - 16. / 9.).abs() < 0.02);
+                    assert!(cell.pos.x >= bounds.pos.x + 3.99 && cell.pos.y >= bounds.pos.y + 3.99);
+                    assert!(
+                        cell.pos.x + cell.size.x <= bounds.pos.x + w - 3.99
+                            && cell.pos.y + cell.size.y <= bounds.pos.y + h - 3.99
+                    );
+                    let mut row = cells.iter().filter(|other| other.pos.y == cell.pos.y);
+                    let first = row.next().unwrap();
+                    let last = row.next_back().unwrap_or(first);
+                    assert!(
+                        ((first.pos.x + last.pos.x + last.size.x) / 2. - bounds.center().x).abs()
+                            < 0.01
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn source_grid_renders_preview_selects_quality_and_double_clicks() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingStageView{}}));
+        {
+            let mut stage = s.root.borrow_mut::<MeetingStageView>().unwrap();
+            assert_eq!(
+                stage.screen_share_quality_mode(),
+                ScreenShareQualityMode::Auto
+            );
+            stage.set_screen_share_sources(
+                &mut s.cx,
+                vec![
+                    source("one", true).with_thumbnail(
+                        2,
+                        1,
+                        vec![255, 0, 0, 255, 0, 255, 0, 255].into(),
+                    ),
+                    source("two", true).with_thumbnail(1, 1, vec![1].into()),
+                    source("three", true),
+                    source("editor", false),
+                ],
+            );
+        }
+        assert!(emitted(&s.click(id!(share))).is_none());
+        assert!(s
+            .root
+            .borrow::<MeetingStageView>()
+            .unwrap()
+            .is_source_picker_open());
+        assert!(!s.root.widget(&s.cx, ids!(drawer)).visible());
+        for (w, cols) in [(320., 1), (600., 2), (1280., 3)] {
+            s.draw(w, 760.);
+            let panel = s.rect(id!(sources_panel));
+            assert!((panel.center().x - w * 0.5).abs() < 1.);
+            let cards = s
+                .root
+                .view(&s.cx, ids!(displays))
+                .borrow()
+                .unwrap()
+                .children
+                .clone();
+            let first = cards[0].1.area().rect(&s.cx);
+            assert_eq!(
+                cards
+                    .iter()
+                    .filter(|(_, card)| card.area().rect(&s.cx).pos.y == first.pos.y)
+                    .count(),
+                cols,
+                "{w} {:?}",
+                cards
+                    .iter()
+                    .map(|(_, c)| c.area().rect(&s.cx))
+                    .collect::<Vec<_>>()
+            );
+            let preview = cards[0].1.view(&s.cx, ids!(thumb));
+            let rect = preview.area().rect(&s.cx);
+            assert!(
+                (rect.size.x / rect.size.y - 16. / 9.).abs() < 0.02,
+                "{rect:?}"
+            );
+            let mut aspect = [0.];
+            preview
+                .borrow()
+                .unwrap()
+                .draw_bg
+                .get_instance(&mut s.cx, id!(aspect), &mut aspect);
+            assert_eq!(aspect[0], 2.);
+            assert!(!cards[0].1.widget(&s.cx, ids!(display_icon)).visible());
+            assert!(cards[1].1.widget(&s.cx, ids!(display_icon)).visible());
+            for id in [
+                id!(quality_auto),
+                id!(quality_720p),
+                id!(refresh_sources),
+                id!(close_sources),
+                id!(start_share),
+            ] {
+                let r = s.rect(id);
+                assert!(
+                    r.size.x > 0.
+                        && r.pos.x >= panel.pos.x
+                        && r.pos.x + r.size.x <= panel.pos.x + panel.size.x
+                        && r.pos.y + r.size.y <= panel.pos.y + panel.size.y,
+                    "{id} {r:?} {panel:?}"
+                );
+            }
+        }
+        assert!(matches!(
+            emitted(&s.click(id!(refresh_sources))),
+            Some(MeetUiAction::RefreshScreenShareSources)
+        ));
+        assert!(matches!(
+            emitted(&s.click(id!(quality_2k))),
+            Some(MeetUiAction::SetScreenShareQuality(
+                ScreenShareQualityMode::Ultra2K
+            ))
+        ));
+        assert!(emitted(&s.click(id!(start_share))).is_none());
+        s.click(id!(close_sources));
+        assert!(!s
+            .root
+            .borrow::<MeetingStageView>()
+            .unwrap()
+            .is_source_picker_open());
+        s.click(id!(share));
+        s.draw(1280., 760.);
+        let cards = s
+            .root
+            .view(&s.cx, ids!(displays))
+            .borrow()
+            .unwrap()
+            .children
+            .clone();
+        let first = cards[0].1.area().rect(&s.cx).center();
+        let second = cards[1].1.area().rect(&s.cx).center();
+        assert!(emitted(&s.pointer_click(first)).is_none());
+        assert!(emitted(&s.pointer_click(second)).is_none());
+        assert!(
+            matches!(emitted(&s.pointer_click(second)),Some(MeetUiAction::StartScreenShareWithSource{source_id}) if source_id=="two")
+        );
+        s.draw(320., 760.);
+        assert!(!s
+            .root
+            .borrow::<MeetingStageView>()
+            .unwrap()
+            .is_source_picker_open());
+        assert!(s.rect(id!(stop_share_banner_btn)).pos.x + 84. <= 320.);
+        for mode in [
+            ScreenShareQualityMode::Fhd1080p60,
+            ScreenShareQualityMode::Hd720p30,
+            ScreenShareQualityMode::Auto,
+            ScreenShareQualityMode::Ultra2K,
+        ] {
+            assert!(
+                matches!(emitted(&s.click(id!(share_quality_btn))),Some(MeetUiAction::SetScreenShareQuality(m)) if *m==mode)
+            );
+        }
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_screen_share_quality(
+                &mut s.cx,
+                ScreenShareQualityMode::Auto,
+                ScreenShareQualityTier::Hd720p30,
+            );
+        assert_eq!(
+            s.root.widget(&s.cx, ids!(share_quality_btn)).text(),
+            "自动 · 弱网 720p"
+        );
     });
 }

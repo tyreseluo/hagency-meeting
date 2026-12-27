@@ -127,6 +127,9 @@ pub(crate) fn layout_badges(cx: &mut Cx, v: &View, width: f64) {
             };
         }
     }
+    if let Some(mut badge) = v.view(cx, ids!(agent_badge)).borrow_mut() {
+        badge.walk.height = Size::Fixed(if tiny { 20. } else { 24. });
+    }
     v.widget(cx, ids!(agent_suffix)).set_visible(cx, !compact);
     let reserve = if !agents {
         0.
@@ -155,6 +158,8 @@ pub(crate) fn layout_badges(cx: &mut Cx, v: &View, width: f64) {
     if let Some(mut identity) = v.view(cx, ids!(identity)).borrow_mut() {
         identity.walk.max_width = Some(FitBound::Abs(available));
         identity.layout.spacing = gap;
+        identity.layout.padding.top = if tiny { 1. } else { 5. };
+        identity.layout.padding.bottom = identity.layout.padding.top;
         identity.layout.padding.left = pad;
         identity.layout.padding.right = pad;
     }
