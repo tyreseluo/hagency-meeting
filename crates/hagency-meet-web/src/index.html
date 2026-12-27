@@ -13,13 +13,13 @@
 <header hidden>
 <i id=shield></i>
 <strong id=topic></strong>
-<button id=invite><span id=room></span><i data-icon=copy></i></button>
+<button id=invite><span id=room></span><i data-i=copy></i></button>
 <time id=clock>00:00</time>
 <div><button id=netPill aria-controls=netPop></button>
 <div id=netPop class=card hidden></div></div>
 <b id=rec hidden data-t="● REC|● 录制中"></b>
 <button id=view></button>
-<button id=flip hidden data-icon=flip data-t="Flip camera|翻转镜头"></button>
+<button id=flip hidden data-i=flip data-t="Flip camera|翻转镜头"></button>
 </header>
 <div id=sharing hidden>
 <span data-t="Sharing screen|正在共享屏幕"></span>
@@ -40,7 +40,7 @@ Hagency <b>Meeting</b>
 </dialog>
 <main>
 <form class="card center" id=entry hidden>
-<div class=symbol data-icon=video></div>
+<div class=symbol data-i=video></div>
 <h1 data-t="Join Hagency Meeting|加入 Hagency 会议"></h1>
 <label for=code data-t="9-digit meeting ID|请输入九位会议号"></label>
 <input id=code inputmode=numeric placeholder=000-000-000 required autocomplete=off>
@@ -52,7 +52,7 @@ Hagency <b>Meeting</b>
 <div class=tile id=preview>
 <span class=avatar></span>
 <video autoplay muted playsinline webkit-playsinline></video>
-<button id=switch hidden data-icon=flip data-t="Flip camera|翻转镜头"></button>
+<button id=switch hidden data-i=flip data-t="Flip camera|翻转镜头"></button>
 <div id=pills>
 <button id=audioOff></button>
 <button id=videoOff></button>
@@ -62,7 +62,7 @@ Hagency <b>Meeting</b>
 <select id=audio></select>
 <select id=video></select>
 </div>
-<label id=demo><input type=checkbox id=sim><span data-t="Use demo camera|使用虚拟演示画面"></span></label>
+<label id=demo hidden><input type=checkbox id=sim><span data-t="Demo camera|使用虚拟演示画面"></span></label>
 <div id=deviceInfo role=status></div>
 </div>
 <form id=join novalidate>
@@ -78,7 +78,7 @@ Hagency <b>Meeting</b>
 <p id=error role=alert></p>
 <button id=refresh type=button hidden data-t="Refresh|刷新"></button>
 <button class=primary id=enter></button>
-<a id=deep data-icon=external data-t="Open in Hagency|在客户端中打开"></a>
+<a id=deep data-i=external data-t="Open in Hagency|在客户端中打开"></a>
 </form>
 </section>
 <section id=notice class="card center" hidden>
@@ -92,17 +92,17 @@ Hagency <b>Meeting</b>
 <b id=connecting role=status data-t="Connecting…|连接中…"></b>
 <div id=tiles><div id=hero></div><div id=grid></div></div>
 <aside hidden>
-<div><strong id=heading></strong><button id=close data-icon=close data-t="Close|关闭"></button></div>
+<div><strong id=heading></strong><button id=close data-i=close data-t="Close|关闭"></button></div>
 <input id=search type=search>
 <div id=list>
-<details id=agents><summary data-t="My Agents|个人 Agent"></summary></details>
+<details id=agents hidden><summary data-t="My Agents|个人 Agent"></summary></details>
 <button id=claimHostBtn data-t="Claim Host|申请成为主持人"></button>
 <form id=claimHostBox hidden>
 <input id=hostPin type=password maxlength=6 inputmode=numeric autocomplete=off>
 <button id=claimHostSubmit class=primary data-t="Confirm|确认"></button>
 <button type=reset data-t="Cancel|取消"></button>
 </form>
-<button id=secret hidden><i data-icon=copy></i><span id=hostCode></span></button>
+<button id=secret hidden><i data-i=copy></i><span id=hostCode></span></button>
 <div id=waiting></div><div id=roster></div></div>
 <div id=bar></div>
 <div id=exit>
@@ -112,7 +112,7 @@ Hagency <b>Meeting</b>
 <div id=messages role=log></div>
 <form id=compose>
 <input id=message maxlength=1000 autocomplete=off required>
-<button class=primary data-icon=send data-t="Send|发送"></button>
+<button class=primary data-i=send data-t="Send|发送"></button>
 </form>
 </aside>
 </section>
@@ -120,20 +120,20 @@ Hagency <b>Meeting</b>
 <button id=listen hidden data-t="Tap for audio|点击播放"></button>
 <div id=toast role=status></div>
 <form id=private hidden>
-<b id=privacy data-t="🔒 Private to your Agents · Others cannot hear|🔒 对内语音 · 仅个人 Agent 可听"></b>
-<div><input id=instruction aria-labelledby=privacy autocomplete=off required><button data-icon=send data-t="Send|发送"></button></div>
+<b id=privacy data-t="🔒 Only your Agents can hear|🔒 仅个人 Agent 可听"></b>
+<div><input id=instruction aria-labelledby=privacy autocomplete=off required><button data-i=send data-t="Send|发送"></button></div>
 <output id=reply></output>
 </form>
 <nav hidden>
 <button id=mic></button>
-<button id=whisper data-icon=lock data-t="Whisper|对内说"></button>
+<button id=whisper hidden data-i=lock data-t="Whisper|对内说"></button>
 <button id=cam></button>
 <button id=share></button>
 <button id=record></button>
 <button id=hand></button>
-<button id=copy data-icon=copy data-t="Invite|邀请"></button>
+<button id=copy data-i=copy data-t="Invite|邀请"></button>
 <button id=people></button>
-<button id=chat data-icon=chat data-t="Chat|聊天"></button>
+<button id=chat data-i=chat data-t="Chat|聊天"></button>
 <button id=leave></button>
 </nav>
 </body>

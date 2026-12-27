@@ -203,6 +203,25 @@ fn dimensions(w: usize, h: usize) -> Result<usize, FrameError> {
         .ok_or(FrameError::Dimensions)
 }
 
+// Avoid a non-inlined clamp per channel in dev builds of the Makepad UI.
+#[inline(always)]
+fn video_channel(value: i32) -> u32 {
+    match value >> 8 {
+        ..0 => 0,
+        256.. => 255,
+        byte => byte as u32,
+    }
+}
+
+#[inline(always)]
+fn bgra(y: u8, cr: i32, cg: i32, cb: i32) -> u32 {
+    let l = (i32::from(y) - 16) * 298 + 128;
+    let r = video_channel(l + cr);
+    let g = video_channel(l + cg);
+    let b = video_channel(l + cb);
+    0xff000000 | r << 16 | g << 8 | b
+}
+
 impl VideoTexture {
     pub fn texture(&self) -> Option<&Texture> {
         self.texture.as_ref()
@@ -256,23 +275,42 @@ impl VideoTexture {
             _ => return Err(FrameError::Rotation),
         };
         self.upload(cx, width, height, |data| {
+            if frame.rotation_deg == 0 {
+                // Each NV12 chroma pair covers a 2x2 block. Walk consecutive
+                // pixel pairs in both rows without rotating or masking indices.
+                for ((rows, luma), chroma) in data
+                    .chunks_exact_mut(2 * w)
+                    .zip(frame.y_plane.chunks_exact(2 * w))
+                    .zip(frame.uv_plane.chunks_exact(w))
+                {
+                    let (top, bottom) = rows.split_at_mut(w);
+                    let top = top.as_chunks_mut::<2>().0;
+                    let bottom = bottom.as_chunks_mut::<2>().0;
+                    let (y0, y1) = luma.split_at(w);
+                    let y0 = y0.as_chunks::<2>().0;
+                    let y1 = y1.as_chunks::<2>().0;
+                    for (i, &[u, v]) in chroma.as_chunks::<2>().0.iter().enumerate() {
+                        let u = i32::from(u) - 128;
+                        let v = i32::from(v) - 128;
+                        let (cr, cg, cb) = (409 * v, -100 * u - 208 * v, 516 * u);
+                        top[i] = [bgra(y0[i][0], cr, cg, cb), bgra(y0[i][1], cr, cg, cb)];
+                        bottom[i] = [bgra(y1[i][0], cr, cg, cb), bgra(y1[i][1], cr, cg, cb)];
+                    }
+                }
+                return;
+            }
             for (y, line) in frame.y_plane.chunks_exact(w).enumerate() {
                 let uv = &frame.uv_plane[(y / 2) * w..];
                 for (x, &luma) in line.iter().enumerate() {
                     let u = i32::from(uv[x & !1]) - 128;
                     let v = i32::from(uv[x | 1]) - 128;
-                    let l = (i32::from(luma) - 16) * 298 + 128;
-                    let channel = |s: i32| ((l + s) >> 8).clamp(0, 255) as u32;
                     let i = match frame.rotation_deg {
                         90 => x * h + h - 1 - y,
                         180 => n - 1 - y * w - x,
                         270 => (w - 1 - x) * h + y,
                         _ => y * w + x,
                     };
-                    data[i] = 0xff000000
-                        | channel(409 * v) << 16
-                        | channel(-100 * u - 208 * v) << 8
-                        | channel(516 * u);
+                    data[i] = bgra(luma, 409 * v, -100 * u - 208 * v, 516 * u);
                 }
             }
         });
@@ -331,6 +369,7 @@ pub(crate) fn tile(
     who: Option<&ParticipantSummary>,
     frame: Option<&VideoTexture>,
     share: bool,
+    gallery: bool,
     zoom: Zoom,
 ) {
     let Some(mut v) = tile.borrow_mut() else {
@@ -383,7 +422,9 @@ pub(crate) fn tile(
             ParticipantRole::Member => "",
         };
         set_identity(cx, &v, &p.display_name, p.audio_muted);
-        let caption = if share {
+        let caption = if share && gallery {
+            format!("{} 正在共享屏幕", p.display_name)
+        } else if share {
             format!("{} 正在共享屏幕 · 滚轮/双指缩放", p.display_name)
         } else {
             format!("{}{role}", p.display_name)

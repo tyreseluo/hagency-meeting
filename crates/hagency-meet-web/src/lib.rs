@@ -2,6 +2,8 @@
 //! Edit the assets in `src/`, then run `sh bundle.sh` in this crate to refresh `assets/`.
 //! Building and serving a checkout requires no JavaScript tooling.
 
+#![forbid(unsafe_code)]
+
 pub const INDEX_HTML: &str = include_str!("../assets/index.html");
 pub const STYLES_CSS: &str = include_str!("../assets/styles.css");
 pub const APP_JS: &str = include_str!("../assets/app.js");
@@ -68,7 +70,7 @@ mod tests {
             "netPop",
             "jitterBufferTarget",
             "playoutDelayHint",
-            "maintain-resolution",
+            "balanced",
             "640,10",
             "simcam",
             "-screen",
@@ -149,9 +151,57 @@ mod tests {
     }
 
     #[test]
+    fn guests_have_no_synthetic_agents_or_debug_controls() {
+        let source = include_str!("app.js");
+        for id in ["whisper", "agents", "private", "demo"] {
+            assert!(INDEX_HTML.contains(&format!("id={id} hidden")), "{id}");
+        }
+        for code in [source, APP_JS] {
+            assert!(code.contains("HAGENCY_PERSONAL_AGENTS"));
+            for name in ["Claude", "WorkBuddy", "Muse", "Grok Bot"] {
+                assert!(!code.contains(name), "unexpected default agent {name}");
+            }
+        }
+        assert!(source.contains("if (!availableAgents.size) return;"));
+        assert!(source.contains("!flag('demo') && !flag('sim')"));
+        assert!(source.contains("agentBadge(p,el('b'))"));
+    }
+
+    #[test]
+    fn smooth_screen_sharing_and_video_negotiation() {
+        let source = include_str!("app.js");
+        for marker in [
+            "cap=ideal=>({ideal,max:ideal})",
+            "frameRate:cap(60)",
+            "width:cap(1920)",
+            "height:cap(1080)",
+            "maxFramerate=share?60:30",
+            "maxBitrate=share?6_000_000:2_000_000",
+            "degradationPreference='balanced'",
+            "track.onended = () => stop(k)",
+            "framesPerSecond",
+            "part=preferVideoSdp(part)",
+        ] {
+            assert!(source.contains(marker), "missing {marker}");
+        }
+        assert!(!APP_JS.contains("maintain-resolution"));
+        assert!(!APP_JS.contains("contentHint"));
+        assert!(STYLES_CSS.contains("object-fit:contain"));
+    }
+
+    #[test]
     fn javascript_syntax_when_node_is_available() {
+        node(&["--check", "assets/app.js"]);
+    }
+
+    #[test]
+    fn h264_and_retransmission_order_when_node_is_available() {
+        node(&["tests/codecs.cjs"]);
+    }
+
+    fn node(args: &[&str]) {
         let output = Command::new("node")
-            .args(["--check", "assets/app.js"])
+            .args(args)
             .current_dir(env!("CARGO_MANIFEST_DIR"))
             .output();
         match output {

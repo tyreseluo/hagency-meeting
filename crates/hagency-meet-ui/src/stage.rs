@@ -233,7 +233,7 @@ script_mod! {
                     draw_bg +: {color: #x1B2636F2 border_color: #x334257 border_size: 1 border_radius: 5.0}
                     media := View{width: Fit height: 50 spacing: 6 align: Center
                         mute := StageToolBtn{text: "对外麦" draw_icon +: {svg: MeetGlyph.mic_off color: #xF87171} draw_bg +: {off_state: 1.}}
-                        whisper_btn := StageToolBtn{text: "对内说" draw_icon +: {svg: MeetGlyph.sparkles} draw_bg +: {highlight: 1.}}
+                        whisper_btn := StageToolBtn{visible: false text: "对内说" draw_icon +: {svg: MeetGlyph.sparkles} draw_bg +: {highlight: 1.}}
                         camera := StageToolBtn{text: "开启视频" draw_icon +: {svg: MeetGlyph.video_off color: #xF87171} draw_bg +: {off_state: 1.}}
                         share := StageToolBtn{text: "共享屏幕" draw_icon +: {svg: MeetGlyph.monitor_up} draw_bg +: {highlight: 1.}}
                         record_btn := StageToolBtn{text: "录制" draw_icon +: {svg: MeetGlyph.disc} draw_bg +: {highlight: 1.}}
@@ -327,6 +327,7 @@ struct Stage {
     security: MeetingSecurity,
     participants: Vec<ParticipantSummary>,
     early_share: Option<(ParticipantSummary, Instant)>,
+    early_cameras: HashMap<String, Instant>,
     waiting: Vec<(String, String)>,
     local_peer: Option<String>,
     local_role: ParticipantRole,
@@ -373,6 +374,7 @@ impl Default for Stage {
             security: Default::default(),
             participants: Default::default(),
             early_share: None,
+            early_cameras: HashMap::new(),
             waiting: Default::default(),
             local_peer: Default::default(),
             local_role: ParticipantRole::Member,
@@ -833,7 +835,20 @@ impl MeetingStageView {
             self.refresh_members(cx);
         }
     }
+    pub(super) fn expire_early_cameras(&mut self, now: Instant) {
+        let frames = &mut self.state.frames;
+        self.state.early_cameras.retain(|id, last| {
+            if now.saturating_duration_since(*last).as_secs() >= 3 {
+                frames.remove(&(id.clone(), false));
+                return false;
+            }
+            true
+        });
+    }
+
     pub fn set_participants(&mut self, cx: &mut Cx, peers: Vec<ParticipantSummary>) {
+        // An unmute arriving before the next draw must not revive expired pixels.
+        self.expire_early_cameras(Instant::now());
         let previous = &self.state.participants;
         let changed = previous.len() != peers.len()
             || previous
@@ -858,6 +873,12 @@ impl MeetingStageView {
         self.state
             .levels
             .retain(|id, _| peers.iter().any(|p| p.peer_id == *id));
+        // Only muted -> muted updates (e.g. speaking levels) keep a pending
+        // frame. Unmute promotes it to live video, and a fresh mute discards it.
+        self.state.early_cameras.retain(|id, _| {
+            previous.iter().any(|p| p.peer_id == *id && p.video_muted)
+                && peers.iter().any(|p| p.peer_id == *id && p.video_muted)
+        });
         let early = self.state.early_share.as_ref().map(|(p, _)| &p.peer_id);
         self.state.frames.retain(|(id, share), _| {
             (*share && early == Some(id))
@@ -866,7 +887,7 @@ impl MeetingStageView {
                         && if *share {
                             p.screen_sharing
                         } else {
-                            !p.video_muted
+                            !p.video_muted || self.state.early_cameras.contains_key(id)
                         }
                 })
         });
@@ -937,12 +958,24 @@ impl MeetingStageView {
                 *last = Instant::now();
             }
         }
-        if self.visible_tracks().contains(&key) {
+        // An IDR can beat PeerMediaUpdated. Cache it for a visible slot
+        // even while muted. The tile still waits for the unmute signal.
+        if let Some((peer, share)) = self
+            .visible_slots()
+            .into_iter()
+            .find(|(peer, share)| peer.peer_id == frame.peer_id && *share == frame.is_screen_share)
+        {
+            let early = !share && peer.video_muted;
             self.state
                 .frames
                 .entry(key)
                 .or_default()
                 .upload_nv12(cx, frame)?;
+            if early {
+                self.state
+                    .early_cameras
+                    .insert(frame.peer_id.clone(), Instant::now());
+            }
             self.redraw(cx);
         }
         Ok(())
@@ -953,7 +986,9 @@ impl MeetingStageView {
     pub fn visible_tracks(&self) -> Vec<(String, bool)> {
         self.visible_slots()
             .into_iter()
-            .filter(|(p, share)| *share || !p.video_muted)
+            .filter(|(p, share)| {
+                *share || !p.video_muted || self.state.early_cameras.contains_key(&p.peer_id)
+            })
             .map(|(p, share)| (p.peer_id.clone(), share))
             .collect()
     }
@@ -976,7 +1011,9 @@ impl MeetingStageView {
     fn pages(&self) -> usize {
         let count = self.state.participants.len();
         if self.state.gallery {
-            count.div_ceil(9).max(1)
+            (count + usize::from(self.presenter().is_some()))
+                .div_ceil(9)
+                .max(1)
         } else {
             let has_share = self.presenter().is_some();
             count
@@ -989,11 +1026,13 @@ impl MeetingStageView {
         let peers = &self.state.participants;
         let page = self.state.page.min(self.pages() - 1);
         if self.state.gallery {
-            return peers
-                .iter()
+            return self
+                .presenter()
+                .into_iter()
+                .map(|p| (p, true))
+                .chain(peers.iter().map(|p| (p, false)))
                 .skip(page * 9)
                 .take(9)
-                .map(|p| (p, false))
                 .collect();
         }
         let share = self.presenter();
@@ -1151,10 +1190,15 @@ impl MeetingStageView {
             };
             self.set_audio_route(cx, route);
             cx.action(MeetUiAction::SetAudioRoute(route));
-        } else if clicked(id!(finish_whisper_btn)) || clicked(id!(whisper_btn)) {
+        } else if clicked(id!(finish_whisper_btn))
+            || (clicked(id!(whisper_btn)) && !self.state.advisor.personal.is_empty())
+        {
             let start = !clicked(id!(finish_whisper_btn))
                 && !self.state.whispering
                 && !self.state.whisper_key;
+            if start && !self.require_whisper_recipient(cx) {
+                return;
+            }
             self.state.whisper_key = false;
             cx.action(MeetUiAction::SetPrivateWhisper(start));
         } else if clicked(id!(mute)) {
@@ -1494,6 +1538,9 @@ impl MeetingStageView {
         };
         let tracks = self.visible_tracks();
         self.state.frames.retain(|key, _| tracks.contains(key));
+        self.state
+            .early_cameras
+            .retain(|id, _| tracks.iter().any(|(peer, share)| !share && peer == id));
         let slots: Vec<_> = self
             .visible_slots()
             .into_iter()
@@ -1539,6 +1586,7 @@ impl MeetingStageView {
                 Some(&peer),
                 self.state.frames.get(&key),
                 share,
+                self.state.gallery,
                 zoom,
             );
         }
@@ -1564,12 +1612,24 @@ impl Widget for MeetingStageView {
         if self.start_whisper(cx, event) {
             return;
         }
-        if self.state.gallery && self.pages() > 1 && self.widget(cx, ids!(canvas)).visible() {
+        if self.state.gallery && self.widget(cx, ids!(canvas)).visible() {
             let board = self.widget(cx, ids!(board)).area();
             if let Hit::FingerUp(e) = event.hits(cx, board) {
                 let delta = e.abs - e.abs_start;
                 if !e.cancelled && delta.x.abs() > 48. && delta.x.abs() > delta.y.abs() * 1.5 {
                     self.change_page(cx, delta.x < 0.);
+                } else if !e.cancelled
+                    && delta.length() <= 12.
+                    && self.state.page == 0
+                    && self.presenter().is_some()
+                {
+                    // The share leads the first page, ahead of the presenter's camera.
+                    let tile = self.widget(cx, ids!(board.main_tile)).area().rect(cx);
+                    if tile.contains(e.abs_start) && tile.contains(e.abs) {
+                        self.state.gallery = false;
+                        self.state.page = 0;
+                        self.redraw(cx);
+                    }
                 }
             }
         }
@@ -1592,7 +1652,10 @@ impl Widget for MeetingStageView {
         {
             self.state.early_share = None;
         }
-        if self.state.early_share.is_some() && self.state.timer.0 == 0 {
+        self.expire_early_cameras(Instant::now());
+        if (self.state.early_share.is_some() || !self.state.early_cameras.is_empty())
+            && self.state.timer.0 == 0
+        {
             self.state.timer = cx.start_timeout(1.);
         }
         if let Some(start) = self.state.start {

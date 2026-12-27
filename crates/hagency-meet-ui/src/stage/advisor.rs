@@ -7,7 +7,7 @@ pub(super) struct Advisor {
     state: UiAdvisorState,
     thinking_since: Option<Instant>,
     replies: VecDeque<WidgetRef>,
-    personal: Vec<(UiPersonalAgentOption, WidgetRef)>,
+    pub(super) personal: Vec<(UiPersonalAgentOption, WidgetRef)>,
     cards: Vec<(UiAgentTaskProposal, WidgetRef)>,
 }
 
@@ -61,6 +61,8 @@ impl MeetingStageView {
             }
             chips.push((agent, row));
         }
+        self.widget(cx, ids!(whisper_btn))
+            .set_visible(cx, !chips.is_empty());
         self.widget(cx, ids!(personal_card))
             .set_visible(cx, !chips.is_empty());
         let active = chips.iter().filter(|(agent, _)| agent.active).count();
@@ -68,6 +70,9 @@ impl MeetingStageView {
             .set_text(cx, &format!("已带 {active} 个个人 Agent 入会"));
         let rows = chips.iter().map(|(_, row)| row.clone()).collect();
         self.state.advisor.personal = chips;
+        if active == 0 {
+            self.stop_unaddressed_whisper(cx);
+        }
         replace_rows(cx, self.view(cx, ids!(personal_chips)), rows);
         self.redraw(cx);
     }
@@ -200,6 +205,28 @@ impl MeetingStageView {
                     agent_id: agent.id.clone(),
                     active: !agent.active,
                 });
+                // Revoke the last recipient immediately. Enabling a recipient
+                // still requires a confirmed roster from the host.
+                if agent.active
+                    && !self
+                        .state
+                        .advisor
+                        .personal
+                        .iter()
+                        .any(|(other, _)| other.active && other.id != agent.id)
+                {
+                    let options = self
+                        .state
+                        .advisor
+                        .personal
+                        .iter()
+                        .map(|(option, _)| UiPersonalAgentOption {
+                            active: false,
+                            ..option.clone()
+                        })
+                        .collect();
+                    self.set_personal_agents(cx, options);
+                }
                 return;
             }
         }
