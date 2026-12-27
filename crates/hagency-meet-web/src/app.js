@@ -65,8 +65,8 @@ function icon(node, key, pair, off=false) {
 function translate() {
   document.documentElement.lang = zh ? 'zh-CN' : 'en';
   langButton.textContent = zh ? 'EN' : '中文';
-  for (const n of document.querySelectorAll('[data-t],[data-icon]')) {
-    if (n.dataset.icon) icon(n,n.dataset.icon,n.dataset.t);
+  for (const n of document.querySelectorAll('[data-t],[data-i]')) {
+    if (n.dataset.i) icon(n,n.dataset.i,n.dataset.t);
     else n.textContent = t(n.dataset.t);
   }
   for (const [field,label] of [[hostPin,'Host PIN|主持人密码'],[searchBox,'Search members|搜索参会成员'],[composer,'Message all|发送给所有人']])
@@ -109,7 +109,7 @@ const hash = new URLSearchParams(location.hash.slice(1));
 const raw = location.pathname.match(/^\/j\/([^/]+)\/?$/)?.[1] ||
   parsed.searchParams.get('code') || hash.get('roomId') || '';
 const code = raw.replace(/[- ]/g,'');
-const params=parsed.searchParams;
+const params=parsed.searchParams, flag=k=>params.get(k)==='1';
 if (params.has('pwd') || hash.has('pwd')) {
   params.delete('pwd');
   if (hash.has('pwd')) {
@@ -375,7 +375,8 @@ function avatar(node,name) {
   node.textContent=Array.from(name.trim())[0]?.toUpperCase() || 'H';
 }
 const sim = $('sim');
-sim.checked = params.get('simcam')==='1';
+$('demo').hidden=!flag('demo') && !flag('sim');
+sim.checked = flag('simcam');
 // The camera, presentation and recording all use a 16:9 canvas.
 function surface(width) {
   const c=el('canvas');
@@ -391,21 +392,16 @@ function animation(width,fps,draw) {
   const timer=setInterval(()=>track.readyState==='ended'?clearInterval(timer):paint(),1000/fps);
   return track;
 }
-function title(g,text,x,y,size,color='white') {
-  g.fillStyle=color;
-  g.font='600 '+size+'px system-ui';
-  g.fillText(text,x,y);
-}
-function demoCamera(g,t) {
+// Share test artwork across the two synthetic streams, including a
+// moving progress bar to make dropped frames easy to spot.
+function demoFrame(g,t) {
+  const w=g.canvas.width;
   g.fillStyle='#101722';
-  g.fillRect(0,0,320,180);
-  g.fillStyle='#09616f';
-  for (let x=0;x<320;x++) {
-    g.fillRect(x,132+18*Math.sin(x/48+t),1,70);
-  }
-  title(g,'Hagency Meeting',16,24,14,'#72d3df');
-  title(g,new Date().toTimeString().slice(0,8),240,24,12);
-  title(g,nickname.value.slice(0,16),16,84,24);
+  g.fillRect(0,0,w,w);
+  g.fillStyle='#72d3df';
+  g.fillRect(0,w*.45,t*100%w,4);
+  g.font=w/16+'px system-ui';
+  g.fillText(w===320?nickname.value:meeting.title,16,w/6,w-32);
 }
 // The mix follows the live mic meters as tracks change.
 let recorder, mix;
@@ -621,7 +617,7 @@ async function getDevice(k, flip=false) {
   if (local[k]) setTrack(k,null);
   if (k==='video' && sim.checked) {
     try {
-      setTrack(k,animation(320,15,demoCamera));
+      setTrack(k,animation(320,15,demoFrame));
     } catch {
       stop(k);
       toast('No demo camera|演示不可用');
@@ -665,16 +661,7 @@ sim.onchange=()=>{
 $('switch').onclick = $('flip').onclick = () => {
   if (canFlip()) getDevice('video',true);
 };
-// Draw a self-contained presentation. The figures use live participant state.
 let sharing=false;
-function presentation(g,t) {
-  g.fillStyle='#101722';
-  g.fillRect(0,0,640,360);
-  title(g,'Hagency Meeting · Pure-Rust SFU',30,48,23);
-  const labels=floor(t/6)%2?[peers.size+' people',tiles.size+' tiles',clockNode.textContent]:['WebRTC','Rust SFU','Clients'];
-  labels.forEach((text,i)=>title(g,text,36+196*i,180,24,'#72d3df'));
-  title(g,'➤',75+230*(1-Math.cos(t)),220,24);
-}
 $('stopShare').onclick = () => stop('screen');
 const modal=$('takeover');
 function promptShare(text,accept,label) {
@@ -703,13 +690,11 @@ $('share').onclick = () => {
 async function capture(approved=false) {
   const serial=++seq.screen;
   sharing=true;
-  const demo=params.get('simscreen')==='1' || !md?.getDisplayMedia;
+  const demo=flag('simscreen') || !md?.getDisplayMedia;
   try {
-    const limit=ideal=>({ideal,max:ideal});
-    const track=demo ? animation(640,10,presentation) :
-      (await md.getDisplayMedia({video:{cursor:'always',frameRate:limit(30),width:limit(1920),height:limit(1080)},audio:false})).getVideoTracks()[0];
+    const track=demo ? animation(640,10,demoFrame) :
+      (await md.getDisplayMedia({video:{cursor:'always',frameRate:{ideal:60,max:60},width:{ideal:1920,max:2560},height:{ideal:1080,max:1440}},audio:false})).getVideoTracks()[0];
     if (serial!==seq.screen) return track.stop();
-    try { track.contentHint='detail'; } catch {}
     setTrack('screen',track);
     $('demoLabel').hidden=!demo;
   } catch (e) {
@@ -840,8 +825,7 @@ function connect(result) {
         }
         if (!peers.has(self)) peers.set(self,result.self_participant || {peer_id:self,display_name:nickname.value});
         if (page!=='stage') show('stage');
-        if (!agents.length) agents=me().personal_agents||[];
-        syncAgents();
+        syncAgents(agents.length?agents:me().personal_agents);
         if (me().unmute_blocked) mute(me());
         updateMedia();
         controls();
@@ -917,7 +901,11 @@ function connect(result) {
 }
 const panel=$('agents'), privateBar=$('private'), input=$('instruction'), reply=$('reply');
 let privateMode=false, speech, tail;
-for (const name of ['Claude','WorkBuddy','Muse','Grok Bot']) {
+const supplied=window.HAGENCY_PERSONAL_AGENTS;
+const availableAgents=new Set(Array.isArray(supplied)?
+  supplied.map(s=>typeof s==='string' && s.trim()).filter(Boolean):[]);
+$('whisper').hidden=panel.hidden=!availableAgents.size;
+for (const name of availableAgents) {
   const item=el('label',name), check=el('input');
   check.type='checkbox';
   check.value=name;
@@ -926,11 +914,12 @@ for (const name of ['Claude','WorkBuddy','Muse','Grok Bot']) {
 }
 panel.onchange=()=>{
   reply.textContent='';
-  agents=Array.from(panel.querySelectorAll(':checked'),n=>n.value);
-  syncAgents();
+  syncAgents(Array.from(panel.querySelectorAll(':checked'),n=>n.value));
   render();
 };
-function syncAgents() {
+function syncAgents(selected) {
+  if (!availableAgents.size) return;
+  agents=[...availableAgents].filter(name=>selected?.includes(name));
   for (const n of panel.querySelectorAll('input')) n.checked=agents.includes(n.value);
   Object.assign(me(),{personal_agents:agents,personal_agent_count:agents.length});
   send('update_personal_agents',{agents});
@@ -948,10 +937,9 @@ function instruct(text) {
   const answer=value=>{
     if (privateMode && agents===recipients) reply.textContent=recipients.join(', ')+' · '+value;
   };
-  // Answer meeting context questions offline. A connected companion can reply via answer().
-  answer(/elapsed|duration|时长|多久/i.test(text)?clockNode.textContent:
-    /attendees|谁在|参会人/i.test(text)?[...peers.values()].map(p=>p.display_name).join(', '):
-    t('Local note|本地指令')+' · '+text);
+  reply.textContent='';
+  if (/attendees|谁在|参会人/i.test(text)) answer([...peers.values()].map(p=>p.display_name).join(', '));
+  if (/elapsed|duration|时长|多久/i.test(text)) answer(clockNode.textContent);
   window.dispatchEvent(new CustomEvent('hagency-whisper',{detail:{agents:[...agents],text,answer}}));
   input.value='';
 }
@@ -966,7 +954,7 @@ function endWhisper() {
   $('list').prepend(panel);
 }
 $('whisper').onclick=()=>{
-  if (!self) return;
+  if (!self || !availableAgents.size) return;
   if (privateMode) {
     speech?.abort();
     speech=null;
@@ -1145,6 +1133,7 @@ function startRTC(iceServers) {
     const mid='a=mid:'+slots.screen.mid+'\r\n';
     // Keep the browser's track identifier but normalize the stream on this m-line.
     const sdp=desc.sdp.split('\nm=').map(part=>{
+      if (part.startsWith('video ')) part=preferVideoSdp(part);
       if (!part.includes(mid)) return part;
       let msid='';
       if (local.screen && !part.includes('a=msid:')) msid='a=msid:'+id+' '+local.screen.id+'\r\n';
@@ -1179,10 +1168,10 @@ function startRTC(iceServers) {
       const sender=slots[k].sender, params=sender.getParameters();
       const share=k==='screen';
       for (const enc of params.encodings) {
-        enc.maxFramerate=30;
-        enc.maxBitrate=share?3000000:1500000;
+        enc.maxFramerate=share?60:30;
+        enc.maxBitrate=share?6_000_000:2_000_000;
       }
-      if (share) params.degradationPreference='maintain-resolution';
+      if (share) params.degradationPreference='balanced';
       await sender.setParameters(params);
     } catch {} // Optional encoder preferences must never interrupt publishing.
   }
@@ -1256,14 +1245,36 @@ function startRTC(iceServers) {
     }
   } catch { toast(unavailableRTC); }
 }
+// Sort primaries stably, then attach any RTX payloads to their apt.
+// Browser capabilities may expose a single generic RTX without payload IDs.
+function videoOrder(items, id, h264, fmtp) {
+  const rank=item=>{
+    if (!h264(item)) return 4;
+    const line=fmtp(item);
+    if (!/packetization-mode=1\b/i.test(line)) return 3;
+    return /profile-level-id=42e0/i.test(line)?0:/profile-level-id=4200/i.test(line)?1:2;
+  };
+  const order=[...items].sort((a,b)=>rank(a)-rank(b));
+  const base=item=>{
+    const apt=/\bapt=(\d+)/i.exec(fmtp(item))?.[1];
+    return apt && items.find(c=>String(id(c))===apt) || item;
+  };
+  return [...order].sort((a,b)=>order.indexOf(base(a))-order.indexOf(base(b)));
+}
 function preferH264(slot) {
-  // Prefer the same constrained-baseline profile as the native clients, retaining VP8.
   try {
-    const codecs = RTCRtpSender.getCapabilities('video').codecs;
-    const match = c => /H264/i.test(c.mimeType) && /profile-level-id=42e01f/i.test(c.sdpFmtpLine)
-      && /packetization-mode=1/.test(c.sdpFmtpLine);
-    slot.setCodecPreferences(codecs.sort((a,b)=>match(b)-match(a)));
-  } catch {} // Some browsers only support their default codec order.
+    const codecs=window.RTCRtpReceiver?.getCapabilities?.('video')?.codecs ||
+      window.RTCRtpSender?.getCapabilities?.('video')?.codecs || [];
+    slot.setCodecPreferences(videoOrder(codecs,c=>c.preferredPayloadType??c.payloadType,
+      c=>/^video\/H264$/i.test(c.mimeType),c=>c.sdpFmtpLine));
+  } catch {} // describe() applies the same order even if this API rejects it.
+}
+function preferVideoSdp(part) {
+  const formats={},h264={};
+  for (const [,pt,line] of part.matchAll(/^a=fmtp:(\d+) (.*)/gm)) formats[pt]=line;
+  for (const [,pt] of part.matchAll(/^a=rtpmap:(\d+) H264\//gim)) h264[pt]=true;
+  return part.replace(/^(video \S+ \S+ )(.+)/,(_,prefix,ids)=>
+    prefix+videoOrder(ids.trim().split(/\s+/),pt=>pt,pt=>h264[pt],pt=>formats[pt]).join(' '));
 }
 function receive({track,streams,transceiver},slides) {
   if (remote.has(track)) return;
@@ -1334,12 +1345,12 @@ function monitor(rtc) {
     try {
       const stats=await rtc.getStats();
       if (pc!==rtc) return;
-      let pair,fallback,jitter=0,tx=0,rx=0,sent=0,received=0,lost=0,remoteLost=0,video;
+      let pair,fallback,jitter=0,tx=0,rx=0,sent=0,received=0,lost=0,remoteLost=0,video,fps;
       for (const r of stats.values()) {
         const old=last?.get(r.id);
         const delta=k=>max(0,r[k]-old?.[k]||0);
         const elapsed=r.timestamp-old?.timestamp;
-        const rate=k=>elapsed>0?delta(k)*.008/elapsed:0;
+        const rate=(k,scale=.008)=>elapsed>0?delta(k)*scale/elapsed:0;
         switch (r.type) {
           case 'transport': pair ||= stats.get(r.selectedCandidatePairId); break;
           case 'candidate-pair': if (r.nominated && r.state==='succeeded') fallback=r; break;
@@ -1356,7 +1367,10 @@ function monitor(rtc) {
             lost+=delta('packetsLost');
             jitter=max(jitter,r.jitter||0);
         }
-        if ((r.type==='inbound-rtp'||r.type==='outbound-rtp') && r.frameWidth>(video?.frameWidth||0)) video=r;
+        if ((r.type==='inbound-rtp'||r.type==='outbound-rtp') && r.frameWidth>(video?.frameWidth||0)) {
+          video=r;
+          fps=r.framesPerSecond??rate(r.framesDecoded==null?'framesEncoded':'framesDecoded',1000);
+        }
       }
       const baseline=!last;
       last=stats;
@@ -1366,7 +1380,7 @@ function monitor(rtc) {
       if (rtt==null) return quality();
       avg=[rtt*1000,jitter*1000,min(100,100*remoteLost/(sent||1)),100*lost/(received+lost||1),tx,rx]
         .map((v,i)=>avg?.[i]!=null?avg[i]*.7+v*.3:v);
-      quality(avg,video?video.frameWidth+'×'+video.frameHeight+' @ '+round(video.framesPerSecond||0)+'fps':'—',
+      quality(avg,video?video.frameWidth+'×'+video.frameHeight+' @ '+round(fps)+'fps':'—',
         candidate?.protocol?candidate.protocol.toUpperCase()+' '+candidate.candidateType:'—');
       // The first report has no packet or byte deltas to smooth.
       if (baseline) avg.length=2;
@@ -1483,6 +1497,13 @@ function person(name) {
   item.append(badge);
   return item;
 }
+function agentBadge(p,bot) {
+  const count=p.personal_agent_count;
+  bot.hidden=!(count>0);
+  bot.textContent=bot.hidden?'':'✦ '+count+' Agent';
+  bot.title=(p.personal_agents||[]).join(', ');
+  return bot;
+}
 function row(p,name,role) {
   const id=p.peer_id;
   const item=person(p.display_name);
@@ -1490,7 +1511,7 @@ function row(p,name,role) {
   const caption=el('span',name);
   caption.title=name;
   const tags=el('small');
-  tags.append(el('b',role));
+  tags.append(el('b',role),' ',agentBadge(p,el('b')));
   if (p.unmute_blocked) tags.append(el('strong',t('Blocked|已禁麦'),'off'));
   const icons=el('span','','icons');
   for (const [on,key,label] of [
@@ -1583,9 +1604,7 @@ function render() {
       tiles.set(id,box);
     }
     const [badge,v,label,bot] = box.children;
-    bot.hidden=!(p.personal_agent_count>0);
-    bot.textContent=bot.hidden?'':'✦ '+p.personal_agent_count+' Agent';
-    bot.title=(p.personal_agents||[]).join(', ');
+    agentBadge(p,bot);
     avatar(badge,p.display_name);
     v.hidden = !track || track.muted;
     toggle(v,'mirror',!screen && (id===self || !self) && !sim.checked && facing==='user');
@@ -1637,6 +1656,11 @@ function layout() {
   }
   const spot = (pinShare || !gallery) && tiles.size>1;
   toggle(stage,'spot',spot);
+  if (screen) screen.onclick=spot?null:()=>{
+    pinShare=true;
+    controls();
+    layout();
+  };
   // Keep media elements mounted across roster and speaking-level updates.
   for (const box of tiles.values()) {
     const active=spot && box===focus;
@@ -1650,7 +1674,7 @@ function layout() {
     }
   }
   if (spot) {
-    focus.style.width=min(hero.clientWidth,hero.clientHeight*16/9)+'px';
+    focus.style.width=focus===screen?'':min(hero.clientWidth,hero.clientHeight*16/9)+'px';
     return;
   }
   const n=tiles.size;

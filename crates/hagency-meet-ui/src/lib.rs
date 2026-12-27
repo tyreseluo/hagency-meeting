@@ -3,6 +3,8 @@
 //! Exports `script_mod(vm)` and high-level actions/widgets consumed by `hagency-desktop`
 //! across macOS, Windows, Linux, iOS, Android, and OpenHarmony (`ohos`).
 
+#![forbid(unsafe_code)]
+
 use hagency_meet_proto::{GuestJoinPolicy, HostControlCommand, MeetingInfo};
 use hagency_rtc::AudioOutputRoute;
 use makepad_widgets::*;

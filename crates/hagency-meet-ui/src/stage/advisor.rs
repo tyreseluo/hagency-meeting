@@ -7,7 +7,7 @@ pub(super) struct Advisor {
     state: UiAdvisorState,
     thinking_since: Option<Instant>,
     replies: VecDeque<WidgetRef>,
-    personal: Vec<(UiPersonalAgentOption, WidgetRef)>,
+    pub(super) personal: Vec<(UiPersonalAgentOption, WidgetRef)>,
     cards: Vec<(UiAgentTaskProposal, WidgetRef)>,
 }
 
@@ -61,6 +61,8 @@ impl MeetingStageView {
             }
             chips.push((agent, row));
         }
+        self.widget(cx, ids!(whisper_btn))
+            .set_visible(cx, !chips.is_empty());
         self.widget(cx, ids!(personal_card))
             .set_visible(cx, !chips.is_empty());
         let active = chips.iter().filter(|(agent, _)| agent.active).count();

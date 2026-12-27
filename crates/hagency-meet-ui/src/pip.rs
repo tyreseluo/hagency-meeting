@@ -238,6 +238,7 @@ impl Widget for MeetingMiniPipView {
             self.speaker.as_ref(),
             Some(&self.camera),
             false,
+            false,
             Default::default(),
         );
         let width = cx.peek_walk_turtle(walk).size.x;

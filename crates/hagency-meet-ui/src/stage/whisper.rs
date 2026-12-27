@@ -53,7 +53,10 @@ impl MeetingStageView {
         let Event::KeyDown(key) = event else {
             return false;
         };
-        if key.key_code != KeyCode::Space || !key.modifiers.alt {
+        if self.state.advisor.personal.is_empty()
+            || key.key_code != KeyCode::Space
+            || !key.modifiers.alt
+        {
             return false;
         }
         if self.state.whisper_key {

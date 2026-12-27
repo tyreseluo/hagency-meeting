@@ -211,6 +211,7 @@ async function refreshChecks() {
       if ((track.kind||track)==='audio') window.sender=slot.sender;
       return slot;
     };
+    window.HAGENCY_PERSONAL_AGENTS=['Claude',' WorkBuddy ',null,'',42,'Claude'];
     window.SpeechRecognition=class {
       start(){window.speech=this}
       abort(){window.speech=null}
@@ -273,6 +274,7 @@ async function refreshChecks() {
   await page.click('#people');
   await page.click('#agents summary');
   const bots=['Claude','WorkBuddy'];
+  assert.equal(await page.locator('#agents input').count(),bots.length);
   for(const name of bots)await page.check('#agents input[value="'+name+'"]');
   await page.click('#close');
   const badge=page.locator('.tile b').first();
@@ -460,7 +462,8 @@ async function refreshChecks() {
       };
     });
     meeting.locked=true;
-    await page.goto(origin+'/?code=839-204-518');
+    await page.goto(origin+'/?code=839-204-518&demo=1');
+    await check('demo');
     await check('error');
     assert(await page.isDisabled('#enter'));
     await check('refresh',false);
@@ -499,6 +502,7 @@ async function refreshChecks() {
       await page.waitForFunction(()=>document.querySelector('#audio').options.length>1);
     }
     await size('lobby');
+    await check('demo',false);
     const lang=()=>page.locator('html').getAttribute('lang');
     assert.equal(await lang(),mobile?'zh-CN':'en');
     await click('lang');
@@ -526,6 +530,8 @@ async function refreshChecks() {
     assert.equal(state.video_muted,mobile);
     assert.equal(state.audio_muted,mobile);
     await size('stage');
+    for (const id of ['whisper','agents','private']) assert(await page.evaluate(id=>document.getElementById(id).hidden,id));
+    assert(!events.some(m=>m.type==='update_personal_agents'));
     await check('connecting');
     await click('netPill');
     await check('netPop');
@@ -584,7 +590,7 @@ async function refreshChecks() {
       await page.evaluate(sdp=>rtc.setRemoteDescription({type:'answer',sdp}),reply.sdp);
       await page.waitForFunction(()=>document.querySelectorAll('#tiles video')[1].videoWidth>0);
       await size('remote');
-      assert(await page.evaluate(()=>cameraPrefs.some(p=>p.encodings.some(e=>e.maxBitrate===1500000&&e.maxFramerate===30))));
+      assert(await page.evaluate(()=>cameraPrefs.some(p=>p.encodings.some(e=>e.maxBitrate===2000000&&e.maxFramerate===30))));
       assert.deepEqual(await page.evaluate(()=>hints),[['video','jitterBufferTarget',0],['video','playoutDelayHint',0]]);
       await page.waitForFunction(()=>document.querySelector('#netPill').textContent.includes('ms'));
       await page.evaluate(()=>{
@@ -600,15 +606,23 @@ async function refreshChecks() {
       await page.locator('.screen video').dispatchEvent('wheel',{deltaY:-150});
       assert.match(await page.locator('.screen video').getAttribute('style'),/scale\(1\./);
       await size('share');
-      await page.waitForFunction(()=>preferences.some(p=>p.degradationPreference==='maintain-resolution'&&
-        p.encodings.some(e=>e.maxBitrate===3000000&&e.maxFramerate===30)));
-      assert.equal(await page.evaluate(()=>document.querySelector('.screen video').srcObject.getVideoTracks()[0].contentHint),'detail');
+      await page.waitForFunction(()=>preferences.some(p=>p.degradationPreference==='balanced'&&
+        p.encodings.some(e=>e.maxBitrate===6000000&&e.maxFramerate===60)));
+      assert.notEqual(await page.evaluate(()=>document.querySelector('.screen video').srcObject.getVideoTracks()[0].contentHint),'detail');
+      assert(await page.evaluate(()=>{
+        const tile=document.querySelector('#hero .screen'),hero=tile.parentElement;
+        return tile.offsetWidth===hero.clientWidth && tile.offsetHeight===hero.clientHeight &&
+          getComputedStyle(tile.querySelector('video')).objectFit==='contain';
+      }));
       await page.locator('.screen video').dispatchEvent('wheel',{deltaY:-3000});
       assert.match(await page.locator('.screen video').getAttribute('style'),/scale\(5\)/);
       await click('view');
       await gallery(3,2);
-      await click('view');
-      await page.waitForSelector('.screen.focus video');
+      const thumbnail = page.locator('#grid .tile.screen');
+      assert(await thumbnail.isVisible());
+      assert.equal(await thumbnail.locator('video').evaluate(v=>getComputedStyle(v).transform),'none');
+      await thumbnail.click();
+      await page.waitForSelector('#hero .screen.focus video');
       await check('sharing');
       await page.evaluate(()=>document.querySelector('.screen video').srcObject.getVideoTracks()[0].dispatchEvent(new Event('ended')));
       await check('sharing',false);
@@ -669,6 +683,9 @@ async function refreshChecks() {
     const presenter=screen_sharing=>event({type:'peer_media_updated',peer_id:'host',screen_sharing});
     presenter(true);
     await page.waitForSelector('.focus.screen');
+    await click('view');
+    await page.locator('#grid .tile.screen').click();
+    await page.waitForSelector('#hero .screen.focus');
     await click('share');
     await expectEvent('request_screen_share');
     event({type:'screen_share_request_result',approved:false,request_id:'x'});
@@ -718,6 +735,15 @@ async function refreshChecks() {
     assert.match(await page.locator('#messages').evaluate(n=>getComputedStyle(n,':before').content),/No messages yet|暂无聊天消息/);
     await click('people');
     await page.waitForSelector('#roster p:nth-child(3)');
+    event({type:'peer_agents_updated',peer_id:'host',personal_agent_count:2,personal_agents:['A','B']});
+    for (const parent of ['.tile','#roster']) {
+      const badge=page.locator(parent+' b[title="A, B"]');
+      await badge.waitFor();
+      assert.equal(await badge.textContent(),'✦ 2 Agent');
+    }
+    assert(!await page.isVisible('#agents'));
+    assert(!await page.isVisible('#whisper'));
+    event({type:'peer_agents_updated',peer_id:'host',personal_agent_count:0,personal_agents:[]});
     await size('people');
     await check('roster p:last-child strong');
     event({type:'peer_media_updated',peer_id:'other',unmute_blocked:false,audio_muted:false});
@@ -967,8 +993,8 @@ async function refreshChecks() {
     assert.equal(await page.locator('audio').count(),0);
     await click('back');
     await check('lobby');
-    await page.goto(origin+'/j/839204518?pwd=unused&simcam=1&simscreen=1');
-    assert.equal(page.url(),origin+'/j/839204518?simcam=1&simscreen=1');
+    await page.goto(origin+'/j/839204518?pwd=unused&simcam=1&simscreen=1&sim=1');
+    assert.equal(page.url(),origin+'/j/839204518?simcam=1&simscreen=1&sim=1');
     await check('lobby');
     await page.waitForFunction(()=>document.querySelector('#preview video').videoWidth===320);
     await size('demo');
@@ -1016,6 +1042,7 @@ async function refreshChecks() {
       }
       // Emulate engines that omit the stream ID on an empty video sender.
       await page.addInitScript(()=>{
+        RTCRtpTransceiver.prototype.setCodecPreferences=()=>{throw new Error('Unsupported')};
         const proto=RTCPeerConnection.prototype;
         const get=Object.getOwnPropertyDescriptor(proto,'localDescription').get;
         Object.defineProperty(proto,'localDescription',{get(){
@@ -1046,6 +1073,10 @@ async function refreshChecks() {
       await click('close');
       const first=await expectEvent('sdp_offer');
       assert(!first.sdp.includes('a=msid:self-screen'));
+      for (const video of first.sdp.split('\nm=').filter(p=>p.startsWith('video '))) {
+        const pt=video.split(' ')[3];
+        if (/ H264\//i.test(video)) assert(video.includes('a=rtpmap:'+pt+' H264/'));
+      }
       const answer=await page.evaluate(async sdp=>{
         window.rtc=new RTCPeerConnection();
         await rtc.setRemoteDescription({type:'offer',sdp});
@@ -1055,7 +1086,7 @@ async function refreshChecks() {
       event({type:'sdp_answer',sdp:answer});
       await click('share');
       await check('sharing');
-      assert.deepEqual(await page.evaluate(()=>window.displayOptions),{video:{cursor:'always',frameRate:{ideal:30,max:30},width:{ideal:1920,max:1920},height:{ideal:1080,max:1080}},audio:false});
+      assert.deepEqual(await page.evaluate(()=>window.displayOptions),{video:{cursor:'always',frameRate:{ideal:60,max:60},width:{ideal:1920,max:2560},height:{ideal:1080,max:1440}},audio:false});
       const next=await expectEvent('sdp_offer',m=>m.sdp.includes('a=msid:self-screen '));
       assert(next.sdp.split('\nm=')[3].includes('a=content:slides'));
       await click('stopShare');

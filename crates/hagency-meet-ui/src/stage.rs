@@ -233,7 +233,7 @@ script_mod! {
                     draw_bg +: {color: #x1B2636F2 border_color: #x334257 border_size: 1 border_radius: 5.0}
                     media := View{width: Fit height: 50 spacing: 6 align: Center
                         mute := StageToolBtn{text: "对外麦" draw_icon +: {svg: MeetGlyph.mic_off color: #xF87171} draw_bg +: {off_state: 1.}}
-                        whisper_btn := StageToolBtn{text: "对内说" draw_icon +: {svg: MeetGlyph.sparkles} draw_bg +: {highlight: 1.}}
+                        whisper_btn := StageToolBtn{visible: false text: "对内说" draw_icon +: {svg: MeetGlyph.sparkles} draw_bg +: {highlight: 1.}}
                         camera := StageToolBtn{text: "开启视频" draw_icon +: {svg: MeetGlyph.video_off color: #xF87171} draw_bg +: {off_state: 1.}}
                         share := StageToolBtn{text: "共享屏幕" draw_icon +: {svg: MeetGlyph.monitor_up} draw_bg +: {highlight: 1.}}
                         record_btn := StageToolBtn{text: "录制" draw_icon +: {svg: MeetGlyph.disc} draw_bg +: {highlight: 1.}}
@@ -937,7 +937,13 @@ impl MeetingStageView {
                 *last = Instant::now();
             }
         }
-        if self.visible_tracks().contains(&key) {
+        // An IDR can beat PeerMediaUpdated. Cache it for a visible slot
+        // even while muted. The tile still waits for the unmute signal.
+        if self
+            .visible_slots()
+            .iter()
+            .any(|(peer, share)| peer.peer_id == frame.peer_id && *share == frame.is_screen_share)
+        {
             self.state
                 .frames
                 .entry(key)
@@ -953,8 +959,18 @@ impl MeetingStageView {
     pub fn visible_tracks(&self) -> Vec<(String, bool)> {
         self.visible_slots()
             .into_iter()
-            .filter(|(p, share)| *share || !p.video_muted)
-            .map(|(p, share)| (p.peer_id.clone(), share))
+            .filter_map(|(p, share)| {
+                let key = (p.peer_id.clone(), share);
+                // Keep the pending camera texture across intermediate draws.
+                (share
+                    || !p.video_muted
+                    || self
+                        .state
+                        .frames
+                        .get(&key)
+                        .is_some_and(|f| f.texture().is_some()))
+                .then_some(key)
+            })
             .collect()
     }
     fn presenter(&self) -> Option<&ParticipantSummary> {
@@ -976,7 +992,9 @@ impl MeetingStageView {
     fn pages(&self) -> usize {
         let count = self.state.participants.len();
         if self.state.gallery {
-            count.div_ceil(9).max(1)
+            (count + usize::from(self.presenter().is_some()))
+                .div_ceil(9)
+                .max(1)
         } else {
             let has_share = self.presenter().is_some();
             count
@@ -989,11 +1007,13 @@ impl MeetingStageView {
         let peers = &self.state.participants;
         let page = self.state.page.min(self.pages() - 1);
         if self.state.gallery {
-            return peers
-                .iter()
+            return self
+                .presenter()
+                .into_iter()
+                .map(|p| (p, true))
+                .chain(peers.iter().map(|p| (p, false)))
                 .skip(page * 9)
                 .take(9)
-                .map(|p| (p, false))
                 .collect();
         }
         let share = self.presenter();
@@ -1151,7 +1171,9 @@ impl MeetingStageView {
             };
             self.set_audio_route(cx, route);
             cx.action(MeetUiAction::SetAudioRoute(route));
-        } else if clicked(id!(finish_whisper_btn)) || clicked(id!(whisper_btn)) {
+        } else if clicked(id!(finish_whisper_btn))
+            || (clicked(id!(whisper_btn)) && !self.state.advisor.personal.is_empty())
+        {
             let start = !clicked(id!(finish_whisper_btn))
                 && !self.state.whispering
                 && !self.state.whisper_key;
@@ -1539,6 +1561,7 @@ impl MeetingStageView {
                 Some(&peer),
                 self.state.frames.get(&key),
                 share,
+                self.state.gallery,
                 zoom,
             );
         }
@@ -1564,12 +1587,24 @@ impl Widget for MeetingStageView {
         if self.start_whisper(cx, event) {
             return;
         }
-        if self.state.gallery && self.pages() > 1 && self.widget(cx, ids!(canvas)).visible() {
+        if self.state.gallery && self.widget(cx, ids!(canvas)).visible() {
             let board = self.widget(cx, ids!(board)).area();
             if let Hit::FingerUp(e) = event.hits(cx, board) {
                 let delta = e.abs - e.abs_start;
                 if !e.cancelled && delta.x.abs() > 48. && delta.x.abs() > delta.y.abs() * 1.5 {
                     self.change_page(cx, delta.x < 0.);
+                } else if !e.cancelled
+                    && delta.length() <= 12.
+                    && self.state.page == 0
+                    && self.presenter().is_some()
+                {
+                    // The share leads the first page, ahead of the presenter's camera.
+                    let tile = self.widget(cx, ids!(board.main_tile)).area().rect(cx);
+                    if tile.contains(e.abs_start) && tile.contains(e.abs) {
+                        self.state.gallery = false;
+                        self.state.page = 0;
+                        self.redraw(cx);
+                    }
                 }
             }
         }

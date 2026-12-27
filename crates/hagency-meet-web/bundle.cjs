@@ -12,11 +12,14 @@ function run(args, input) {
 }
 
 const tree = JSON.parse(run(['acorn@8.15.0','--ecma2022','--compact'], source));
-const uses = new Map();
+const uses = new Map(), edits = [];
 function visit(node, parent) {
   if (!node || typeof node !== 'object') return;
   let {start,end} = node;
   let name, property = false;
+  // Let esbuild merge adjacent block-scoped declarations in the shipped copy.
+  if (node.type==='VariableDeclaration' && node.kind==='const')
+    edits.push({start,end:start+5,text:'let'});
   if (node.type==='MemberExpression' && !node.computed && node.property.type==='Identifier') {
     // obj.key -> obj[k], obj?.key -> obj?.[k]. Preserve the method receiver.
     name = node.property.name;
@@ -38,7 +41,7 @@ function visit(node, parent) {
 }
 visit(tree);
 
-const edits = [], ids = [], names = [];
+const ids = [], names = [];
 for (const [name,refs] of uses) {
   // Estimate a two-character variable and two brackets for each property.
   const saved = refs.reduce((n,r)=>n+r.end-r.start-(r.property?4:2),0);
