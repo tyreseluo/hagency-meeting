@@ -1,6 +1,8 @@
 //! H.264 level policy is per encoding: simulcast RIDs can have different SPSs.
 use super::{Layer, Rid, TrackInfo};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+
+const RETIRED_SSRCS: usize = 16;
 
 #[derive(Default)]
 pub(super) struct Levels(HashMap<Option<Rid>, Encoding>);
@@ -9,9 +11,10 @@ pub(super) struct Levels(HashMap<Option<Rid>, Encoding>);
 struct Encoding {
     ssrc: u32,
     h264_level_idc: Option<u8>,
-    // Old RTX or reordered packets must not cross a level transition.
-    since: Option<u64>,
-    last_sps: Option<u64>,
+    last_seq: Option<u64>,
+    retired: VecDeque<u32>,
+    // Initial out-of-band configuration differs from a broken in-band stream.
+    invalidated: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -22,20 +25,39 @@ pub(super) enum Observation {
     Invalidate,
 }
 
+// Validate the SPS prefix used for admission without attempting to decode
+// the parameter set. Reserved level values cannot authorize a grant.
+fn level_idc(header: u8, data: &[u8]) -> Result<u8, ()> {
+    if header & 0x60 == 0 {
+        return Err(());
+    }
+    match data.get(2).copied() {
+        Some(level @ (9..=13 | 20..=22 | 30..=32 | 40..=42 | 50..=52 | 60..=62)) => Ok(level),
+        _ => Err(()),
+    }
+}
+
 // Packetization-mode 1. A STAP-A can carry more than one SPS, in any
 // position. The whole aggregate must be safe to forward, not just its first NAL.
 fn sps_level(payload: &[u8]) -> Result<Option<u8>, ()> {
     let (&header, mut rest) = payload.split_first().ok_or(())?;
+    if header & 0x80 != 0 {
+        return Err(());
+    }
     match header & 31 {
-        7 => payload.get(3).copied().map(Some).ok_or(()),
+        7 => level_idc(header, rest).map(Some),
         24 => {
             let mut highest = None;
             while !rest.is_empty() {
                 let (size, data) = rest.split_at_checked(2).ok_or(())?;
                 let len = u16::from_be_bytes([size[0], size[1]]) as usize;
                 let (nal, next) = data.split_at_checked(len).ok_or(())?;
-                match nal.first().ok_or(())? & 31 {
-                    7 => highest = highest.max(Some(*nal.get(3).ok_or(())?)),
+                let (&inner, data) = nal.split_first().ok_or(())?;
+                if inner & 0x80 != 0 {
+                    return Err(());
+                }
+                match inner & 31 {
+                    7 => highest = highest.max(Some(level_idc(inner, data)?)),
                     1..=23 => {}
                     _ => return Err(()),
                 }
@@ -45,10 +67,13 @@ fn sps_level(payload: &[u8]) -> Result<Option<u8>, ()> {
         }
         28 => {
             let (&fu, data) = rest.split_first().ok_or(())?;
+            if fu & 0xc0 == 0xc0 || !(1..=23).contains(&(fu & 31)) {
+                return Err(());
+            }
             if fu & 0x9f == 0x87 {
                 // FU-A start omits the NAL header. Fail closed when even
                 // the three-byte SPS prefix is split across fragments.
-                return data.get(2).copied().map(Some).ok_or(());
+                return level_idc(header, data).map(Some);
             }
             Ok(None)
         }
@@ -71,39 +96,74 @@ impl Levels {
         });
         let reset = state.ssrc != ssrc;
         if reset {
-            *state = Encoding {
-                ssrc,
-                ..Default::default()
-            };
-        }
-        if state.since.is_some_and(|start| seq < start) {
-            return Observation::Drop;
-        }
-        let level = sps_level(payload);
-        if level != Ok(None) {
-            if state.last_sps.is_some_and(|last| seq <= last) {
+            if state.retired.contains(&ssrc) {
                 return Observation::Drop;
             }
-            state.last_sps = Some(seq);
-            let Ok(Some(level)) = level else {
-                state.since = Some(seq);
-                return if state.h264_level_idc.take().is_some() || reset {
-                    Observation::Invalidate
+            if state.retired.len() == RETIRED_SSRCS {
+                state.retired.pop_front();
+            }
+            state.retired.push_back(state.ssrc);
+            state.ssrc = ssrc;
+            state.last_seq = None;
+        }
+
+        // Strict contiguous admission, using str0m's extended sequence. A
+        // missing packet could be an SPS. Never admit the next slice using
+        // the previous level, even when a late RTX would explain the gap.
+        if state.last_seq.is_some_and(|last| seq <= last) {
+            return Observation::Drop;
+        }
+        let gap = state
+            .last_seq
+            .replace(seq)
+            .is_some_and(|last| seq != last + 1);
+        match sps_level(payload) {
+            Ok(Some(level)) => {
+                let changed = state.h264_level_idc.replace(level) != Some(level);
+                state.invalidated = false;
+                // A fresh SPS is itself a safe anchor, even after a gap.
+                if changed || reset || gap {
+                    Observation::Reconcile
                 } else {
+                    Observation::Forward
+                }
+            }
+            Ok(None) if state.invalidated => Observation::Drop,
+            Ok(None) if !reset && !gap => Observation::Forward,
+            _ => {
+                state.h264_level_idc = None;
+                if std::mem::replace(&mut state.invalidated, true) {
                     Observation::Drop
-                };
-            };
-            if state.h264_level_idc != Some(level) {
-                state.h264_level_idc = Some(level);
-                state.since = Some(seq);
-                return Observation::Reconcile;
+                } else {
+                    Observation::Invalidate
+                }
             }
         }
-        if reset {
-            Observation::Reconcile
-        } else {
-            Observation::Forward
+    }
+
+    fn candidates(requested: Layer) -> &'static [Layer] {
+        match requested {
+            Layer::High => &[Layer::High, Layer::Medium, Layer::Low],
+            Layer::Medium => &[Layer::Medium, Layer::Low],
+            Layer::Low => &[Layer::Low],
         }
+    }
+
+    // Wake the highest unmeasured encoding within the subscription budget.
+    // If all layers are too high, keep demand on the lowest for a downshift.
+    pub(super) fn probe(&self, info: &TrackInfo, requested: Layer) -> Layer {
+        if !info.simulcast() {
+            return requested;
+        }
+        Self::candidates(requested)
+            .iter()
+            .copied()
+            .find(|&layer| {
+                self.0
+                    .get(&info.rid(layer))
+                    .is_none_or(|e| e.h264_level_idc.is_none())
+            })
+            .unwrap_or(Layer::Low)
     }
 
     pub(super) fn select(
@@ -117,18 +177,18 @@ impl Levels {
         // 42e01f with asymmetry even on 1080p60/1440p60 hardware. For
         // these receivers use it as a simulcast preference, not a hard
         // single-stream cutoff. Never infer this exception for symmetric SDP.
-        let layers: &[Layer] = match requested {
-            Layer::High => &[Layer::High, Layer::Medium, Layer::Low],
-            Layer::Medium => &[Layer::Medium, Layer::Low],
-            Layer::Low => &[Layer::Low],
-        };
-        for &layer in layers {
-            let level = self.0.get(&info.rid(layer)).and_then(|e| e.h264_level_idc);
-            if level.is_some_and(|v| v <= max_level.unwrap_or(0x1f)) {
-                return Some(layer);
-            }
+        if asymmetric && !info.simulcast() {
+            let encoding = self.0.get(&info.rid(requested));
+            // Preserve ordinary out-of-band single-stream startup. Once an
+            // SPS is malformed or lost, require a new valid one even here.
+            return encoding.is_none_or(|e| !e.invalidated).then_some(requested);
         }
-        asymmetric.then_some(requested)
+        Self::candidates(requested).iter().copied().find(|&layer| {
+            self.0
+                .get(&info.rid(layer))
+                .and_then(|e| e.h264_level_idc)
+                .is_some_and(|v| v <= max_level.unwrap_or(0x1f))
+        })
     }
 }
 
@@ -166,7 +226,12 @@ mod tests {
                 Some(Layer::Low)
             );
         }
-        assert_eq!(levels.select(&info, Layer::High, Some(0x15), false), None);
+        for asymmetric in [true, false] {
+            assert_eq!(
+                levels.select(&info, Layer::High, Some(0x15), asymmetric),
+                None
+            );
+        }
     }
 
     #[test]
@@ -190,7 +255,7 @@ mod tests {
         assert_eq!(levels.observe(None, 1, 6, &low), Observation::Forward);
         assert_eq!(
             levels.observe(None, 2, 1, &[0x65, 1]),
-            Observation::Reconcile
+            Observation::Invalidate
         );
         assert_eq!(strict(&levels), None);
         levels.observe(None, 2, 2, &low);
@@ -199,6 +264,51 @@ mod tests {
             Observation::Invalidate
         );
         assert_eq!(strict(&levels), None);
+    }
+
+    #[test]
+    fn gap_or_malformed_sps_requires_a_fresh_anchor() {
+        let info = video("a=simulcast:send main\n");
+        let rid = info.rid(Layer::High);
+        let mut levels = Levels::default();
+        let allowed = |levels: &Levels| levels.select(&info, Layer::High, None, true);
+        let high = [0x67, 0x42, 0xe0, 0x33];
+        levels.observe(rid, 1, 10, &high);
+        assert_eq!(allowed(&levels), Some(Layer::High));
+        assert_eq!(
+            levels.observe(rid, 1, 12, &[0x65, 12]),
+            Observation::Invalidate
+        );
+        assert_eq!(levels.observe(rid, 1, 11, &high), Observation::Drop);
+        assert_eq!(levels.observe(rid, 1, 13, &[0x65, 13]), Observation::Drop);
+        assert_eq!(allowed(&levels), None);
+        levels.observe(rid, 1, 14, &high);
+        assert_eq!(allowed(&levels), Some(Layer::High));
+        assert_eq!(
+            levels.observe(rid, 1, 15, &[0x67, 0x42]),
+            Observation::Invalidate
+        );
+        assert_eq!(allowed(&levels), None);
+    }
+
+    #[test]
+    fn retired_ssrc_history_is_bounded_and_scoped_to_rid() {
+        let mut levels = Levels::default();
+        let rid = Some("q".into());
+        for ssrc in 1..=32 {
+            levels.observe(rid, ssrc, 10, &[0x67, 0x42, 0xe0, 0x33]);
+        }
+        assert_eq!(levels.0[&rid].retired.len(), RETIRED_SSRCS);
+        let low = [0x67, 0x42, 0xe0, 0x1f];
+        for ssrc in 16..32 {
+            assert_eq!(levels.observe(rid, ssrc, 11, &low), Observation::Drop);
+        }
+        assert_eq!(levels.0[&rid].ssrc, 32);
+        assert_eq!(levels.0[&rid].h264_level_idc, Some(0x33));
+        assert_eq!(
+            levels.observe(Some("h".into()), 16, 11, &low),
+            Observation::Reconcile
+        );
     }
 
     #[test]
@@ -212,5 +322,7 @@ mod tests {
         assert!(sps_level(&[0x7c, 0x87, 0x42]).is_err());
         assert!(sps_level(&[0x67, 0x42, 0xe0]).is_err());
         assert!(sps_level(&[0x78, 0, 0]).is_err());
+        assert!(sps_level(&[0x67, 0x42, 0xe0, 0xff]).is_err());
+        assert!(sps_level(&[0xe7, 0x42, 0xe0, 0x1f]).is_err());
     }
 }

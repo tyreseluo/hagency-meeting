@@ -487,6 +487,9 @@ impl State {
                     observation,
                     Observation::Reconcile | Observation::Invalidate
                 );
+                if observation == Observation::Invalidate {
+                    t.requests.insert(input.rid, KeyframeDemand::Pli);
+                }
                 if changed {
                     t.early.retain(|packet| packet.rid != input.rid);
                 }
@@ -604,7 +607,7 @@ impl Room {
                     }
                     continue;
                 };
-                out.demand = None;
+                let previous_demand = out.demand.take();
                 let Some(layer) = choice else {
                     out.pause();
                     out.revoke(r, s);
@@ -632,11 +635,12 @@ impl Room {
                     Some(layer)
                 };
                 let Some(selected) = selected else {
-                    // Keep requesting the publisher's encoding, without a TX
-                    // grant, so a first or lower-level SPS can resume delivery.
-                    out.demand = Some(layer);
-                    if new_binding {
-                        t.requests.insert(t.info.rid(layer), KeyframeDemand::Pli);
+                    // Ask the publisher for an SPS on an unmeasured layer
+                    // without minting a grant until it proves compatible.
+                    let probe = t.levels.probe(&t.info, layer);
+                    out.demand = Some(probe);
+                    if new_binding || previous_demand != Some(probe) || out.active {
+                        t.requests.insert(t.info.rid(probe), KeyframeDemand::Pli);
                     }
                     out.pause();
                     out.revoke(r, s);
