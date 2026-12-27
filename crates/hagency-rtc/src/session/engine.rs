@@ -211,6 +211,7 @@ impl Engine {
         let mut config = Rtc::builder()
             .set_crypto_provider(crypto_provider())
             .set_rtp_mode(true)
+            .enable_bwe(Some(str0m::bwe::Bitrate::kbps(6000)))
             .set_stats_interval(Some(Duration::from_secs(1)))
             .clear_codecs()
             .enable_opus(opus.is_some(), false)
@@ -219,7 +220,7 @@ impl Engine {
             .enable_pcma(true, false);
         config
             .codec_config()
-            .add_h264(108.into(), Some(109.into()), true, 0x42e01f);
+            .add_h264(108.into(), Some(109.into()), true, 0x42e02a);
         let mut rtc = config.build(Instant::now());
         rtc.add_local_candidate(Candidate::host(addr, "udp")?);
         let tcp = Candidate::builder()
@@ -338,14 +339,14 @@ impl Engine {
     }
 
     /// Notify permits coalesce. Alternate the first track and yield to the
-    /// socket/audio select after at most two AUs per track.
+    /// socket/audio select after at most four AUs per track.
     pub fn drain_video(&mut self) {
         if !self.rtc.is_connected() {
             return;
         }
         let first = self.first_track;
         self.first_track ^= 1;
-        for _ in 0..2 {
+        for _ in 0..4 {
             for track in [first, first ^ 1] {
                 let i = track + 1;
                 if !self.enabled[i] {
@@ -778,3 +779,6 @@ mod tests {
         assert!(engine.drift.is_none());
     }
 }
+
+#[cfg(test)]
+mod browser;

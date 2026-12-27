@@ -78,7 +78,8 @@ impl MediaBridge {
     pub fn new(codec: Option<Arc<dyn HardwareVideoCodec>>) -> Self {
         Self {
             audio: AudioIo::default(),
-            outgoing: std::array::from_fn(|_| ArrayQueue::new(3)),
+            // Absorb up to 200 ms of 60 fps video without breaking the prediction chain.
+            outgoing: std::array::from_fn(|_| ArrayQueue::new(12)),
             incoming: ArrayQueue::new(64),
             frames: Mutex::default(),
             encoded_wake: Callback::default(),
@@ -213,6 +214,31 @@ mod tests {
             is_screen_share: true,
             pts_us: n,
             annex_b: vec![0, 0, 1, 1],
+        }
+    }
+
+    #[test]
+    fn outgoing_video_absorbs_twelve_frames_before_requesting_refresh() {
+        let bridge = MediaBridge::default();
+        for track in 0..2 {
+            let screen = track == 1;
+            bridge.need_refresh[track].store(false, Ordering::Release);
+            bridge.take_keyframe_request(screen);
+            for n in 0..12 {
+                bridge.push_encoded(VideoAccessUnit {
+                    is_screen_share: screen,
+                    ..unit(n)
+                });
+            }
+            assert!(!bridge.need_refresh[track].load(Ordering::Acquire));
+            assert!(!bridge.take_keyframe_request(screen));
+            bridge.push_encoded(VideoAccessUnit {
+                is_screen_share: screen,
+                ..unit(12)
+            });
+            assert!(bridge.need_refresh[track].load(Ordering::Acquire));
+            assert!(bridge.take_keyframe_request(screen));
+            assert_eq!(bridge.outgoing[track].pop().unwrap().pts_us, 1);
         }
     }
 
