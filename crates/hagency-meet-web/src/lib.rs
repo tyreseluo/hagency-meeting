@@ -1,4 +1,4 @@
-//! Embedded `<64 KiB` zero-framework responsive Web guest frontend for `meet.hagency.org`.
+//! Embedded `<64 KB` (65,536 bytes) zero-framework responsive Web guest frontend for `meet.hagency.org`.
 //! Edit the assets in `src/`, then run `sh bundle.sh` in this crate to refresh `assets/`.
 //! Building and serving a checkout requires no JavaScript tooling.
 

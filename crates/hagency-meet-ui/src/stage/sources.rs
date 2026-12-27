@@ -11,6 +11,15 @@ fn choices() -> [(LiveId, Mode); 4] {
     ]
 }
 
+// Closed pickers keep only the metadata needed to decide whether to open.
+pub(super) fn discard_previews(sources: &mut [ScreenShareSource]) {
+    for source in sources {
+        source.thumbnail_rgba = None;
+        source.thumbnail_width = 0;
+        source.thumbnail_height = 0;
+    }
+}
+
 pub(super) fn thumbnail(
     cx: &mut Cx,
     row: &WidgetRef,

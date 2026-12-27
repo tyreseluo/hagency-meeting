@@ -3238,6 +3238,20 @@ fn source_grid_renders_preview_selects_quality_and_double_clicks() {
             );
             stage.set_screen_share_sources(
                 &mut s.cx,
+                vec![source("one", true), source("two", true)],
+            );
+        }
+        assert!(emitted(&s.click(id!(share))).is_none());
+        assert!(s
+            .root
+            .borrow::<MeetingStageView>()
+            .unwrap()
+            .is_source_picker_open());
+        assert!(!s.root.widget(&s.cx, ids!(drawer)).visible());
+        {
+            let mut stage = s.root.borrow_mut::<MeetingStageView>().unwrap();
+            stage.set_screen_share_sources(
+                &mut s.cx,
                 vec![
                     source("one", true).with_thumbnail(
                         2,
@@ -3250,13 +3264,6 @@ fn source_grid_renders_preview_selects_quality_and_double_clicks() {
                 ],
             );
         }
-        assert!(emitted(&s.click(id!(share))).is_none());
-        assert!(s
-            .root
-            .borrow::<MeetingStageView>()
-            .unwrap()
-            .is_source_picker_open());
-        assert!(!s.root.widget(&s.cx, ids!(drawer)).visible());
         for (w, cols) in [(320., 1), (600., 2), (1280., 3)] {
             s.draw(w, 760.);
             let panel = s.rect(id!(sources_panel));
@@ -3376,4 +3383,86 @@ fn source_grid_renders_preview_selects_quality_and_double_clicks() {
             "自动 · 弱网 720p"
         );
     });
+}
+
+#[test]
+fn source_previews_are_released_on_close_late_refresh_and_meeting_change() {
+    use std::sync::Arc;
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingStageView{}}));
+        let refresh = |s: &mut Scene| {
+            let pixels: Arc<[u8]> = vec![1, 2, 3, 255].into();
+            let weak = Arc::downgrade(&pixels);
+            s.root
+                .borrow_mut::<MeetingStageView>()
+                .unwrap()
+                .set_screen_share_sources(
+                    &mut s.cx,
+                    vec![
+                        source("screen", true).with_thumbnail(1, 1, pixels),
+                        source("app", false),
+                    ],
+                );
+            weak
+        };
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_meeting(&mut s.cx, meeting(MeetingStatus::Live, "12345678"));
+        assert!(refresh(&mut s).upgrade().is_none());
+        s.click(id!(share));
+        let open = refresh(&mut s);
+        s.draw(1180., 720.);
+        assert!(open.upgrade().is_some());
+        s.click(id!(close_sources));
+        assert!(open.upgrade().is_none());
+        assert!(refresh(&mut s).upgrade().is_none());
+        s.click(id!(share));
+        s.draw(1180., 720.);
+        assert!(s
+            .root
+            .widget(&s.cx, ids!(displays))
+            .widget(&s.cx, ids!(display_icon))
+            .visible());
+        let reopened = refresh(&mut s);
+        assert!(reopened.upgrade().is_some());
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_meeting(&mut s.cx, meeting(MeetingStatus::Live, "23456789"));
+        assert!(reopened.upgrade().is_none());
+        assert!(!s
+            .root
+            .borrow::<MeetingStageView>()
+            .unwrap()
+            .is_source_picker_open());
+        assert!(matches!(
+            emitted(&s.click(id!(share))),
+            Some(MeetUiAction::SetScreenSharing(true))
+        ));
+    });
+}
+
+#[test]
+fn tiny_board_bounds_contain_every_card() {
+    for (w, h) in [(1000., 12.), (12., 1000.), (1., 1.), (0., 0.), (0., 3.)] {
+        let bounds = Rect {
+            pos: dvec2(4., 7.),
+            size: dvec2(w, h),
+        };
+        for gallery in [true, false] {
+            for n in 1..=9 {
+                for i in 0..n {
+                    let cell = crate::board::position(bounds, n, i, gallery);
+                    assert!(cell.pos.x >= bounds.pos.x && cell.pos.y >= bounds.pos.y);
+                    assert!(cell.size.x >= 0. && cell.size.y >= 0.);
+                    assert!(
+                        cell.pos.x + cell.size.x <= bounds.pos.x + w + 1e-9
+                            && cell.pos.y + cell.size.y <= bounds.pos.y + h + 1e-9,
+                        "{cell:?} {bounds:?}"
+                    );
+                }
+            }
+        }
+    }
 }

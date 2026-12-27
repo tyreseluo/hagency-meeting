@@ -534,7 +534,6 @@ impl MeetingStageView {
                 self.show_drawer(cx, Drawer::Closed);
                 self.state = Stage {
                     flip: self.state.flip,
-                    sources: std::mem::take(&mut self.state.sources),
                     share_quality_mode: self.state.share_quality_mode,
                     share_quality_tier: self.state.share_quality_tier,
                     ..Default::default()
@@ -795,7 +794,10 @@ impl MeetingStageView {
 
     /// Refresh the offered targets by opaque ID. If a selected window goes
     /// away, require another explicit selection before accepting the picker.
-    pub fn set_screen_share_sources(&mut self, cx: &mut Cx, sources: Vec<ScreenShareSource>) {
+    pub fn set_screen_share_sources(&mut self, cx: &mut Cx, mut sources: Vec<ScreenShareSource>) {
+        if !self.is_source_picker_open() {
+            sources::discard_previews(&mut sources);
+        }
         if self.state.sources == sources {
             return;
         }
@@ -1166,6 +1168,7 @@ impl MeetingStageView {
             self.state.source_rows.clear();
             self.state.source_click = None;
             self.state.source_textures.clear();
+            sources::discard_previews(&mut self.state.sources);
             replace_rows(cx, self.view(cx, ids!(displays)), vec![]);
             replace_rows(cx, self.view(cx, ids!(windows)), vec![]);
         }

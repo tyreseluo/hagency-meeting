@@ -4,6 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Embedded <50KB responsive Web guest frontend for meet.hagency.org"
+description = "Embedded <64 KB (65,536 bytes) responsive Web guest frontend for meet.hagency.org"
 
 [dependencies]

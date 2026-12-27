@@ -35,16 +35,17 @@ pub struct MeetBoard {
 
 pub(super) fn position(rect: Rect, n: usize, i: usize, gallery: bool) -> Rect {
     let s = rect.size;
-    let gap = 8.;
     let strip_h = if !gallery && n > 1 {
         (s.y * 0.21).clamp(96., 152.).min(s.y * 0.42)
     } else {
         0.
     };
     if n == 1 || (!gallery && i == 0) {
+        let hero_h = (s.y - strip_h).max(0.);
+        let pad = 4.0_f64.min(s.x.max(0.) / 2.).min(hero_h / 2.);
         return Rect {
-            pos: rect.pos + dvec2(4., 4.),
-            size: dvec2((s.x - gap).max(0.), (s.y - strip_h - gap).max(0.)),
+            pos: rect.pos + dvec2(pad, pad),
+            size: dvec2((s.x - 2. * pad).max(0.), (hero_h - 2. * pad).max(0.)),
         };
     }
     // Use the same aspect fit for the grid and a single centered strip row.
@@ -60,6 +61,9 @@ pub(super) fn position(rect: Rect, n: usize, i: usize, gallery: bool) -> Rect {
         (n - 1, i - 1, n - 1, strip_h)
     };
     let rows = count.div_ceil(cols);
+    let gap = 8.0_f64
+        .min((s.x / (cols as f64 + 1.)).max(0.))
+        .min((height / (rows as f64 + 1.)).max(0.));
     let row = index / cols;
     let items = (count - row * cols).min(cols);
     // Two outer 4pt margins account for one extra gap per axis.
@@ -72,8 +76,8 @@ pub(super) fn position(rect: Rect, n: usize, i: usize, gallery: bool) -> Rect {
     Rect {
         pos: rect.pos
             + dvec2(
-                x + (index % cols) as f64 * (w + gap),
-                y + row as f64 * (h + gap),
+                (x + (index % cols) as f64 * (w + gap)).clamp(0., (s.x - w).max(0.)),
+                (y + row as f64 * (h + gap)).clamp(0., (s.y - h).max(0.)),
             ),
         size: dvec2(w, h),
     }
