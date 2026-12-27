@@ -1,4 +1,4 @@
-//! Embedded `<50 KB` zero-framework responsive Web guest frontend for `meet.hagency.org`.
+//! Embedded `<64 KB` (65,536 bytes) zero-framework responsive Web guest frontend for `meet.hagency.org`.
 //! Edit the assets in `src/`, then run `sh bundle.sh` in this crate to refresh `assets/`.
 //! Building and serving a checkout requires no JavaScript tooling.
 
@@ -16,7 +16,7 @@ mod tests {
     #[test]
     fn embedded_bundle_fits_without_compression() {
         let bytes = INDEX_HTML.len() + STYLES_CSS.len() + APP_JS.len();
-        assert!(bytes < 51_200, "guest assets total {bytes} bytes");
+        assert!(bytes < 65_536, "guest assets total {bytes} bytes");
     }
 
     #[test]
@@ -173,10 +173,14 @@ mod tests {
         for marker in [
             "cap=ideal=>({ideal,max:ideal})",
             "frameRate:cap(60)",
-            "width:cap(1920)",
-            "height:cap(1080)",
-            "maxFramerate=share?60:30",
-            "maxBitrate=share?6_000_000:2_000_000",
+            "width:cap(2560)",
+            "height:{ideal:1440,max:1600}",
+            "12_000_000",
+            "6_000_000",
+            "2_200_000",
+            "2_000_000",
+            "scaleResolutionDownBy",
+            "adaptScreen(",
             "degradationPreference='balanced'",
             "track.onended = () => stop(k)",
             "framesPerSecond",

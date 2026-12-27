@@ -33,43 +33,53 @@ pub struct MeetBoard {
     pinch: Option<(Vec2d, f64)>,
 }
 
-fn position(rect: Rect, n: usize, i: usize, gallery: bool) -> Rect {
+pub(super) fn position(rect: Rect, n: usize, i: usize, gallery: bool) -> Rect {
     let s = rect.size;
-    let mut pos = rect.pos;
-    let size = if n == 1 {
-        s
-    } else if gallery && n == 2 && s.x >= s.y {
-        // The 8pt gutter remains centered even on short landscape displays.
-        let w = ((s.x - 8.) * 0.5).min(s.y * 16. / 9.).max(0.);
-        let h = w * 9. / 16.;
-        let x = if i == 0 { -w - 4. } else { 4. };
-        return Rect {
-            pos: rect.center() + dvec2(x, -h / 2.),
-            size: dvec2(w, h),
-        };
-    } else if gallery {
-        let (cols, rows) = match n {
-            2 if s.y > s.x => (1, 2),
-            2 => (2, 1),
-            3..=4 => (2, 2),
-            _ => (3, 3),
-        };
-        let size = dvec2(s.x / cols as f64, s.y / rows as f64);
-        pos += dvec2((i % cols) as f64 * size.x, (i / cols) as f64 * size.y);
-        size
+    let strip_h = if !gallery && n > 1 {
+        (s.y * 0.21).clamp(96., 152.).min(s.y * 0.42)
     } else {
-        let h = s.y * 0.22;
-        if i == 0 {
-            dvec2(s.x, s.y - h)
-        } else {
-            let w = s.x / (n - 1) as f64;
-            pos += dvec2((i - 1) as f64 * w, s.y - h);
-            dvec2(w, h)
-        }
+        0.
     };
+    if n == 1 || (!gallery && i == 0) {
+        let hero_h = (s.y - strip_h).max(0.);
+        let pad = 4.0_f64.min(s.x.max(0.) / 2.).min(hero_h / 2.);
+        return Rect {
+            pos: rect.pos + dvec2(pad, pad),
+            size: dvec2((s.x - 2. * pad).max(0.), (hero_h - 2. * pad).max(0.)),
+        };
+    }
+    // Use the same aspect fit for the grid and a single centered strip row.
+    let (count, index, cols, height) = if gallery {
+        let cols = match n {
+            2 if s.y > s.x * 1.05 => 1,
+            2..=4 => 2,
+            5..=6 if s.y > s.x => 2,
+            _ => 3,
+        };
+        (n, i, cols, s.y)
+    } else {
+        (n - 1, i - 1, n - 1, strip_h)
+    };
+    let rows = count.div_ceil(cols);
+    let gap = 8.0_f64
+        .min((s.x / (cols as f64 + 1.)).max(0.))
+        .min((height / (rows as f64 + 1.)).max(0.));
+    let row = index / cols;
+    let items = (count - row * cols).min(cols);
+    // Two outer 4pt margins account for one extra gap per axis.
+    let w = (s.x / cols as f64 - gap)
+        .min((height / rows as f64 - gap) * 16. / 9.)
+        .max(0.);
+    let h = w * 9. / 16.;
+    let x = (s.x - (w + gap) * items as f64 + gap) * 0.5;
+    let y = s.y - height + (height - (h + gap) * rows as f64 + gap) * 0.5;
     Rect {
-        pos: pos + dvec2(4., 4.),
-        size: dvec2((size.x - 8.).max(0.), (size.y - 8.).max(0.)),
+        pos: rect.pos
+            + dvec2(
+                (x + (index % cols) as f64 * (w + gap)).clamp(0., (s.x - w).max(0.)),
+                (y + row as f64 * (h + gap)).clamp(0., (s.y - h).max(0.)),
+            ),
+        size: dvec2(w, h),
     }
 }
 

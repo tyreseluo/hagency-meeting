@@ -218,7 +218,7 @@ script_mod! {
     }
 
     mod.widgets.StageSource = View {
-        width: Fill height: 52 flow: Overlay
+        width: 238 height: 174 flow: Overlay
         pick_source := mod.widgets.StageButton{
             width: Fill height: Fill text: ""
             draw_bg +: {
@@ -226,19 +226,43 @@ script_mod! {
                 pixel: fn(){
                     let s = self.rect_size
                     let g = Sdf2d.viewport(self.pos*s)
-                    g.box(0.5,0.5,s.x-1.,s.y-1.,3.)
+                    g.box(1.,1.,s.x-2.,s.y-2.,4.)
                     g.fill_keep(#x253348.mix(#x2F415A,self.hover).mix(#x163B44,self.chosen))
-                    g.stroke(#x45546B.mix(#x72D3DF,self.chosen),1.)
+                    g.stroke(#x45546B.mix(#x72D3DF,self.chosen),1.+self.chosen)
                     return g.result
                 }
             }
         }
-        View{align: Align{y: 0.5} padding: Inset{left: 12 right: 10} spacing: 10
-            display_icon := Icon{icon_walk: Walk{width: 22 height: 22} draw_icon +: {svg: MeetGlyph.monitor color: #x72D3DF}}
-            window_icon := Icon{icon_walk: Walk{width: 22 height: 22} draw_icon +: {svg: MeetGlyph.app_window color: #x72D3DF}}
-            source_title := Label{padding: 0 width: Fill max_lines: 1 flow: Right text_overflow: TextOverflow.Ellipsis draw_text +: {color: #xEDF2FA}}
-            selected_icon := Icon{icon_walk: Walk{width: 16 height: 16} draw_icon +: {svg: MeetGlyph.square_check color: #x72D3DF}}
-            unselected_icon := Icon{icon_walk: Walk{width: 16 height: 16} draw_icon +: {svg: MeetGlyph.square color: #x94A3B8}}
+        View{width: Fill height: Fill flow: Down padding: 5 spacing: 4
+            thumb := View{
+                width: Fill height: 128 show_bg: true align: Center
+                draw_bg +: {
+                    thumb_tex: texture_2d(float)
+                    aspect: instance(0.)
+                    pixel: fn(){
+                        let s = self.rect_size
+                        let g = Sdf2d.viewport(self.pos*s)
+                        let mut ink = #x070B14
+                        if self.aspect > 0. {
+                            let ratio = s.x / max(1.,s.y) / self.aspect
+                            let uv = (self.pos - 0.5) * vec2(max(1.,ratio),max(1.,1./ratio)) + 0.5
+                            if uv.x >= 0. && uv.x <= 1. && uv.y >= 0. && uv.y <= 1. {
+                                ink = self.thumb_tex.sample(uv)
+                            }
+                        }
+                        g.box(0.,0.,s.x,s.y,3.)
+                        g.fill(ink)
+                        return g.result
+                    }
+                }
+                display_icon := Icon{icon_walk: Walk{width: 32 height: 32} draw_icon +: {svg: MeetGlyph.monitor color: #x72D3DF}}
+                window_icon := Icon{icon_walk: Walk{width: 32 height: 32} draw_icon +: {svg: MeetGlyph.app_window color: #x72D3DF}}
+            }
+            View{width: Fill height: Fill align: Align{y: 0.5} padding: Inset{left: 6 right: 6} spacing: 6
+                source_title := Label{padding: 0 width: Fill max_lines: 1 flow: Right text_overflow: TextOverflow.Ellipsis draw_text +: {color: #xEDF2FA}}
+                selected_icon := Icon{icon_walk: Walk{width: 16 height: 16} draw_icon +: {svg: MeetGlyph.square_check color: #x72D3DF}}
+                unselected_icon := Icon{icon_walk: Walk{width: 16 height: 16} draw_icon +: {svg: MeetGlyph.square color: #x94A3B8}}
+            }
         }
     }
 }

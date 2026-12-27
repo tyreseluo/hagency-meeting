@@ -53,12 +53,52 @@ pub struct UiNetworkQuality {
     pub transport: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScreenShareQualityMode {
+    #[default]
+    Auto,
+    Ultra2K,
+    Fhd1080p60,
+    Hd720p30,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScreenShareQualityTier {
+    Ultra2K,
+    #[default]
+    Fhd1080p60,
+    Hd720p30,
+}
+
 /// An opaque, host-provided capture target. The UI never opens a device.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScreenShareSource {
     pub id: String,
     pub title: String,
     pub is_display: bool,
+    pub thumbnail_rgba: Option<std::sync::Arc<[u8]>>,
+    pub thumbnail_width: u16,
+    pub thumbnail_height: u16,
+}
+
+impl ScreenShareSource {
+    pub fn new(id: impl Into<String>, title: impl Into<String>, is_display: bool) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            is_display,
+            thumbnail_rgba: None,
+            thumbnail_width: 0,
+            thumbnail_height: 0,
+        }
+    }
+
+    pub fn with_thumbnail(mut self, width: u16, height: u16, rgba: std::sync::Arc<[u8]>) -> Self {
+        self.thumbnail_width = width;
+        self.thumbnail_height = height;
+        self.thumbnail_rgba = Some(rgba);
+        self
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,6 +209,8 @@ pub enum MeetUiAction {
     SetMicrophone(bool),
     SetCamera(bool),
     SetScreenSharing(bool),
+    RefreshScreenShareSources,
+    SetScreenShareQuality(ScreenShareQualityMode),
     SetHandRaised(bool),
     StartScreenShareWithSource {
         source_id: String,

@@ -1,10 +1,11 @@
 mod advisor;
 mod members;
+mod sources;
 mod telemetry;
 mod whisper;
 use crate::{
-    board::MeetBoard, common::*, video::tile, FrameError, MeetUiAction, ScreenShareSource,
-    VideoTexture,
+    board::MeetBoard, common::*, video::tile, FrameError, MeetUiAction, ScreenShareQualityMode,
+    ScreenShareQualityTier, ScreenShareSource, VideoTexture,
 };
 use hagency_meet_proto::{
     HostControlCommand as Command, MeetingInfo, ParticipantRole, ParticipantSummary,
@@ -21,6 +22,7 @@ script_mod! {
     use mod.widgets.*
     let Key = StageButton{width: Fill height: 36 padding: 0 draw_text +: {text_style +: {font_size: 9.5}}}
     let Caption = Label{padding: 0 draw_text +: {color: #xEDF2FA text_style +: {font_size: 11}}}
+    let Quality = PersonalAgentChip{width: Fill height: 34 padding: 0}
     let EndButton = MeetDanger{
         width: 84 height: 40 padding: 0
         draw_text +: {text_style: theme.font_bold{font_size: 11.5}}
@@ -92,6 +94,7 @@ script_mod! {
                 draw_bg +: {color: #x064E3B border_color: #x10B981 border_size: 1 border_radius: 5.0}
                 RoundedView{width: 8 height: 8 draw_bg +: {color: #x34D399 border_radius: 2.0}}
                 sharing_label := Caption{width: Fill text: "您正在共享屏幕（参会成员均可实时查看）"}
+                share_quality_btn := StageButton{text: "自动 · 1080p60" padding: Inset{left: 8 right: 8} draw_text +: {color: #x72D3DF}}
                 stop_share_banner_btn := EndButton{height: 30 text: "停止共享"}
             }
             center := View{
@@ -212,15 +215,6 @@ script_mod! {
                             send := StagePrimary{height: 36 text: "发送"}
                         }
                     }
-                    sources_panel := View{visible: false width: Fill height: Fill flow: Down spacing: 10
-                        ScrollYView{width: Fill height: Fill flow: Down spacing: 8
-                            displays_title := StageNote{text: "桌面屏幕"}
-                            displays := View{height: Fit flow: Down spacing: 6}
-                            windows_title := StageNote{text: "应用窗口"}
-                            windows := View{height: Fit flow: Down spacing: 6}
-                        }
-                        start_share := StagePrimary{width: Fill height: 42 text: "开始共享"}
-                    }
                     leave_panel := View{visible: false height: Fit flow: Down spacing: 10
                         end_all := MeetDanger{width: Fill text: "结束全员会议"}
                         leave_only := StageButton{width: Fill text: "仅自己离开"}
@@ -286,6 +280,38 @@ script_mod! {
                 }
                 StageNote{text: "画面规格 / 通道"}
                 net_media := Caption{width: Fill max_lines: 1 text_overflow: TextOverflow.Ellipsis text: "—"}
+            }
+        }
+        sources_backdrop := SolidView{visible: false width: Fill height: Fill align: Center draw_bg +: {color: #x050B16BF}
+            sources_panel := MeetPanel{
+                visible: false width: 788 height: 646 padding: 14 spacing: 12
+                draw_bg +: {color: #x1B2636 border_color: #x45546B border_radius: 5.}
+                View{width: Fill height: Fit spacing: 6 align: Align{y: 0.5}
+                    source_heading := Caption{width: Fill text: "选择要共享的内容" max_lines: 1 text_overflow: TextOverflow.Ellipsis draw_text +: {text_style: theme.font_bold{font_size: 13}}}
+                    refresh_sources := StageButton{height: 34 text: "刷新预览"}
+                    close_sources := StageButton{height: 34 text: "关闭"}
+                }
+                ScrollYView{width: Fill height: Fill flow: Down spacing: 10
+                    displays_title := StageNote{text: "桌面屏幕"}
+                    displays := View{width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 12}
+                    windows_title := StageNote{text: "应用窗口"}
+                    windows := View{width: Fill height: Fit flow: Flow.Right{wrap: true} spacing: 12}
+                }
+                SolidView{height: 1 width: Fill draw_bg +: {color: #x334257}}
+                quality_options := View{width: Fill height: Fit spacing: 6
+                    View{width: Fill height: Fit spacing: 6
+                        quality_auto := Quality{text: "自动"}
+                        quality_2k := Quality{text: "超清 2K"}
+                    }
+                    View{width: Fill height: Fit spacing: 6
+                        quality_1080p := Quality{text: "高清 1080p"}
+                        quality_720p := Quality{text: "流畅 720p"}
+                    }
+                }
+                View{width: Fill height: Fit spacing: 8 align: Align{y: 0.5}
+                    StageNote{width: Fill text: "双击预览可直接共享"}
+                    start_share := StagePrimary{width: 114 height: 42 text: "开始共享"}
+                }
             }
         }
         toast := MeetToast{}
@@ -354,6 +380,10 @@ struct Stage {
     sources: Vec<ScreenShareSource>,
     source_rows: Vec<(String, WidgetRef)>,
     selected_source: Option<String>,
+    source_click: Option<Instant>,
+    source_textures: HashMap<String, VideoTexture>,
+    share_quality_mode: ScreenShareQualityMode,
+    share_quality_tier: ScreenShareQualityTier,
     dock_layout: Option<(bool, bool, bool)>,
     member_views: HashMap<String, WidgetRef>,
     waiting_views: HashMap<String, WidgetRef>,
@@ -400,7 +430,11 @@ impl Default for Stage {
             messages: Default::default(),
             sources: Default::default(),
             source_rows: Default::default(),
-            selected_source: Default::default(),
+            selected_source: None,
+            source_click: None,
+            source_textures: HashMap::new(),
+            share_quality_mode: Default::default(),
+            share_quality_tier: Default::default(),
             dock_layout: Default::default(),
             member_views: HashMap::new(),
             waiting_views: HashMap::new(),
@@ -497,9 +531,11 @@ impl MeetingStageView {
                 self.show_toast(cx, "", false);
                 self.set_recording_state(cx, false, false, None);
                 self.set_private_whisper(cx, false, 0., 0);
+                self.show_drawer(cx, Drawer::Closed);
                 self.state = Stage {
                     flip: self.state.flip,
-                    sources: std::mem::take(&mut self.state.sources),
+                    share_quality_mode: self.state.share_quality_mode,
+                    share_quality_tier: self.state.share_quality_tier,
                     ..Default::default()
                 };
                 self.reset_advisor(cx);
@@ -512,7 +548,6 @@ impl MeetingStageView {
                 self.widget(cx, ids!(unread_dot)).set_visible(cx, false);
                 self.widget(cx, ids!(chat_empty)).set_visible(cx, true);
                 self.set_hand_raised(cx, false);
-                self.show_drawer(cx, Drawer::Closed);
                 self.set_participants(cx, vec![]);
                 self.set_host(cx, false);
                 self.set_media(cx, false, false, false);
@@ -738,9 +773,31 @@ impl MeetingStageView {
             },
         );
     }
+    pub fn is_source_picker_open(&self) -> bool {
+        self.state.drawer == Drawer::Sources
+    }
+
+    pub fn screen_share_quality_mode(&self) -> ScreenShareQualityMode {
+        self.state.share_quality_mode
+    }
+
+    pub fn set_screen_share_quality(
+        &mut self,
+        cx: &mut Cx,
+        mode: ScreenShareQualityMode,
+        active_tier: ScreenShareQualityTier,
+    ) {
+        self.state.share_quality_mode = mode;
+        self.state.share_quality_tier = active_tier;
+        self.highlight_quality(cx);
+    }
+
     /// Refresh the offered targets by opaque ID. If a selected window goes
     /// away, require another explicit selection before accepting the picker.
-    pub fn set_screen_share_sources(&mut self, cx: &mut Cx, sources: Vec<ScreenShareSource>) {
+    pub fn set_screen_share_sources(&mut self, cx: &mut Cx, mut sources: Vec<ScreenShareSource>) {
+        if !self.is_source_picker_open() {
+            sources::discard_previews(&mut sources);
+        }
         if self.state.sources == sources {
             return;
         }
@@ -752,6 +809,7 @@ impl MeetingStageView {
             .any(|s| Some(&s.id) == self.state.selected_source.as_ref())
         {
             self.state.selected_source = None;
+            self.state.source_click = None;
         }
         if self.state.drawer == Drawer::Sources {
             if self.state.sources.is_empty() {
@@ -763,6 +821,8 @@ impl MeetingStageView {
     }
     fn refresh_sources(&mut self, cx: &mut Cx) {
         self.state.source_rows.clear();
+        let mut previous = std::mem::take(&mut self.state.source_textures);
+        self.highlight_quality(cx);
         let mut displays = Vec::new();
         let mut windows = Vec::new();
         for source in &self.state.sources {
@@ -772,10 +832,12 @@ impl MeetingStageView {
             });
             row.widget(cx, ids!(source_title))
                 .set_text(cx, &source.title);
-            row.widget(cx, ids!(display_icon))
-                .set_visible(cx, source.is_display);
-            row.widget(cx, ids!(window_icon))
-                .set_visible(cx, !source.is_display);
+            if let Some(texture) = sources::thumbnail(cx, &row, source, previous.remove(&source.id))
+            {
+                self.state
+                    .source_textures
+                    .insert(source.id.clone(), texture);
+            }
             self.state
                 .source_rows
                 .push((source.id.clone(), row.clone()));
@@ -1104,6 +1166,9 @@ impl MeetingStageView {
         if self.state.drawer == Drawer::Sources {
             self.state.selected_source = None;
             self.state.source_rows.clear();
+            self.state.source_click = None;
+            self.state.source_textures.clear();
+            sources::discard_previews(&mut self.state.sources);
             replace_rows(cx, self.view(cx, ids!(displays)), vec![]);
             replace_rows(cx, self.view(cx, ids!(windows)), vec![]);
         }
@@ -1119,8 +1184,10 @@ impl MeetingStageView {
         if drawer == Drawer::Chat {
             self.widget(cx, ids!(unread_dot)).set_visible(cx, false);
         }
+        self.widget(cx, ids!(sources_backdrop))
+            .set_visible(cx, drawer == Drawer::Sources);
         self.widget(cx, ids!(drawer))
-            .set_visible(cx, drawer != Drawer::Closed);
+            .set_visible(cx, !matches!(drawer, Drawer::Closed | Drawer::Sources));
         self.widget(cx, ids!(members_panel))
             .set_visible(cx, drawer == Drawer::Members);
         self.widget(cx, ids!(advisor_panel))
@@ -1222,6 +1289,8 @@ impl MeetingStageView {
                 self.state.sharing,
             );
             cx.action(MeetUiAction::SetCamera(self.state.camera));
+        } else if self.state.sharing && clicked(id!(share_quality_btn)) {
+            self.cycle_quality(cx);
         } else if self.state.sharing && (clicked(id!(share)) || clicked(id!(stop_share_banner_btn)))
         {
             self.request_share(cx, false, None);
@@ -1258,20 +1327,6 @@ impl MeetingStageView {
                     end_for_all: self.is_host(),
                 });
             }
-        } else if self.state.drawer == Drawer::Sources && !self.state.sharing {
-            if clicked(id!(start_share)) {
-                if let Some(id) = self.state.selected_source.clone() {
-                    self.request_share(cx, true, Some(id));
-                }
-            } else if let Some((id, _)) = self
-                .state
-                .source_rows
-                .iter()
-                .find(|(_, row)| row.button(cx, ids!(pick_source)).clicked(a))
-            {
-                self.state.selected_source = Some(id.clone());
-                self.highlight_source(cx);
-            }
         } else if self.state.drawer == Drawer::Leave && self.is_host() {
             if clicked(id!(leave_only)) || clicked(id!(end_all)) {
                 cx.action(MeetUiAction::LeaveOrEndMeeting {
@@ -1305,6 +1360,11 @@ impl MeetingStageView {
         let w = size.x - safe.left - safe.right;
         let h = size.y - safe.top - safe.bottom;
         self.toast.layout(cx, &self.view, w - 24.);
+        self.widget(cx, ids!(sharing_label))
+            .set_visible(cx, w >= 440.);
+        if self.is_source_picker_open() {
+            self.layout_sources(cx, w, h);
+        }
         if let Some(mut card) = self.view(cx, ids!(request_card)).borrow_mut() {
             card.walk.width = Size::Fixed((w - 24.).clamp(0., 380.));
         }
@@ -1483,7 +1543,7 @@ impl MeetingStageView {
         if let Some(mut v) = self.view(cx, ids!(center)).borrow_mut() {
             v.layout.flow = if compact { Flow::Down } else { Flow::right() };
         }
-        let drawer = self.state.drawer != Drawer::Closed;
+        let drawer = !matches!(self.state.drawer, Drawer::Closed | Drawer::Sources);
         let replace = drawer
             && (narrow
                 || compact
@@ -1607,6 +1667,16 @@ impl Widget for MeetingStageView {
             return;
         }
         if self.request.handle(cx, &mut self.view, event, scope) {
+            return;
+        }
+        if self.is_source_picker_open() {
+            self.widget(cx, ids!(sources_backdrop))
+                .handle_event(cx, event, scope);
+            if let Event::Actions(actions) = event {
+                self.source_actions(cx, actions);
+            } else if matches!(event,Event::KeyDown(key) if key.key_code==KeyCode::Escape) {
+                self.show_drawer(cx, Drawer::Closed);
+            }
             return;
         }
         if self.start_whisper(cx, event) {

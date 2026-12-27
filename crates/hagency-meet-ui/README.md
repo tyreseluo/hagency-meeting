@@ -47,8 +47,12 @@ Pass the original sender display name to `push_chat`. Only a unique roster match
 Call `MeetingStageView::set_screen_share_sources` with stable, unique source IDs. Refresh the list when a window or display disappears. A removed selection must be picked again.
 
 - With no sources, the stage requests the platform default via `SetScreenSharing(true)`.
-- With one source, the stage sends `StartScreenShareWithSource { source_id }` immediately. With several sources, it sends the same single action after confirmation in the picker.
+- With one source, the stage sends `StartScreenShareWithSource { source_id }` immediately. With several sources, the user must select a source and confirm, or click the same card twice within 400 ms. Opening the picker emits no action.
 - Both stop buttons send `SetScreenSharing(false)`.
+
+Supply targets with `ScreenShareSource::new(id, title, is_display)`. When `is_source_picker_open()` becomes true or `RefreshScreenShareSources` arrives, refresh the list with `.with_thumbnail(width, height, rgba)` for each available preview. Use tightly packed RGBA8. Missing or invalid previews show a display or window icon. The picker releases its textures on close.
+
+Handle `SetScreenShareQuality(mode)` in the host. Call `set_screen_share_quality(cx, mode, active_tier)` after each encoder change so the banner reflects the current automatic tier. Read the user's preference with `screen_share_quality_mode()`.
 
 The stage updates optimistically. Start or stop capture in the host, then pass the actual device and sharing state to `set_media`, including after permission denial or an external stop.
 

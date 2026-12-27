@@ -46,20 +46,35 @@ async function cameraChecks(touch) {
       if(ms===1000) window.sample=fn;
       return schedule(fn,ms===1000?60000:ms,...args);
     };
-    let i=0;
+    let i=0,extraLost=0,outgoing=0,feedbackTime=0;
     RTCPeerConnection.prototype.getStats=async()=>{
       if (window.delay) await new Promise(r=>window.release=r);
       const n=++i;
+      if (!window.idle && !window.audioOnly) outgoing++;
+      if (!window.staleFeedback) feedbackTime=n*1000;
+      extraLost+=window.extraLoss||0;
       window.samples=n;
-      return new Map([
+      const stats=new Map([
         ['transport',{type:'transport',selectedCandidatePairId:'pair'}],
-        ['pair',{type:'candidate-pair',localCandidateId:'local',currentRoundTripTime:window.rtt??.019}],
+        ['pair',{type:'candidate-pair',localCandidateId:'local',currentRoundTripTime:window.rtt===null?undefined:window.rtt??.019}],
         ['local',{protocol:'udp',candidateType:'host'}],
         ['in',{type:'inbound-rtp',id:'in',timestamp:n*1000,bytesReceived:n*262500,jitter:.002,
           packetsLost:n,packetsReceived:n*999,frameWidth:1920,frameHeight:1080,framesPerSecond:30}],
-        ['out',{type:'outbound-rtp',id:'out',timestamp:n*1000,bytesSent:n*225000,packetsSent:n*1000}],
-        ['remote',{type:'remote-inbound-rtp',id:'remote',packetsLost:n*2}]
+        ['source',{type:'media-source',trackIdentifier:window.presentation?.id}],
+        ['out',{type:'outbound-rtp',kind:'video',id:'out',ssrc:101,mediaSourceId:'source',
+          timestamp:n*1000,bytesSent:outgoing*225000,packetsSent:outgoing*1000}],
+        ['remote',{type:'remote-inbound-rtp',id:'remote',ssrc:101,timestamp:feedbackTime,packetsLost:outgoing*2+extraLost}]
       ]);
+      if (window.presentation) {
+        // The microphone sends and receives fresh reports even without slides.
+        stats.set('mic',{type:'outbound-rtp',kind:'audio',id:'mic',ssrc:202,
+          timestamp:n*1000,bytesSent:n*4000,packetsSent:n*50});
+        stats.set('micRemote',{type:'remote-inbound-rtp',id:'micRemote',ssrc:202,
+          timestamp:n*1000,packetsLost:0});
+      }
+      if (window.audioOnly) stats.delete('out');
+      if (window.audioOnly || window.noFeedback) stats.delete('remote');
+      return stats;
     };
   });
   let allowJoin;
@@ -162,6 +177,7 @@ async function cameraChecks(touch) {
   }
   await page.click('#netPill');
   await show('netPop',false);
+  await clarityChecks(page,touch);
   await page.waitForSelector('#tiles video');
   await flip('flip',touch?'user':'video1');
   if(!touch){
@@ -184,6 +200,178 @@ async function cameraChecks(touch) {
   await page.close();
   console.log(touch?'Phone lens switching passed':'Desktop camera switching passed');
 }
+async function clarityChecks(page,touch) {
+  await page.evaluate(reject=>{
+    window.displayRequests=[];
+    window.encodings=[];
+    navigator.mediaDevices.getDisplayMedia=async options=>{
+      displayRequests.push(options);
+      if(reject && options.video!==true) throw new DOMException('Unsupported','OverconstrainedError');
+      const canvas=document.createElement('canvas');
+      canvas.width=2560;
+      canvas.height=1440;
+      const stream=canvas.captureStream(1);
+      canvas.getContext('2d').fillRect(0,0,50,50);
+      window.presentation=stream.getVideoTracks()[0];
+      if (reject) {
+        // An ultrawide capture that ignores fallback constraints must still
+        // be downscaled by width even at a modest height.
+        presentation.applyConstraints=async constraints=>{
+          window.fallbackConstraints=constraints;
+          throw new DOMException('Unsupported','OverconstrainedError');
+        };
+        presentation.getSettings=()=>({width:5120,height:1440});
+      }
+      return stream;
+    };
+    const original=RTCRtpSender.prototype.setParameters;
+    window.hdAttempts=0;
+    RTCRtpSender.prototype.setParameters=async function(params) {
+      if (this.track!==window.presentation) return original.call(this,params);
+      const encoding={...params.encodings[0],preference:params.degradationPreference};
+      if (encoding.maxBitrate===2200000 && window.rejectHd) {
+        hdAttempts++;
+        throw new DOMException('Not available','NotSupportedError');
+      }
+      await original.call(this,params);
+      if (window.deferTune) {
+        window.deferTune=false;
+        await new Promise(resolve=>window.releaseTune=resolve);
+      }
+      encodings.push(encoding);
+    };
+  },touch);
+  await page.click('#share');
+  await page.waitForSelector('#sharing');
+  await page.waitForSelector('.spot #grid .tile');
+  const requests=await page.evaluate(()=>displayRequests);
+  assert.equal(requests.length,touch?2:1);
+  assert.deepEqual(requests[0].video,{cursor:'always',width:{ideal:2560,max:2560},height:{ideal:1440,max:1600},frameRate:{ideal:60,max:60}});
+  if(touch) {
+    assert.deepEqual(requests[1],{video:true,audio:false});
+    assert.deepEqual(await page.evaluate(()=>fallbackConstraints),{width:{max:2560},height:{max:1600},frameRate:{max:60}});
+  }
+  assert(await page.evaluate(()=>{
+    const r=document.querySelector('.spot #grid .tile').getBoundingClientRect();
+    const bar=document.querySelector('#sharing');
+    return Math.abs(r.width/r.height-16/9)<.02 && bar.scrollWidth<=bar.clientWidth;
+  }));
+  const check=async(label,bitrate,fps,scale)=>{
+    await page.waitForFunction(([b,l])=>encodings.at(-1)?.maxBitrate===b &&
+      document.querySelector('#shareTier').textContent===l,[bitrate,label]);
+    const actual=await page.evaluate(()=>encodings.at(-1));
+    assert.equal(actual.maxFramerate,fps);
+    assert.equal(actual.preference,'balanced');
+    assert(Math.abs(actual.scaleResolutionDownBy-scale*(touch?2:1))<.001,JSON.stringify(actual));
+  };
+  const ultra=()=>check('1440p60',12000000,60,1);
+  const fhd=()=>check('1080p60',6000000,60,4/3);
+  const hd=()=>check('720p30',2200000,30,2);
+  const step=(rtt,count,extra=0)=>page.evaluate(async ([value,n,loss])=>{
+    window.rtt=value;
+    window.extraLoss=loss;
+    for(let i=0;i<n;i++)await sample();
+  },[rtt,count,extra]);
+  await ultra();
+  await step(.12,1);
+  await ultra();
+  await step(.12,1);
+  await fhd();
+  await step(null,2,40);
+  await hd();
+  await page.evaluate(()=>window.audioOnly=true);
+  await step(.02,8);
+  await hd();
+  await page.evaluate(()=>window.audioOnly=false);
+  await step(.11,1); // Rebuild the screen baseline after the RTP rows return.
+  await step(.11,5);
+  await hd();
+  await step(.11,1);
+  await fhd();
+  // Neither 50 audio packets/s at 20 ms RTT nor sending screen packets
+  // without a matching fresh receiver report justifies a promotion.
+  await page.evaluate(()=>window.audioOnly=true);
+  await step(.02,8);
+  await fhd();
+  await page.evaluate(()=>{window.audioOnly=false;window.noFeedback=true;});
+  await step(.02,8);
+  await fhd();
+  await page.evaluate(()=>{window.noFeedback=false;window.staleFeedback=true;});
+  await step(.02,8);
+  await fhd();
+  await page.evaluate(()=>window.staleFeedback=false);
+  await page.evaluate(()=>window.idle=true);
+  await step(.05,8);
+  await fhd();
+  await page.evaluate(()=>window.idle=false);
+  await step(.05,5);
+  await fhd();
+  await step(.05,1);
+  await ultra();
+  // Same track and tier, but the captured window expands and shrinks.
+  const resize=async(width,height,scale)=>{
+    const previous=await page.evaluate(([width,height])=>{
+      presentation.getSettings=()=>({width,height});
+      return encodings.length;
+    },[width,height]);
+    await step(.02,1);
+    await page.waitForFunction(n=>encodings.length>n,previous);
+    assert.equal(await page.evaluate(()=>encodings.at(-1).scaleResolutionDownBy),scale);
+    await step(.02,2);
+    assert.equal(await page.evaluate(()=>encodings.length),previous+1);
+  };
+  await resize(1280,720,1);
+  await resize(5120,1440,2);
+  if (!touch) await resize(2560,1440,1);
+  await step(.2,2);
+  await hd();
+  await page.selectOption('#shareQuality','ultra');
+  await step(.24,4);
+  await ultra();
+  await page.selectOption('#shareQuality','fhd');
+  await fhd();
+  await page.selectOption('#shareQuality','hd');
+  await step(.03,7);
+  await hd();
+  await page.selectOption('#shareQuality','auto');
+  await step(.03,6);
+  await ultra();
+  await page.evaluate(()=>window.rejectHd=true);
+  await page.selectOption('#shareQuality','hd');
+  await page.waitForFunction(()=>hdAttempts===1);
+  await ultra();
+  for(const [ticks,attempts] of [[1,2],[1,2],[1,3],[4,4],[8,5],[20,5]]) {
+    await step(.03,ticks);
+    assert.equal(await page.evaluate(()=>hdAttempts),attempts);
+    await ultra();
+  }
+  // A new request after exhaustion gets a fresh retry budget.
+  await page.selectOption('#shareQuality','fhd');
+  await fhd();
+  await page.selectOption('#shareQuality','hd');
+  await page.waitForFunction(()=>hdAttempts===6);
+  await page.evaluate(()=>window.rejectHd=false);
+  await step(.03,1);
+  await hd();
+  assert.equal(await page.evaluate(()=>displayRequests.length),requests.length);
+
+  // An old sender completing after replacement cannot overwrite the badge.
+  await page.evaluate(()=>window.deferTune=true);
+  await page.selectOption('#shareQuality','ultra');
+  await page.waitForFunction(()=>window.releaseTune);
+  await page.click('#stopShare');
+  await page.evaluate(()=>window.rejectHd=true);
+  await page.click('#share');
+  await page.waitForSelector('#sharing');
+  await page.selectOption('#shareQuality','hd');
+  await page.evaluate(()=>releaseTune());
+  await page.waitForFunction(()=>hdAttempts>=7);
+  assert.match(await page.textContent('#shareTier'),/^Source /);
+  await page.click('#stopShare');
+  await page.waitForSelector('#sharing',{state:'hidden'});
+  console.log((touch?'Phone':'Desktop')+' filmstrip and adaptive clarity passed');
+}
+
 // Exercise a real navigation, a new peer connection and a new WebSocket after reload.
 async function refreshChecks() {
   const page=await browser.newPage({viewport:{width:390,height:844},hasTouch:true,isMobile:true});
@@ -461,9 +649,9 @@ async function refreshChecks() {
     if (!mobile) await page.addInitScript(()=>{
       const set=RTCRtpSender.prototype.setParameters;
       window.cameraPrefs=[];
-      RTCRtpSender.prototype.setParameters=function(p){
+      RTCRtpSender.prototype.setParameters=async function(p){
+        await set.call(this,p);
         cameraPrefs.push(p);
-        return set.call(this,p);
       };
       window.hints=[];
       for (const key of ['jitterBufferTarget','playoutDelayHint']) {
@@ -671,9 +859,9 @@ async function refreshChecks() {
       assert.deepEqual(await page.evaluate(()=>hints),[['video','jitterBufferTarget',0],['video','playoutDelayHint',0]]);
       await page.waitForFunction(()=>document.querySelector('#netPill').textContent.includes('ms'));
       await page.evaluate(()=>{
-        window.preferences=[];
+        window.rejectedPreferences=[];
         RTCRtpSender.prototype.setParameters=async function(p){
-          preferences.push(p);
+          rejectedPreferences.push(p);
           throw new DOMException('Unsupported preference','NotSupportedError');
         };
       });
@@ -683,8 +871,9 @@ async function refreshChecks() {
       await page.locator('.screen video').dispatchEvent('wheel',{deltaY:-150});
       assert.match(await page.locator('.screen video').getAttribute('style'),/scale\(1\./);
       await size('share');
-      await page.waitForFunction(()=>preferences.some(p=>p.degradationPreference==='balanced'&&
-        p.encodings.some(e=>e.maxBitrate===6000000&&e.maxFramerate===60)));
+      await page.waitForFunction(()=>rejectedPreferences.some(p=>p.degradationPreference==='balanced'&&
+        p.encodings.some(e=>e.maxBitrate===12000000&&e.maxFramerate===60)));
+      assert.match(await page.textContent('#shareTier'),/^Source |^Default/);
       assert.notEqual(await page.evaluate(()=>document.querySelector('.screen video').srcObject.getVideoTracks()[0].contentHint),'detail');
       assert(await page.evaluate(()=>{
         const tile=document.querySelector('#hero .screen'),hero=tile.parentElement;
@@ -719,6 +908,8 @@ async function refreshChecks() {
     assert.equal(events.filter(m=>m.type==='update_media_state').at(-1).screen_sharing,false);
     await click('view');
     await page.waitForSelector('.spot .focus');
+    const filmstrip=await page.locator('.spot #grid .tile').evaluateAll(tiles=>tiles.map(t=>t.getBoundingClientRect()));
+    assert(filmstrip.length>0 && filmstrip.every(r=>Math.abs(r.width/r.height-16/9)<.02));
     await click('view');
     await page.waitForSelector('.spot',{state:'detached'});
     event({type:'recording_state_changed',recording_active:true,by_peer_id:'host',by_name:'Anna'});
@@ -1131,10 +1322,29 @@ async function refreshChecks() {
         }});
         const md=navigator.mediaDevices;
         const real=md.getDisplayMedia.bind(md);
-        md.getDisplayMedia=options=>{
+        md.getDisplayMedia=async options=>{
           window.displayOptions=options;
-          return real(options);
+          const stream=await real(options);
+          window.displayTrack=stream.getVideoTracks()[0];
+          return stream;
         };
+        // The screen sender has no encodings until the next offer is installed.
+        const readParams=RTCRtpSender.prototype.getParameters;
+        RTCRtpSender.prototype.getParameters=function(){
+          const params=readParams.call(this);
+          if (window.displayTrack && this.track===displayTrack && !window.screenReady) {
+            window.emptySeen=true;
+            params.encodings=[];
+          }
+          return params;
+        };
+        const setLocal=proto.setLocalDescription;
+        proto.setLocalDescription=async function(description){
+          await setLocal.call(this,description);
+          if (window.emptySeen && description.type==='offer') window.screenReady=true;
+        };
+        const schedule=window.setInterval;
+        window.setInterval=(fn,ms,...args)=>schedule(fn,ms===1000?60000:ms,...args);
       });
       meeting.has_passcode=false;
       participants=[{...person,role:'guest',unmute_blocked:true}];
@@ -1163,9 +1373,11 @@ async function refreshChecks() {
       event({type:'sdp_answer',sdp:answer});
       await click('share');
       await check('sharing');
-      assert.deepEqual(await page.evaluate(()=>window.displayOptions),{video:{cursor:'always',frameRate:{ideal:60,max:60},width:{ideal:1920,max:1920},height:{ideal:1080,max:1080}},audio:false});
+      assert.deepEqual(await page.evaluate(()=>window.displayOptions),{video:{cursor:'always',frameRate:{ideal:60,max:60},width:{ideal:2560,max:2560},height:{ideal:1440,max:1600}},audio:false});
       const next=await expectEvent('sdp_offer',m=>m.sdp.includes('a=msid:self-screen '));
       assert(next.sdp.split('\nm=')[3].includes('a=content:slides'));
+      await page.waitForFunction(()=>window.emptySeen && window.screenReady &&
+        document.querySelector('#shareTier').textContent==='1440p60');
       await click('stopShare');
       await click('leave');
       meeting.has_passcode=true;
