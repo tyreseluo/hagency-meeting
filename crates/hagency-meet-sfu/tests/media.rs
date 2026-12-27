@@ -89,7 +89,8 @@ impl Endpoint {
         red: bool,
     ) -> Self {
         let peer = Self::with_rtc(engine, id, publish, client_with_audio(opus, red), false).await;
-        assert!(peer.answer_sdp.contains("42e01f"));
+        assert!(peer.initial_offer.contains("profile-level-id=42e01f"));
+        assert!(peer.answer_sdp.contains("profile-level-id=42e02a"));
         peer
     }
     async fn with_rtc(
@@ -269,10 +270,13 @@ impl Endpoint {
     }
 
     fn send(&mut self, mid: Mid, codec: Codec, seq: u64, ts: u32, payload: &[u8]) {
+        // Two H.264 profiles can share a codec enum, but only the agreed
+        // payload type may be used for this media section.
+        let negotiated = self.rtc.media(mid).unwrap().remote_pts();
         let pt = self
             .rtc
             .codec_config()
-            .find(|p| p.spec().codec == codec)
+            .find(|p| p.spec().codec == codec && negotiated.contains(&p.pt()))
             .unwrap()
             .pt();
         self.rtc
@@ -922,7 +926,7 @@ async fn same_ssrc_resume_skips_suppressed_audio_without_sequence_holes() {
     assert_eq!(b.sequences, [1, 2]);
 }
 
-fn interop_client(browser_profile: Option<u32>) -> Rtc {
+fn interop_client(browser_profiles: Option<&[u32]>) -> Rtc {
     let mut builder = Rtc::builder()
         .set_crypto_provider(Arc::new(rind_str0m::default_provider()))
         .set_rtp_mode(true)
@@ -930,11 +934,14 @@ fn interop_client(browser_profile: Option<u32>) -> Rtc {
         .enable_g722(true, false)
         .enable_pcmu(true, false)
         .enable_pcma(true, false);
-    if let Some(profile) = browser_profile {
+    if let Some(profiles) = browser_profiles {
         builder = builder.enable_vp8(true);
-        builder
-            .codec_config()
-            .add_h264(102.into(), Some(103.into()), true, profile);
+        for &profile in profiles {
+            let pt: u8 = if profile == 0x42e01f { 102 } else { 104 };
+            builder
+                .codec_config()
+                .add_h264(pt.into(), Some((pt + 1).into()), true, profile);
+        }
     } else {
         // Match the native client's sole video codec and payload assignments.
         builder
@@ -942,6 +949,12 @@ fn interop_client(browser_profile: Option<u32>) -> Rtc {
             .add_h264(108.into(), Some(109.into()), true, 0x42e01f);
     }
     builder.build(Instant::now())
+}
+
+fn video_sections(sdp: &str) -> Vec<&str> {
+    sdp.split("\nm=")
+        .filter(|s| s.starts_with("video "))
+        .collect()
 }
 
 fn first_video_codec(section: &str) -> &str {
@@ -955,38 +968,64 @@ fn first_video_codec(section: &str) -> &str {
 
 #[tokio::test]
 async fn vp8_first_browser_sends_camera_and_slides_to_h264_only_native() {
-    for profile in [0x42e01f, 0x42001f] {
+    for profiles in [&[0x42e01f][..], &[0x42001f, 0x42e01f]] {
         let engine = bind().await;
         let mut browser = Endpoint::with_rtc(
             &engine,
             "browser",
             true,
-            interop_client(Some(profile)),
+            interop_client(Some(profiles)),
             true,
         )
         .await;
         let mut native =
             Endpoint::with_rtc(&engine, "native", false, interop_client(None), false).await;
         assert!(!native.initial_offer.contains("VP8/90000"));
-        for (sdp, expected) in [
-            (&browser.initial_offer, "VP8/90000"),
-            (&browser.answer_sdp, "H264/90000"),
-        ] {
-            let sections: Vec<_> = sdp
-                .split("\nm=")
-                .filter(|s| s.starts_with("video "))
+        let offered = video_sections(&browser.initial_offer);
+        let answered = video_sections(&browser.answer_sdp);
+        assert_eq!((offered.len(), answered.len()), (2, 2));
+        for (offer, answer) in offered.into_iter().zip(answered) {
+            assert!(first_video_codec(offer).eq_ignore_ascii_case("VP8/90000"));
+            let pts: Vec<_> = offer
+                .lines()
+                .next()
+                .unwrap()
+                .split_ascii_whitespace()
+                .skip(3)
                 .collect();
-            assert_eq!(sections.len(), 2);
-            for section in sections {
+            assert!(offer
+                .lines()
+                .any(|l| l.starts_with("a=fmtp:102 ") && l.contains("profile-level-id=42e01f")));
+            if profiles.len() == 2 {
                 assert!(
-                    section.contains(&format!("profile-level-id={profile:06x}")),
-                    "{section}"
+                    offer
+                        .lines()
+                        .any(|l| l.starts_with("a=fmtp:104 ")
+                            && l.contains("profile-level-id=42001f"))
                 );
-                assert!(
-                    first_video_codec(section).eq_ignore_ascii_case(expected),
-                    "{section}"
-                );
+                assert_eq!(&pts[2..], ["104", "105", "102", "103"]);
             }
+            // Level asymmetry preserves the browser's CB PT 102 (Level 3.1)
+            // while the SFU advertises its own receive capability (Level 4.2).
+            assert_eq!(
+                answer.split_ascii_whitespace().nth(3),
+                Some("102"),
+                "{answer}"
+            );
+            assert!(first_video_codec(answer).eq_ignore_ascii_case("H264/90000"));
+            assert!(
+                answer.lines().any(|l| l.starts_with("a=fmtp:102 ")
+                    && l.contains("profile-level-id=42e02a")
+                    && l.contains("level-asymmetry-allowed=1")),
+                "{answer}"
+            );
+            assert!(!answer.contains("42001f"));
+            assert!(!answer
+                .lines()
+                .next()
+                .unwrap()
+                .split_ascii_whitespace()
+                .any(|pt| matches!(pt, "104" | "105")));
         }
         drive(&mut browser, &mut native, |a, b| {
             a.rtc.is_connected() && b.offers == 3
