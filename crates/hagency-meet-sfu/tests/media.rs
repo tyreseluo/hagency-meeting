@@ -1301,18 +1301,30 @@ async fn strict_reordered_level_switches_never_forward_high_idr() {
         for seq in order {
             let (dst, packet) = &packets[seq - 11];
             a.socket.send_to(packet, *dst).await.unwrap();
+            if seq == 13 {
+                // Confirm the compatible anchor was delivered before a late
+                // SPS can revoke any still-queued packets on its grant.
+                drive(&mut a, &mut b, |_, b| b.received.iter().any(|p| p.2 == low)).await;
+            }
         }
         a.send(a.video, Codec::H264, 14, 42000, &[0x65, 14]);
+        let mut expected = vec![vec![0x67, 0x42, 0xe0, 0x1f, 10], low.to_vec()];
+        if order[0] == 13 {
+            // Late high SPS 11 arrived after 13. Neither 12 nor 14 has
+            // a level proof now. Only a fresh, in-order SPS can resume.
+            let fresh = vec![0x67, 0x42, 0xe0, 0x1f, 15];
+            a.send(a.video, Codec::H264, 15, 45000, &fresh);
+            a.send(a.video, Codec::H264, 16, 48000, &[0x65, 16]);
+            expected.extend([fresh, vec![0x65, 16]]);
+        } else {
+            expected.push(vec![0x65, 14]);
+        }
         drive(&mut a, &mut b, |_, b| {
-            b.received.iter().any(|p| p.2 == [0x65, 14])
+            b.received.last().map(|p| &p.2) == expected.last()
         })
         .await;
-        let video: Vec<_> = b.received.iter().map(|p| p.2.as_slice()).collect();
-        assert_eq!(
-            video,
-            [&[0x67, 0x42, 0xe0, 0x1f, 10][..], &low, &[0x65, 14]],
-            "{order:?}"
-        );
+        let video: Vec<_> = b.received.iter().map(|p| p.2.clone()).collect();
+        assert_eq!(video, expected, "{order:?}");
     }
 }
 
@@ -1405,4 +1417,130 @@ async fn strict_gap_requests_pli_and_waits_for_fresh_sps() {
     a.send(a.video, Codec::H264, 14, 42000, &low);
     drive(&mut a, &mut b, |_, b| b.received.iter().any(|p| p.2 == low)).await;
     assert_eq!(b.received.len(), 2, "{:?}", b.received);
+}
+
+#[tokio::test]
+async fn asymmetric_single_stream_keeps_reordered_srtp_without_pli() {
+    for late in [&[0x65, 11][..], &[0x67, 0x42, 0xe0, 0x33, 11]] {
+        let engine = bind().await;
+        let mut a = Endpoint::with_rtc(&engine, "native", true, interop_client(None), false).await;
+        let mut b = Endpoint::with_rtc(
+            &engine,
+            "browser",
+            false,
+            interop_client(Some(&[0x42001f, 0x42e01f])),
+            false,
+        )
+        .await;
+        drive(&mut a, &mut b, |_, b| b.offers == 2).await;
+        assert!(a.initial_offer.contains("profile-level-id=42e033"));
+        assert!(b.initial_offer.contains("profile-level-id=42e01f"));
+        assert!(b.initial_offer.contains("level-asymmetry-allowed=1"));
+
+        let start = [0x67, 0x42, 0xe0, 0x1f, 10];
+        a.send(a.video, Codec::H264, 10, 30000, &start);
+        // Consume the legitimate subscription PLI before opening the gap.
+        drive(&mut a, &mut b, |a, b| a.plis > 0 && b.received.len() == 1).await;
+        let initial_plis = a.plis;
+        let (dst, eleven) = capture_video(&mut a, &mut b, 11, late).await;
+        let (_, twelve) = capture_video(&mut a, &mut b, 12, &[0x65, 12]).await;
+        a.socket.send_to(&twelve, dst).await.unwrap();
+        a.socket.send_to(&eleven, dst).await.unwrap();
+        a.send(a.video, Codec::H264, 13, 39000, &[0x41, 13]);
+        drive(&mut a, &mut b, |_, b| b.received.len() >= 4).await;
+        // The original grant maps 10 to 1. A reset would close the hole
+        // and lose the late packet instead of preserving its sequence.
+        assert_eq!(b.sequences, [1, 3, 2, 4]);
+        assert_eq!(
+            b.received,
+            [
+                (Codec::H264, 30000, start.to_vec()),
+                (Codec::H264, 36000, vec![0x65, 12]),
+                (Codec::H264, 33000, late.to_vec()),
+                (Codec::H264, 39000, vec![0x41, 13]),
+            ]
+        );
+        assert!(timeout(
+            Duration::from_millis(100),
+            drive(&mut a, &mut b, |a, _| a.plis > initial_plis)
+        )
+        .await
+        .is_err());
+        assert_eq!(a.plis, initial_plis);
+    }
+}
+
+#[tokio::test]
+async fn asymmetric_uplink_rtx_repairs_a_real_srtp_hole() {
+    let engine = bind().await;
+    let mut a = Endpoint::with_rtc(&engine, "native", true, interop_client(None), false).await;
+    let mut b = Endpoint::with_rtc(
+        &engine,
+        "browser",
+        false,
+        interop_client(Some(&[0x42e01f])),
+        false,
+    )
+    .await;
+    drive(&mut a, &mut b, |_, b| b.offers == 2).await;
+    a.send(a.video, Codec::H264, 10, 30000, &[0x67, 0x42, 0xe0, 0x33]);
+    drive(&mut a, &mut b, |a, b| a.plis > 0 && b.received.len() == 1).await;
+    let initial_plis = a.plis;
+
+    // Lose the original on the publisher -> SFU hop. Only the publisher
+    // has a copy of 11, so a subscriber-side NACK alone cannot recover it.
+    drop(capture_video(&mut a, &mut b, 11, &[0x65, 11]).await);
+    for seq in 12..=16 {
+        a.send(
+            a.video,
+            Codec::H264,
+            seq,
+            seq as u32 * 3000,
+            &[0x41, seq as u8],
+        );
+    }
+    drive(&mut a, &mut b, |_, b| b.received.len() >= 7).await;
+    let repaired = b.sequences.iter().position(|n| *n == 2).unwrap();
+    assert_eq!(b.received[repaired], (Codec::H264, 33000, vec![0x65, 11]));
+    assert_eq!(a.plis, initial_plis);
+}
+
+#[tokio::test]
+async fn strict_revocation_does_not_interrupt_a_sibling_browser_grant() {
+    let engine = bind().await;
+    let (mut a, mut strict) = strict_pair(&engine).await;
+    let mut browser = Endpoint::with_rtc(
+        &engine,
+        "browser",
+        false,
+        interop_client(Some(&[0x42e01f])),
+        false,
+    )
+    .await;
+    drive(&mut a, &mut browser, |_, b| b.offers == 2).await;
+
+    let low = [0x67, 0x42, 0xe0, 0x1f, 11];
+    a.send(a.video, Codec::H264, 11, 33000, &low);
+    drive(&mut a, &mut browser, |_, b| b.received.len() == 1).await;
+    drive(&mut a, &mut strict, |_, b| b.received.len() == 2).await;
+    let high = [0x67, 0x42, 0xe0, 0x33, 12];
+    let (dst, twelve) = capture_video(&mut a, &mut browser, 12, &high).await;
+    let (_, thirteen) = capture_video(&mut a, &mut browser, 13, &[0x65, 13]).await;
+    a.socket.send_to(&thirteen, dst).await.unwrap();
+    a.socket.send_to(&twelve, dst).await.unwrap();
+    a.send(a.video, Codec::H264, 14, 42000, &[0x41, 14]);
+    drive(&mut a, &mut browser, |_, b| b.received.len() >= 4).await;
+
+    let fresh = [0x67, 0x42, 0xe0, 0x1f, 15];
+    a.send(a.video, Codec::H264, 15, 45000, &fresh);
+    drive(&mut a, &mut strict, |_, b| {
+        b.received.iter().any(|p| p.2 == fresh)
+    })
+    .await;
+    drive(&mut a, &mut browser, |_, b| b.received.len() >= 5).await;
+    assert_eq!(browser.sequences, [1, 3, 2, 4, 5]);
+    assert_eq!(browser.received[2].2, high);
+    assert_eq!(strict.received.len(), 3, "{:?}", strict.received);
+    assert_eq!(strict.received[1].2, low);
+    assert_eq!(strict.received[2].2, fresh);
 }

@@ -493,7 +493,10 @@ impl State {
                 if changed {
                     t.early.retain(|packet| packet.rid != input.rid);
                 }
-                if changed || codec_changed {
+                // On a gap, only outputs losing a grant should request a
+                // keyframe. Reconcile handles those transitions, leaving
+                // asymmetric single-stream grants and their RTX caches intact.
+                if changed || codec_changed || observation == Observation::StrictGap {
                     room.reconcile(r, s, wire, now, &self.demand);
                 }
                 if matches!(observation, Observation::Drop | Observation::Invalidate) {
@@ -852,6 +855,8 @@ impl Room {
         };
         // Hagency forwards opaque RTP, including IDRs with out-of-band
         // config. Use Router's live edge snapshot without a GOP replay gate.
+        let unproven =
+            t.codec == CodecKind::H264 && !t.levels.proven(input.rid, input.header.seq_no);
         let mut sink = s.fanout(&input.payload);
         for edge in &edges.edges {
             if edge.target_layer != layer || !r.downlink_valid(t.track, edge, now) {
@@ -865,6 +870,11 @@ impl Room {
             else {
                 continue;
             };
+            if unproven
+                && (t.info.simulcast() || !out.binding.is_some_and(|b| b.h264_level_asymmetry))
+            {
+                continue;
+            }
             let rewrite = PacketRewrite {
                 dst_pt: edge.dst_pt,
                 dst_ssrc: edge.dst_ssrc,

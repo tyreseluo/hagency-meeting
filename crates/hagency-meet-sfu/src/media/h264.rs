@@ -11,16 +11,19 @@ pub(super) struct Levels(HashMap<Option<Rid>, Encoding>);
 struct Encoding {
     ssrc: u32,
     h264_level_idc: Option<u8>,
-    last_seq: Option<u64>,
+    expected_seq: Option<u64>,
+    last_sps_seq: Option<u64>,
+    strict_synchronized: bool,
     retired: VecDeque<u32>,
     // Initial out-of-band configuration differs from a broken in-band stream.
-    invalidated: bool,
+    malformed: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Observation {
     Forward,
     Reconcile,
+    StrictGap,
     Drop,
     Invalidate,
 }
@@ -103,42 +106,77 @@ impl Levels {
                 state.retired.pop_front();
             }
             state.retired.push_back(state.ssrc);
-            state.ssrc = ssrc;
-            state.last_seq = None;
+            *state = Encoding {
+                ssrc,
+                retired: std::mem::take(&mut state.retired),
+                ..Default::default()
+            };
         }
 
-        // Strict contiguous admission, using str0m's extended sequence. A
-        // missing packet could be an SPS. Never admit the next slice using
-        // the previous level, even when a late RTX would explain the gap.
-        if state.last_seq.is_some_and(|last| seq <= last) {
-            return Observation::Drop;
+        // The high-water mark is never moved backwards by reordered UDP
+        // or RTX. Loss may hide an SPS, but is not itself a bitstream error.
+        let expected = state.expected_seq;
+        let late = expected.is_some_and(|next| seq < next);
+        if !late {
+            state.expected_seq = Some(seq.saturating_add(1));
         }
-        let gap = state
-            .last_seq
-            .replace(seq)
-            .is_some_and(|last| seq != last + 1);
         match sps_level(payload) {
-            Ok(Some(level)) => {
-                let changed = state.h264_level_idc.replace(level) != Some(level);
-                state.invalidated = false;
-                // A fresh SPS is itself a safe anchor, even after a gap.
-                if changed || reset || gap {
+            Err(()) => {
+                state.malformed = true;
+                state.strict_synchronized = false;
+                state.h264_level_idc = None;
+                Observation::Invalidate
+            }
+            Ok(Some(level)) if !late => {
+                let previous = state.h264_level_idc.replace(level);
+                let synchronized = state.strict_synchronized;
+                state.last_sps_seq = Some(seq);
+                state.malformed = false;
+                state.strict_synchronized = true;
+                if previous != Some(level) || !synchronized {
                     Observation::Reconcile
                 } else {
                     Observation::Forward
                 }
             }
-            Ok(None) if state.invalidated => Observation::Drop,
-            Ok(None) if !reset && !gap => Observation::Forward,
-            _ => {
-                state.h264_level_idc = None;
-                if std::mem::replace(&mut state.invalidated, true) {
-                    Observation::Drop
+            Ok(_) if state.malformed => Observation::Drop,
+            Ok(Some(level)) => {
+                // A late SPS can repair a WebRTC frame, but cannot prove the
+                // level of slices that have already passed through a hole.
+                let changed = if state.last_sps_seq.is_none_or(|last| seq > last) {
+                    state.last_sps_seq = Some(seq);
+                    state.h264_level_idc.replace(level) != Some(level)
                 } else {
-                    Observation::Invalidate
+                    false
+                };
+                if std::mem::take(&mut state.strict_synchronized) {
+                    Observation::StrictGap
+                } else if changed {
+                    Observation::Reconcile
+                } else {
+                    Observation::Forward
+                }
+            }
+            Ok(None) if reset => Observation::Reconcile,
+            Ok(None) => {
+                if expected.is_some_and(|next| seq > next)
+                    && std::mem::take(&mut state.strict_synchronized)
+                {
+                    Observation::StrictGap
+                } else {
+                    Observation::Forward
                 }
             }
         }
+    }
+
+    // A fresh SPS can jump over a hole and re-enable capped outputs before
+    // an earlier slice arrives. That older slice belongs only on uncapped
+    // WebRTC legs. Apply this check to the SDP-wait prefix as well.
+    pub(super) fn proven(&self, rid: Option<Rid>, seq: u64) -> bool {
+        self.0.get(&rid).is_some_and(|e| {
+            e.strict_synchronized && e.last_sps_seq.is_some_and(|start| seq >= start)
+        })
     }
 
     fn candidates(requested: Layer) -> &'static [Layer] {
@@ -161,7 +199,7 @@ impl Levels {
             .find(|&layer| {
                 self.0
                     .get(&info.rid(layer))
-                    .is_none_or(|e| e.h264_level_idc.is_none())
+                    .is_none_or(|e| !e.strict_synchronized)
             })
             .unwrap_or(Layer::Low)
     }
@@ -179,13 +217,14 @@ impl Levels {
         // single-stream cutoff. Never infer this exception for symmetric SDP.
         if asymmetric && !info.simulcast() {
             let encoding = self.0.get(&info.rid(requested));
-            // Preserve ordinary out-of-band single-stream startup. Once an
-            // SPS is malformed or lost, require a new valid one even here.
-            return encoding.is_none_or(|e| !e.invalidated).then_some(requested);
+            // Keep the grant through gaps so the receiver can reorder or
+            // repair packets. Only malformed input requires a fresh SPS.
+            return encoding.is_none_or(|e| !e.malformed).then_some(requested);
         }
         Self::candidates(requested).iter().copied().find(|&layer| {
             self.0
                 .get(&info.rid(layer))
+                .filter(|e| e.strict_synchronized && !e.malformed)
                 .and_then(|e| e.h264_level_idc)
                 .is_some_and(|v| v <= max_level.unwrap_or(0x1f))
         })
@@ -235,60 +274,89 @@ mod tests {
     }
 
     #[test]
-    fn strict_level_resets_on_ssrc_change_and_rejects_late_packets() {
+    fn late_packets_do_not_rewind_the_level_or_reopen_strict_access() {
         let info = video("");
         let mut levels = Levels::default();
         let strict = |levels: &Levels| levels.select(&info, Layer::High, None, false);
         let low = [0x67, 0x42, 0xe0, 0x1f];
         let high = [0x67, 0x42, 0xe0, 0x33];
         assert_eq!(strict(&levels), None);
-        levels.observe(None, 1, 1, &high);
-        assert_eq!(strict(&levels), None);
-        assert_eq!(
-            levels.select(&info, Layer::High, Some(0x1f), true),
-            Some(Layer::High)
-        );
-        levels.observe(None, 1, 5, &low);
-        assert_eq!(levels.observe(None, 1, 4, &[0x65, 0]), Observation::Drop);
-        assert_eq!(levels.observe(None, 1, 2, &high), Observation::Drop);
+        levels.observe(None, 1, 10, &low);
+        levels.observe(None, 1, 13, &low);
         assert_eq!(strict(&levels), Some(Layer::High));
-        assert_eq!(levels.observe(None, 1, 6, &low), Observation::Forward);
+        assert_eq!(
+            levels.observe(None, 1, 12, &[0x65, 0]),
+            Observation::Forward
+        );
+        assert!(!levels.proven(None, 12));
+        assert!(levels.proven(None, 13));
+        assert_eq!(levels.observe(None, 1, 11, &high), Observation::StrictGap);
+        assert_eq!(levels.0[&None].last_sps_seq, Some(13));
+        assert_eq!(levels.0[&None].h264_level_idc, Some(0x1f));
+        assert_eq!(levels.0[&None].expected_seq, Some(14));
+        assert_eq!(strict(&levels), None);
+        assert_eq!(levels.observe(None, 1, 14, &low), Observation::Reconcile);
+        assert_eq!(strict(&levels), Some(Layer::High));
         assert_eq!(
             levels.observe(None, 2, 1, &[0x65, 1]),
-            Observation::Invalidate
+            Observation::Reconcile
         );
         assert_eq!(strict(&levels), None);
-        levels.observe(None, 2, 2, &low);
-        assert_eq!(
-            levels.observe(None, 2, 3, &[0x78, 0, 4, 0x67]),
-            Observation::Invalidate
-        );
-        assert_eq!(strict(&levels), None);
+        assert_eq!(levels.0[&None].h264_level_idc, None);
+        assert!(!levels.0[&None].malformed);
     }
 
     #[test]
-    fn gap_or_malformed_sps_requires_a_fresh_anchor() {
+    fn gap_preserves_single_stream_but_suspends_capped_outputs() {
         let info = video("a=simulcast:send main\n");
+        let multi = video("a=simulcast:send low;mid;main\n");
         let rid = info.rid(Layer::High);
+        let mut levels = Levels::default();
+        let low = [0x67, 0x42, 0xe0, 0x1f];
+        let high = [0x67, 0x42, 0xe0, 0x33];
+        levels.observe(rid, 1, 10, &low);
+        assert_eq!(
+            levels.observe(rid, 1, 12, &[0x65, 12]),
+            Observation::StrictGap
+        );
+        assert_eq!(
+            levels.select(&info, Layer::High, None, true),
+            Some(Layer::High)
+        );
+        assert_eq!(levels.select(&info, Layer::High, None, false), None);
+        assert_eq!(levels.select(&multi, Layer::High, None, true), None);
+        assert_eq!(levels.observe(rid, 1, 11, &high), Observation::Reconcile);
+        assert_eq!(levels.0[&rid].h264_level_idc, Some(0x33));
+        assert_eq!(
+            levels.observe(rid, 1, 13, &[0x65, 13]),
+            Observation::Forward
+        );
+        assert_eq!(levels.select(&info, Layer::High, Some(0x33), false), None);
+        assert_eq!(levels.observe(rid, 1, 14, &low), Observation::Reconcile);
+        assert_eq!(
+            levels.select(&multi, Layer::High, None, true),
+            Some(Layer::High)
+        );
+    }
+
+    #[test]
+    fn malformed_input_blocks_even_asymmetric_until_a_front_sps() {
+        let info = video("");
         let mut levels = Levels::default();
         let allowed = |levels: &Levels| levels.select(&info, Layer::High, None, true);
         let high = [0x67, 0x42, 0xe0, 0x33];
-        levels.observe(rid, 1, 10, &high);
+        levels.observe(None, 1, 10, &high);
         assert_eq!(allowed(&levels), Some(Layer::High));
         assert_eq!(
-            levels.observe(rid, 1, 12, &[0x65, 12]),
+            levels.observe(None, 1, 14, &[0x67, 0x42]),
             Observation::Invalidate
         );
-        assert_eq!(levels.observe(rid, 1, 11, &high), Observation::Drop);
-        assert_eq!(levels.observe(rid, 1, 13, &[0x65, 13]), Observation::Drop);
+        assert_eq!(levels.observe(None, 1, 11, &high), Observation::Drop);
+        assert_eq!(levels.observe(None, 1, 15, &[0x65, 15]), Observation::Drop);
+        assert_eq!(levels.0[&None].expected_seq, Some(16));
         assert_eq!(allowed(&levels), None);
-        levels.observe(rid, 1, 14, &high);
+        assert_eq!(levels.observe(None, 1, 16, &high), Observation::Reconcile);
         assert_eq!(allowed(&levels), Some(Layer::High));
-        assert_eq!(
-            levels.observe(rid, 1, 15, &[0x67, 0x42]),
-            Observation::Invalidate
-        );
-        assert_eq!(allowed(&levels), None);
     }
 
     #[test]
