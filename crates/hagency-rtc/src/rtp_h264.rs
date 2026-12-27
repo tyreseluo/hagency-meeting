@@ -5,6 +5,7 @@ use fluxrtc_proto::Tick;
 use std::time::{Duration, Instant};
 pub(crate) use video_reassembly::is_refresh;
 pub use video_reassembly::{packetize, packetize_into, split_annex_b, MAX_PAYLOAD, MTU};
+pub use video_reassembly::{parse_idr_pps_id, parse_pps_ids, parse_sps_id};
 
 #[derive(Default)]
 pub struct Depacketizer {
@@ -65,8 +66,21 @@ mod tests {
             0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x2a, 0xda, 0x79, 0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80, 0,
             0, 0, 1, 0x65, 0x88, 0x84, 0x21,
         ];
-        b.extend([12; 4100]);
+        b.extend([12; 4097]);
         b
+    }
+    #[test]
+    fn shared_parsers_validate_refresh_and_reject_truncated_headers() {
+        let frame = sample();
+        let units = split_annex_b(&frame);
+        assert_eq!(parse_sps_id(units[0]), Some(0));
+        assert_eq!(parse_pps_ids(units[1]), Some((0, 0)));
+        assert_eq!(parse_idr_pps_id(units[2]), Some(0));
+        assert!(is_refresh(&frame));
+        assert_eq!(packetize(&frame).unwrap().len(), 5);
+        assert_eq!(parse_sps_id(&[0x67, 42]), None);
+        assert_eq!(parse_pps_ids(&[0x48, 9]), None);
+        assert_eq!(parse_idr_pps_id(&[0x65, 12]), None);
     }
     #[test]
     fn both_prefixes() {

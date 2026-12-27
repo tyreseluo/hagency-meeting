@@ -1,5 +1,5 @@
-//! Packed desktop capture to limited-range BT.709 NV12. The fixed-point
-//! coefficients and signed chroma rounding match Makepad's VideoColor::BT709.
+//! Packed desktop capture to BT.601 video-range NV12, matching the
+//! meeting UI's texture upload for both camera and screen-share frames.
 use crate::DecodedVideoFrame;
 
 type Rgb = [i32; 3];
@@ -9,14 +9,18 @@ fn block(pixels: [Rgb; 4]) -> ([u8; 2], [u8; 2], [u8; 2]) {
     let mut u = 0;
     let mut v = 0;
     let [a, b, c, d] = pixels.map(|[r, g, b]| {
-        u += (-26 * r - 87 * g + 112 * b) >> 8;
-        v += (112 * r - 102 * g - 10 * b) >> 8;
-        (16 + ((47 * r + 157 * g + 16 * b) >> 8)) as u8
+        // Round chroma only after averaging the four fixed-point samples.
+        u += -38 * r - 74 * g + 112 * b;
+        v += 112 * r - 94 * g - 18 * b;
+        (16 + ((66 * r + 129 * g + 25 * b + 128) >> 8)) as u8
     });
     (
         [a, b],
         [c, d],
-        [(128 + (u + 2) / 4) as u8, (128 + (v + 2) / 4) as u8],
+        [
+            (128 + ((u + 512) >> 10)) as u8,
+            (128 + ((v + 512) >> 10)) as u8,
+        ],
     )
 }
 
@@ -234,6 +238,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bt601_video_range_primaries_and_neutral_endpoints() {
+        for (rgb, y, uv) in [
+            ([0, 0, 0], 16, [128, 128]),
+            ([255, 255, 255], 235, [128, 128]),
+            ([255, 0, 0], 82, [90, 240]),
+            ([0, 255, 0], 144, [54, 34]),
+            ([0, 0, 255], 41, [240, 110]),
+        ] {
+            assert_eq!(block([rgb; 4]), ([y; 2], [y; 2], uv));
+        }
+    }
+
+    #[test]
     fn full_hd_fast_path_reuses_both_planes_across_rgba_and_bgra() {
         let (mut y, mut uv) = (Vec::new(), Vec::new());
         let src = [255, 0, 0, 91].repeat(1920 * 1080);
@@ -250,8 +267,8 @@ mod tests {
         );
         assert_eq!(size, Some((1920, 1080)));
         assert_eq!((y.len(), uv.len()), (1920 * 1080, 1920 * 540));
-        assert!(y.iter().all(|&v| v == 62));
-        assert!(uv.as_chunks::<2>().0.iter().all(|&v| v == [103, 239]));
+        assert!(y.iter().all(|&v| v == 82));
+        assert!(uv.as_chunks::<2>().0.iter().all(|&v| v == [90, 240]));
         let allocation = (y.as_ptr(), y.capacity(), uv.as_ptr(), uv.capacity());
         assert_eq!(
             convert_rgba_to_nv12_into(
@@ -271,8 +288,8 @@ mod tests {
             allocation,
             (y.as_ptr(), y.capacity(), uv.as_ptr(), uv.capacity())
         );
-        assert!(y.iter().all(|&v| v == 31));
-        assert!(uv.as_chunks::<2>().0.iter().all(|&v| v == [239, 119]));
+        assert!(y.iter().all(|&v| v == 41));
+        assert!(uv.as_chunks::<2>().0.iter().all(|&v| v == [240, 110]));
     }
 
     #[test]
@@ -283,7 +300,7 @@ mod tests {
         let f = rgba_to_nv12_frame(&bytes, 3, 3, 16, [2, 1, 0], 1920, 1080, 42, false).unwrap();
         assert!(f.valid_nv12() && !f.is_screen_share);
         assert_eq!((f.width, f.height, f.pts_us), (2, 2, 42));
-        assert_eq!(f.y_plane, [16, 62, 172, 31]);
+        assert_eq!(f.y_plane, [16, 82, 144, 41]);
         assert_eq!(f.uv_plane, [128, 128]);
     }
 
@@ -303,7 +320,7 @@ mod tests {
         // 3024 * 1080 / 1964 yields an even image width of 1662.
         for row in f.y_plane.as_chunks::<1920>().0 {
             assert!(row[..128].iter().chain(&row[1790..]).all(|&v| v == 16));
-            assert!(row[128..1790].iter().all(|&v| v == 62));
+            assert!(row[128..1790].iter().all(|&v| v == 82));
         }
         for row in f.uv_plane.as_chunks::<1920>().0 {
             assert!(row[..128].iter().chain(&row[1790..]).all(|&v| v == 128));
@@ -311,7 +328,7 @@ mod tests {
                 .as_chunks::<2>()
                 .0
                 .iter()
-                .all(|&v| v == [103, 239]));
+                .all(|&v| v == [90, 240]));
         }
     }
 
