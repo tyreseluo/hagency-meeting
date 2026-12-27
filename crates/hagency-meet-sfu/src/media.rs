@@ -89,7 +89,7 @@ struct Member {
     signals: mpsc::Sender<Server>,
     choices: Choices,
     connected: bool,
-    video_target: bool,
+    video_target_bps: u64,
     pending: bool,
     retired: HashSet<Mid>,
     rejected: HashSet<Source>,
@@ -225,7 +225,7 @@ impl State {
                     id,
                     signals,
                     connected: false,
-                    video_target: false,
+                    video_target_bps: 0,
                     pending: false,
                     changed: false,
                     retired: HashSet::new(),
@@ -534,17 +534,22 @@ impl Room {
         for t in self.tracks.values_mut() {
             t.waiting = false;
         }
-        let has_video = self.tracks.values().any(|t| t.info.kind != Kind::Audio);
+        // Allow a 12 Mbps 1440p60 presentation alongside a camera. This is
+        // a probing target, so TWCC can still back off under congestion.
+        let target_bps = if self.tracks.values().any(|t| t.info.kind != Kind::Audio) {
+            16_000_000
+        } else {
+            0
+        };
         for (&dst, member) in &mut self.members {
             if !member.connected {
                 continue;
             }
             // Changing the target rearms the pacer. Do this only on room
             // transitions, with no minimum padding demand.
-            if has_video != member.video_target {
-                let target = if has_video { 8_000_000 } else { 0 };
-                match s.with_peer(dst, |peer| peer.bandwidth_target(0, target)) {
-                    Ok(()) => member.video_target = has_video,
+            if member.video_target_bps != target_bps {
+                match s.with_peer(dst, |peer| peer.bandwidth_target(0, target_bps)) {
+                    Ok(()) => member.video_target_bps = target_bps,
                     Err(err) => tracing::warn!(%err, "could not update TWCC target"),
                 }
             }
@@ -1032,16 +1037,16 @@ mod tests {
             let mut state = State::new(broadcast::channel(8).0, broadcast::channel(8).0);
             let (a, _, _, _a_rx) = publish(&mut state, s, wire, "alice", Media::Audio);
             state.event(s, wire, a, PeerEvent::Rtc(Box::new(Event::Connected)));
-            assert!(!state.rooms[&wire].members[&a].video_target);
+            assert_eq!(state.rooms[&wire].members[&a].video_target_bps, 0);
             let (b, _, _, _b_rx) = publish(&mut state, s, wire, "bob", Media::Video);
-            assert!(state.rooms[&wire].members[&a].video_target);
-            assert!(!state.rooms[&wire].members[&b].video_target);
+            assert_eq!(state.rooms[&wire].members[&a].video_target_bps, 16_000_000);
+            assert_eq!(state.rooms[&wire].members[&b].video_target_bps, 0);
             state.event(s, wire, b, PeerEvent::Rtc(Box::new(Event::Connected)));
-            assert!(state.rooms[&wire].members[&b].video_target);
+            assert_eq!(state.rooms[&wire].members[&b].video_target_bps, 16_000_000);
             state
                 .command(s, wire, "bob".into(), Command::Leave)
                 .unwrap();
-            assert!(!state.rooms[&wire].members[&a].video_target);
+            assert_eq!(state.rooms[&wire].members[&a].video_target_bps, 0);
         })
         .await
         .unwrap();

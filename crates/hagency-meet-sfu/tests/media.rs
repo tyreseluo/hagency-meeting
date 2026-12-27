@@ -60,7 +60,7 @@ struct Endpoint {
     audio: Mid,
     video: Mid,
     screen: Option<Mid>,
-    received_mids: Vec<Mid>,
+    received_headers: Vec<(Mid, bool)>,
     initial_offer: String,
     received: Vec<(Codec, u32, Vec<u8>)>,
     sequences: Vec<u16>,
@@ -90,7 +90,7 @@ impl Endpoint {
     ) -> Self {
         let peer = Self::with_rtc(engine, id, publish, client_with_audio(opus, red), false).await;
         assert!(peer.initial_offer.contains("profile-level-id=42e01f"));
-        assert!(peer.answer_sdp.contains("profile-level-id=42e02a"));
+        assert!(peer.answer_sdp.contains("profile-level-id=42e033"));
         peer
     }
     async fn with_rtc(
@@ -160,7 +160,7 @@ impl Endpoint {
             video,
             screen,
             initial_offer,
-            received_mids: vec![],
+            received_headers: vec![],
             received: vec![],
             sequences: vec![],
             reject_next_camera: false,
@@ -209,7 +209,7 @@ impl Endpoint {
                         .stream_rx(&p.header.ssrc)
                         .unwrap()
                         .mid();
-                    self.received_mids.push(mid);
+                    self.received_headers.push((mid, p.header.marker));
                     self.sequences.push(p.header.sequence_number);
                     self.received
                         .push((codec, p.header.timestamp, p.payload.to_vec()));
@@ -270,6 +270,18 @@ impl Endpoint {
     }
 
     fn send(&mut self, mid: Mid, codec: Codec, seq: u64, ts: u32, payload: &[u8]) {
+        self.send_packet(mid, codec, seq, ts, payload, true);
+    }
+
+    fn send_packet(
+        &mut self,
+        mid: Mid,
+        codec: Codec,
+        seq: u64,
+        ts: u32,
+        payload: &[u8],
+        marker: bool,
+    ) {
         // Two H.264 profiles can share a codec enum, but only the agreed
         // payload type may be used for this media section.
         let negotiated = self.rtc.media(mid).unwrap().remote_pts();
@@ -285,7 +297,7 @@ impl Endpoint {
             .unwrap()
             .write_rtp(
                 RtpWrite::new(pt, seq.into(), ts, Instant::now(), payload.to_vec())
-                    .marker(true)
+                    .marker(marker)
                     .nackable(mid != self.audio),
             );
     }
@@ -307,11 +319,11 @@ async fn drive(a: &mut Endpoint, b: &mut Endpoint, until: impl Fn(&Endpoint, &En
     .await;
     assert!(
         result.is_ok(),
-        "connected {:?}, offers {:?}, PLIs {}, packets {:?}",
+        "connected {:?}, offers {:?}, PLIs {}, received packet counts {:?}",
         (a.rtc.is_connected(), b.rtc.is_connected()),
         (a.offers, b.offers),
         a.plis,
-        b.received
+        (a.received.len(), b.received.len())
     );
 }
 
@@ -937,7 +949,7 @@ fn interop_client(browser_profiles: Option<&[u32]>) -> Rtc {
     if let Some(profiles) = browser_profiles {
         builder = builder.enable_vp8(true);
         for &profile in profiles {
-            let pt: u8 = if profile == 0x42e01f { 102 } else { 104 };
+            let pt: u8 = if profile == 0x42001f { 104 } else { 102 };
             builder
                 .codec_config()
                 .add_h264(pt.into(), Some((pt + 1).into()), true, profile);
@@ -966,9 +978,35 @@ fn first_video_codec(section: &str) -> &str {
         .unwrap()
 }
 
+// Synthetic IDR fragments with distinct contents for each stream and sequence.
+// Keep one RTP timestamp for the whole NAL and mark only its final fragment.
+fn idr_burst(tag: u8, count: usize) -> Vec<Vec<u8>> {
+    (0..count)
+        .map(|i| {
+            let mut payload = vec![tag; 1200];
+            payload[0] = 0x7c; // FU-A, NRI = 3
+            payload[1] = 5 | if i == 0 {
+                0x80
+            } else if i + 1 == count {
+                0x40
+            } else {
+                0
+            };
+            payload[2] = i as u8;
+            payload
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn vp8_first_browser_sends_camera_and_slides_to_h264_only_native() {
-    for profiles in [&[0x42e01f][..], &[0x42001f, 0x42e01f]] {
+    for profiles in [
+        &[0x42e01f][..],
+        &[0x42001f, 0x42e01f],
+        &[0x42e02a],
+        &[0x42001f, 0x42e02a],
+    ] {
+        let constrained = format!("profile-level-id={:06x}", profiles.last().unwrap());
         let engine = bind().await;
         let mut browser = Endpoint::with_rtc(
             &engine,
@@ -995,7 +1033,7 @@ async fn vp8_first_browser_sends_camera_and_slides_to_h264_only_native() {
                 .collect();
             assert!(offer
                 .lines()
-                .any(|l| l.starts_with("a=fmtp:102 ") && l.contains("profile-level-id=42e01f")));
+                .any(|l| l.starts_with("a=fmtp:102 ") && l.contains(&constrained)));
             if profiles.len() == 2 {
                 assert!(
                     offer
@@ -1005,8 +1043,8 @@ async fn vp8_first_browser_sends_camera_and_slides_to_h264_only_native() {
                 );
                 assert_eq!(&pts[2..], ["104", "105", "102", "103"]);
             }
-            // Level asymmetry preserves the browser's CB PT 102 (Level 3.1)
-            // while the SFU advertises its own receive capability (Level 4.2).
+            // Level asymmetry preserves the browser's CB PT 102 (3.1 or 4.2)
+            // while the SFU advertises its own receive capability (Level 5.1).
             assert_eq!(
                 answer.split_ascii_whitespace().nth(3),
                 Some("102"),
@@ -1015,7 +1053,7 @@ async fn vp8_first_browser_sends_camera_and_slides_to_h264_only_native() {
             assert!(first_video_codec(answer).eq_ignore_ascii_case("H264/90000"));
             assert!(
                 answer.lines().any(|l| l.starts_with("a=fmtp:102 ")
-                    && l.contains("profile-level-id=42e02a")
+                    && l.contains("profile-level-id=42e033")
                     && l.contains("level-asymmetry-allowed=1")),
                 "{answer}"
             );
@@ -1034,9 +1072,9 @@ async fn vp8_first_browser_sends_camera_and_slides_to_h264_only_native() {
         let offer = &native.last_offer;
         assert_eq!(offer.matches("a=content:slides").count(), 1);
         let mut expected = Vec::new();
-        for (stream, mid, value) in [
-            ("browser", browser.video, 1),
-            ("browser-screen", browser.screen.unwrap(), 2),
+        for (stream, mid, fragments) in [
+            ("browser", browser.video, idr_burst(1, 16)),
+            ("browser-screen", browser.screen.unwrap(), idr_burst(2, 96)),
         ] {
             let section = offer
                 .split("\nm=")
@@ -1046,16 +1084,43 @@ async fn vp8_first_browser_sends_camera_and_slides_to_h264_only_native() {
                 first_video_codec(section).eq_ignore_ascii_case("H264/90000"),
                 "{section}"
             );
-            assert_eq!(section.contains("a=content:slides"), value == 2);
-            let mut payload = vec![value; 1200];
-            payload[0] = 0x65;
-            browser.send(mid, Codec::H264, 1, 1500, &payload);
-            expected.push((last_mid(section), payload));
+            assert!(section.contains("profile-level-id=42e033"));
+            assert!(section.contains("level-asymmetry-allowed=1"));
+            assert!(!section.contains("profile-level-id=42001f"));
+            assert_eq!(
+                section.contains("a=content:slides"),
+                stream == "browser-screen"
+            );
+            for (i, payload) in fragments.iter().enumerate() {
+                browser.send_packet(
+                    mid,
+                    Codec::H264,
+                    i as u64 + 1,
+                    1500,
+                    payload,
+                    i + 1 == fragments.len(),
+                );
+            }
+            expected.push((last_mid(section), fragments));
         }
-        drive(&mut browser, &mut native, |_, b| b.received.len() >= 2).await;
-        for (mid, payload) in expected {
-            let index = native.received_mids.iter().position(|m| *m == mid).unwrap();
-            assert_eq!(native.received[index], (Codec::H264, 1500, payload));
+        let total: usize = expected.iter().map(|(_, packets)| packets.len()).sum();
+        drive(&mut browser, &mut native, |_, b| b.received.len() >= total).await;
+        for (mid, fragments) in expected {
+            let mut indices: Vec<_> = native
+                .received_headers
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &(m, _))| (m == mid).then_some(i))
+                .collect();
+            indices.sort_unstable_by_key(|&i| native.sequences[i]);
+            assert_eq!(indices.len(), fragments.len());
+            for (n, i) in indices.into_iter().enumerate() {
+                assert_eq!(native.sequences[i] as usize, n + 1);
+                assert_eq!(native.received_headers[i].1, n + 1 == fragments.len());
+                let (codec, timestamp, payload) = &native.received[i];
+                assert_eq!((*codec, *timestamp), (Codec::H264, 1500));
+                assert_eq!(payload, &fragments[n], "MID {mid} fragment {n}");
+            }
         }
     }
 }
