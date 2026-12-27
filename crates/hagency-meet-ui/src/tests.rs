@@ -274,7 +274,7 @@ fn upload_nv12_rotates_and_reuses_texture() {
 fn camera_keyframe_before_unmute_survives_draw_but_not_a_later_mute() {
     on_test_cx(|| {
         let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingStageView{}}));
-        let set_muted = |s: &mut Scene, video_muted| {
+        let set_muted = |s: &mut Scene, video_muted, speaking_level| {
             s.root
                 .borrow_mut::<MeetingStageView>()
                 .unwrap()
@@ -282,12 +282,13 @@ fn camera_keyframe_before_unmute_survives_draw_but_not_a_later_mute() {
                     &mut s.cx,
                     vec![ParticipantSummary {
                         video_muted,
+                        speaking_level,
                         ..peer(1)
                     }],
                 );
             s.draw(1120., 720.);
         };
-        set_muted(&mut s, true);
+        set_muted(&mut s, true, 0.);
         {
             let mut stage = s.root.borrow_mut::<MeetingStageView>().unwrap();
             assert!(stage.visible_tracks().is_empty());
@@ -296,11 +297,50 @@ fn camera_keyframe_before_unmute_survives_draw_but_not_a_later_mute() {
         }
         s.draw(1120., 720.);
         assert_eq!(s.main_aspect(), 0.);
-        set_muted(&mut s, false);
-        assert_eq!(s.main_aspect(), 1.);
-        set_muted(&mut s, true);
-        set_muted(&mut s, false);
+        set_muted(&mut s, true, 0.7);
         assert_eq!(s.main_aspect(), 0.);
+        assert_eq!(
+            s.root
+                .borrow::<MeetingStageView>()
+                .unwrap()
+                .visible_tracks(),
+            [("1".into(), false)]
+        );
+        set_muted(&mut s, false, 0.);
+        assert_eq!(s.main_aspect(), 1.);
+        set_muted(&mut s, true, 0.);
+        set_muted(&mut s, false, 0.);
+        assert_eq!(s.main_aspect(), 0.);
+    });
+}
+
+#[test]
+fn early_camera_expires_or_is_removed_when_a_peer_leaves() {
+    use std::time::{Duration, Instant};
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingStageView{}}));
+        for leave in [false, true] {
+            let mut p = peer(1);
+            p.video_muted = true;
+            {
+                let mut stage = s.root.borrow_mut::<MeetingStageView>().unwrap();
+                stage.set_participants(&mut s.cx, vec![p.clone()]);
+                stage.set_frame(&mut s.cx, &frame()).unwrap();
+                if leave {
+                    stage.set_participants(&mut s.cx, vec![]);
+                } else {
+                    let now = Instant::now();
+                    stage.expire_early_cameras(now + Duration::from_secs(2));
+                    assert_eq!(stage.visible_tracks().len(), 1);
+                    stage.expire_early_cameras(now + Duration::from_secs(3));
+                }
+                assert!(stage.visible_tracks().is_empty());
+                p.video_muted = false;
+                stage.set_participants(&mut s.cx, vec![p]);
+            }
+            s.draw(1120., 720.);
+            assert_eq!(s.main_aspect(), 0.);
+        }
     });
 }
 
@@ -1057,18 +1097,19 @@ fn pre_join_studio_centers_and_never_clips_desktop_actions() {
     });
 }
 
+fn companion(active: bool) -> UiPersonalAgentOption {
+    UiPersonalAgentOption {
+        id: "assistant".into(),
+        name: "Assistant".into(),
+        active,
+    }
+}
+
 fn configure_companion(s: &mut Scene) {
     s.root
         .borrow_mut::<MeetingStageView>()
         .unwrap()
-        .set_personal_agents(
-            &mut s.cx,
-            vec![UiPersonalAgentOption {
-                id: "assistant".into(),
-                name: "Assistant".into(),
-                active: false,
-            }],
-        );
+        .set_personal_agents(&mut s.cx, vec![companion(true)]);
 }
 
 #[test]
@@ -2935,6 +2976,59 @@ fn advisor_personal_chips_emit_host_ids_without_optimistic_access() {
 }
 
 #[test]
+fn whisper_requires_selected_recipients_and_stops_on_last_uncheck() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingStageView{}}));
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_personal_agents(&mut s.cx, vec![companion(false)]);
+        s.draw(1180., 720.);
+        assert!(emitted(&s.click(id!(whisper_btn))).is_none());
+        assert!(s.root.widget(&s.cx, ids!(advisor_panel)).visible());
+        assert_eq!(
+            s.root.widget(&s.cx, ids!(toast_text)).text(),
+            "请先勾选至少 1 个随行个人 Agent"
+        );
+        let set = |s: &mut Scene, count| {
+            s.root
+                .borrow_mut::<MeetingStageView>()
+                .unwrap()
+                .set_private_whisper(&mut s.cx, true, 0.5, count)
+        };
+        configure_companion(&mut s);
+        set(&mut s, 0);
+        assert!(!s.root.widget(&s.cx, ids!(whisper_banner)).visible());
+        set(&mut s, 1);
+        s.draw(1180., 720.);
+        assert!(s.root.widget(&s.cx, ids!(whisper_banner)).visible());
+        let chip = s
+            .root
+            .view(&s.cx, ids!(personal_chips))
+            .borrow()
+            .unwrap()
+            .children[0]
+            .1
+            .clone();
+        let actions = s.pointer_click(chip.area().rect(&s.cx).center());
+        assert!(actions.iter().any(|a| matches!(
+            a.downcast_ref::<MeetUiAction>(),
+            Some(MeetUiAction::TogglePersonalAgent { active: false, .. })
+        )));
+        assert!(actions.iter().any(|a| matches!(
+            a.downcast_ref::<MeetUiAction>(),
+            Some(MeetUiAction::SetPrivateWhisper(false))
+        )));
+        assert!(!s.root.widget(&s.cx, ids!(whisper_banner)).visible());
+        assert_eq!(s.root.widget(&s.cx, ids!(whisper_btn)).text(), "对内说");
+        set(&mut s, 1);
+        assert!(!s.root.widget(&s.cx, ids!(whisper_banner)).visible());
+        assert!(emitted(&s.click(id!(whisper_btn))).is_none());
+        assert!(s.root.widget(&s.cx, ids!(advisor_panel)).visible());
+    });
+}
+
+#[test]
 fn private_whisper_meter_and_dock_fit_phone_foldable_and_desktop() {
     on_test_cx(|| {
         let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingStageView{}}));
@@ -3001,7 +3095,7 @@ fn private_whisper_meter_and_dock_fit_phone_foldable_and_desktop() {
             }
         }
         for (input, expected) in [(0.45, 0.45), (-0.5, 0.), (1.4, 1.), (f32::NAN, 0.)] {
-            set(&mut s, true, input, 0);
+            set(&mut s, true, input, 1);
             let mut level = [-1.];
             s.root
                 .view(&s.cx, ids!(whisper_meter))
@@ -3051,6 +3145,28 @@ fn option_space_is_hold_only_and_releases_on_alt_space_or_focus_loss() {
             })
         };
         assert!(emitted(&send(&mut s, down(true, false))).is_none());
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_personal_agents(&mut s.cx, vec![companion(false)]);
+        assert!(emitted(&send(&mut s, down(true, false))).is_none());
+        assert!(s.root.widget(&s.cx, ids!(advisor_panel)).visible());
+        configure_companion(&mut s);
+        assert!(matches!(
+            emitted(&send(&mut s, down(true, false))),
+            Some(MeetUiAction::SetPrivateWhisper(true))
+        ));
+        let removed = s.cx.capture_actions(|cx| {
+            s.root
+                .borrow_mut::<MeetingStageView>()
+                .unwrap()
+                .set_personal_agents(cx, vec![companion(false)])
+        });
+        assert!(matches!(
+            emitted(&removed),
+            Some(MeetUiAction::SetPrivateWhisper(false))
+        ));
+        assert!(emitted(&send(&mut s, up(KeyCode::Space))).is_none());
         configure_companion(&mut s);
         s.draw(1180., 720.);
         assert!(s.root.widget(&s.cx, ids!(whisper_btn)).visible());

@@ -271,8 +271,14 @@ async function refreshChecks() {
   assert.deepEqual(attempts[2],processing);
   await page.evaluate(()=>{micTrack.stop();micTrack.dispatchEvent(new Event('ended'))});
   await page.waitForFunction(()=>calls.length===4&&sender.track===micTrack&&micTrack.readyState==='live');
-  await page.click('#people');
-  await page.click('#agents summary');
+  // No selected recipients. Even repeated attempts must leave capture alone.
+  for (let i=0;i<2;i++) {
+    await page.click('#whisper');
+    assert(await page.isVisible('#agents[open] input'));
+    assert(!await page.isVisible('#private'));
+    assert(await page.evaluate(()=>sender.track.enabled && !window.speech));
+    assert.match(await page.textContent('#toast'),/Select an Agent first|请先勾选随行 Agent/);
+  }
   const bots=['Claude','WorkBuddy'];
   assert.equal(await page.locator('#agents input').count(),bots.length);
   for(const name of bots)await page.check('#agents input[value="'+name+'"]');
@@ -327,6 +333,33 @@ async function refreshChecks() {
     return performance.now()-start;
   });
   assert(delayed>=149&&delayed<1500);
+
+  // The last local uncheck must release the mic in the same event, even
+  // during the normal 150 ms stop delay.
+  await page.click('#whisper');
+  assert(await page.evaluate(()=>{
+    const [first,last]=document.querySelectorAll('#agents input');
+    first.click();
+    if (!window.speech || sender.track.enabled) return false;
+    document.querySelector('#whisper').click();
+    last.click();
+    return !window.speech && sender.track.enabled && document.querySelector('#private').hidden;
+  }));
+  await page.waitForFunction(()=>!document.querySelector('#mic').disabled);
+  assert.deepEqual((await stored()).a,[]);
+  const restoreAgents=async()=>{
+    event({type:'peer_agents_updated',peer_id:'self',personal_agent_count:2,personal_agents:bots});
+    await page.waitForFunction(()=>document.querySelectorAll('#agents input:checked').length===2);
+  };
+  await restoreAgents();
+  await page.click('#whisper');
+  assert(await page.evaluate(()=>!!window.speech && !sender.track.enabled));
+  const priorUpdates=events.filter(m=>m.type==='update_personal_agents').length;
+  event({type:'peer_agents_updated',peer_id:'self',personal_agent_count:0,personal_agents:[]});
+  await page.waitForFunction(()=>!window.speech && sender.track.enabled && document.querySelector('#private').hidden);
+  assert.deepEqual((await stored()).a,[]);
+  assert.equal(events.filter(m=>m.type==='update_personal_agents').length,priorUpdates);
+  await restoreAgents();
   await page.click('#whisper');
   event({type:'host_control_applied',command:{action:'mute_peer',peer_id:'self'}});
   await page.waitForFunction(()=>sender.track===null);
@@ -1086,7 +1119,7 @@ async function refreshChecks() {
       event({type:'sdp_answer',sdp:answer});
       await click('share');
       await check('sharing');
-      assert.deepEqual(await page.evaluate(()=>window.displayOptions),{video:{cursor:'always',frameRate:{ideal:60,max:60},width:{ideal:1920,max:2560},height:{ideal:1080,max:1440}},audio:false});
+      assert.deepEqual(await page.evaluate(()=>window.displayOptions),{video:{cursor:'always',frameRate:{ideal:60,max:60},width:{ideal:1920,max:1920},height:{ideal:1080,max:1080}},audio:false});
       const next=await expectEvent('sdp_offer',m=>m.sdp.includes('a=msid:self-screen '));
       assert(next.sdp.split('\nm=')[3].includes('a=content:slides'));
       await click('stopShare');

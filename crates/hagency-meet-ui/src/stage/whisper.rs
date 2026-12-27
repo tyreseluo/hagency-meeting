@@ -1,6 +1,33 @@
 use super::*;
 
 impl MeetingStageView {
+    fn has_whisper_recipient(&self) -> bool {
+        self.state
+            .advisor
+            .personal
+            .iter()
+            .any(|(agent, _)| agent.active)
+    }
+
+    pub(super) fn require_whisper_recipient(&mut self, cx: &mut Cx) -> bool {
+        if self.has_whisper_recipient() {
+            return true;
+        }
+        if self.state.drawer != Drawer::Advisor {
+            self.show_drawer(cx, Drawer::Advisor);
+        }
+        self.show_toast(cx, "请先勾选至少 1 个随行个人 Agent", true);
+        false
+    }
+
+    pub(super) fn stop_unaddressed_whisper(&mut self, cx: &mut Cx) {
+        if self.state.whispering || self.state.whisper_key {
+            self.state.whisper_key = false;
+            self.set_private_whisper(cx, false, 0., 0);
+            cx.action(MeetUiAction::SetPrivateWhisper(false));
+        }
+    }
+
     /// The host confirms isolation before this UI indicates a private channel.
     /// Meter refreshes never change the public microphone's state.
     pub fn set_private_whisper(
@@ -10,7 +37,9 @@ impl MeetingStageView {
         level: f32,
         agent_count: usize,
     ) {
-        let count = agent_count.max(1);
+        let count = agent_count;
+        // A late meter callback cannot reopen a session after deselection.
+        let active = active && count > 0 && self.has_whisper_recipient();
         self.widget(cx, ids!(whisper_banner))
             .set_visible(cx, active);
         if active != self.state.whispering {
@@ -65,7 +94,7 @@ impl MeetingStageView {
         if cx.text_input_has_focus() || cx.hosted_ime_state().visible {
             return false;
         }
-        if !self.state.whispering && !key.is_repeat {
+        if !self.state.whispering && !key.is_repeat && self.require_whisper_recipient(cx) {
             self.state.whisper_key = true;
             cx.action(MeetUiAction::SetPrivateWhisper(true));
         }

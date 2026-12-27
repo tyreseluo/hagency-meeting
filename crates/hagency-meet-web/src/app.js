@@ -57,8 +57,7 @@ function icon(node, key, pair, off=false) {
   node.innerHTML = '<svg aria-hidden=true viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=1.8 width=20 height=20 stroke-linecap=round stroke-linejoin=round><path d="'+paths[key]+(off?'M2 2l20 20':'')+'"/></svg>';
   if (pair) {
     node.append(el('span',t(pair)));
-    node.title = t(pair);
-    node.setAttribute('aria-label',t(pair));
+    node.setAttribute('aria-label',node.title=t(pair));
   }
   toggle(node,'off',off);
 }
@@ -580,8 +579,6 @@ function setTrack(k,track) {
   if (page==='stage') {
     if (pc) publish(k);
     updateMedia();
-    controls();
-    render();
   }
 }
 function health() {
@@ -690,10 +687,11 @@ $('share').onclick = () => {
 async function capture(approved=false) {
   const serial=++seq.screen;
   sharing=true;
+  const cap=ideal=>({ideal,max:ideal});
   const demo=flag('simscreen') || !md?.getDisplayMedia;
   try {
     const track=demo ? animation(640,10,demoFrame) :
-      (await md.getDisplayMedia({video:{cursor:'always',frameRate:{ideal:60,max:60},width:{ideal:1920,max:2560},height:{ideal:1080,max:1440}},audio:false})).getVideoTracks()[0];
+      (await md.getDisplayMedia({video:{cursor:'always',frameRate:cap(60),width:cap(1920),height:cap(1080)},audio:false})).getVideoTracks()[0];
     if (serial!==seq.screen) return track.stop();
     setTrack('screen',track);
     $('demoLabel').hidden=!demo;
@@ -723,6 +721,8 @@ function updateMedia() {
   if (me()) Object.assign(me(),media,{hand_raised:raised});
   remember();
   if (self) send('update_media_state',media);
+  controls();
+  render();
 }
 function syncClock(info) {
   meeting=info;
@@ -828,8 +828,6 @@ function connect(result) {
         syncAgents(agents.length?agents:me().personal_agents);
         if (me().unmute_blocked) mute(me());
         updateMedia();
-        controls();
-        render();
         if (!pc) startRTC(msg.ice_servers?.length ? msg.ice_servers : result.ice_servers || []);
         break;
       case 'sdp_offer': case 'sdp_answer': case 'ice_candidate':
@@ -867,7 +865,8 @@ function connect(result) {
         break;
       }
       case 'peer_agents_updated':
-        Object.assign(peers.get(msg.peer_id)||{},msg);
+        if (msg.peer_id===self) syncAgents(msg.personal_agents||[],true);
+        else Object.assign(peers.get(msg.peer_id)||{},msg);
         render();
         break;
       case 'peer_role_updated': changeRole(msg.peer_id,msg.role); break;
@@ -899,40 +898,42 @@ function connect(result) {
     }
   };
 }
-const panel=$('agents'), privateBar=$('private'), input=$('instruction'), reply=$('reply');
+const whisper=$('whisper'), panel=$('agents'), privateBar=$('private'), input=$('instruction'), reply=$('reply');
 let privateMode=false, speech, tail;
 const supplied=window.HAGENCY_PERSONAL_AGENTS;
-const availableAgents=new Set(Array.isArray(supplied)?
-  supplied.map(s=>typeof s==='string' && s.trim()).filter(Boolean):[]);
-$('whisper').hidden=panel.hidden=!availableAgents.size;
-for (const name of availableAgents) {
+const availableAgents=new Map();
+for (const entry of Array.isArray(supplied)?supplied:[]) {
+  const name=typeof entry==='string' && entry.trim();
+  if (!name || availableAgents.has(name)) continue;
   const item=el('label',name), check=el('input');
   check.type='checkbox';
   check.value=name;
+  availableAgents.set(name,check);
   item.prepend(check);
   panel.append(item);
 }
+whisper.hidden=panel.hidden=!availableAgents.size;
 panel.onchange=()=>{
   reply.textContent='';
-  syncAgents(Array.from(panel.querySelectorAll(':checked'),n=>n.value));
+  syncAgents(null);
   render();
 };
-function syncAgents(selected) {
+function syncAgents(selected,fromHost) {
   if (!availableAgents.size) return;
-  agents=[...availableAgents].filter(name=>selected?.includes(name));
-  for (const n of panel.querySelectorAll('input')) n.checked=agents.includes(n.value);
-  Object.assign(me(),{personal_agents:agents,personal_agent_count:agents.length});
-  send('update_personal_agents',{agents});
+  agents=[];
+  for (const [name,check] of availableAgents) {
+    if (selected!==null) check.checked=selected?.includes(name);
+    if (check.checked) agents.push(name);
+  }
+  me().personal_agents=agents;
+  me().personal_agent_count=agents.length;
+  if (privateMode && !agents.length) endWhisper(true);
+  if (!fromHost) send('update_personal_agents',{agents});
   remember();
 }
 // Private requests stay in this tab. Local companions may respond without room signaling.
 function instruct(text) {
   if (!privateMode || !text) return;
-  if (!agents.length) {
-    input.value=text;
-    panel.open=true;
-    return;
-  }
   const recipients=agents;
   const answer=value=>{
     if (privateMode && agents===recipients) reply.textContent=recipients.join(', ')+' · '+value;
@@ -944,39 +945,41 @@ function instruct(text) {
   input.value='';
 }
 privateBar.onsubmit=e=>{e.preventDefault();instruct(input.value.trim())};
-function endWhisper() {
+function stopSpeech() {
   clearTimeout(tail);
   speech?.abort();
   speech=null;
+}
+function endWhisper(restore) {
+  stopSpeech();
   privateMode=false;
   input.value=reply.textContent='';
   privateBar.hidden=true;
   $('list').prepend(panel);
+  if (restore) {
+    if (local.audio) local.audio.enabled=true;
+    updateMedia();
+  }
 }
-$('whisper').onclick=()=>{
+whisper.onclick=()=>{
   if (!self || !availableAgents.size) return;
   if (privateMode) {
-    speech?.abort();
-    speech=null;
-    clearTimeout(tail);
-    tail=setTimeout(()=>{
-      endWhisper();
-      if (local.audio) local.audio.enabled=true;
-      updateMedia();
-      controls();
-      render();
-    },150);
+    stopSpeech();
+    tail=setTimeout(endWhisper,150,true);
     return;
+  }
+  if (!agents.length) {
+    openDrawer('people',true);
+    panel.open=true;
+    return toast('Select an Agent first|请先勾选随行 Agent');
   }
   // Silence the published sender before initiating speech recognition.
   privateMode=true;
   if (local.audio) local.audio.enabled=false;
   else ++seq.audio;
   updateMedia();
-  controls();
-  render();
   privateBar.hidden=false;
-  panel.open=!agents.length;
+  panel.open=false;
   privateBar.prepend(panel);
   try {
     const r=new (window.SpeechRecognition||window.webkitSpeechRecognition)();
@@ -1447,8 +1450,7 @@ function statusIcon(key,label,off) {
   const mark=el('i','',key);
   icon(mark,key,null,off);
   mark.setAttribute('role','img');
-  mark.setAttribute('aria-label',t(label));
-  mark.title=t(label);
+  mark.setAttribute('aria-label',mark.title=t(label));
   return mark;
 }
 const me=()=>peers.get(self);
@@ -1693,13 +1695,13 @@ if (window.ResizeObserver) new ResizeObserver(layout).observe($('tiles'));
 window.addEventListener('resize',layout);
 function controls() {
   recordingUI();
-  const secure=location.protocol==='https:' && ws?.url?.startsWith('wss:');
-  icon($('shield'),'shield');
-  $('shield').hidden=!secure;
-  $('shield').title=t('Secure connection|安全连接');
+  const shield=$('shield');
+  icon(shield,'shield');
+  shield.hidden=!(location.protocol==='https:' && ws?.url?.startsWith('wss:'));
+  shield.title=t('Secure connection|安全连接');
   $('invite').title=t('Copy invitation|复制邀请');
   flipButtons();
-  $('whisper').disabled=!self;
+  whisper.disabled=!self;
   $('mic').disabled=privateMode;
   icon($('mic'),'mic',local.audio?.enabled?'Mute|静音':'Unmute|解除静音',!local.audio?.enabled);
   icon($('cam'),'video',local.video?'Stop video|停止视频':'Start video|开启视频',!local.video);
@@ -1726,8 +1728,8 @@ $('hand').onclick = () => {
     controls();
   }
 };
-function openDrawer(which) {
-  drawer = drawer===which?null:which;
+function openDrawer(which,force) {
+  drawer = drawer===which && !force?null:which;
   query('aside').hidden = !drawer;
   searchBox.hidden=$('list').hidden=drawer!=='people';
   $('exit').hidden=drawer!=='exit';

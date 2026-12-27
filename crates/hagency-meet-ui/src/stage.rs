@@ -327,6 +327,7 @@ struct Stage {
     security: MeetingSecurity,
     participants: Vec<ParticipantSummary>,
     early_share: Option<(ParticipantSummary, Instant)>,
+    early_cameras: HashMap<String, Instant>,
     waiting: Vec<(String, String)>,
     local_peer: Option<String>,
     local_role: ParticipantRole,
@@ -373,6 +374,7 @@ impl Default for Stage {
             security: Default::default(),
             participants: Default::default(),
             early_share: None,
+            early_cameras: HashMap::new(),
             waiting: Default::default(),
             local_peer: Default::default(),
             local_role: ParticipantRole::Member,
@@ -833,7 +835,20 @@ impl MeetingStageView {
             self.refresh_members(cx);
         }
     }
+    pub(super) fn expire_early_cameras(&mut self, now: Instant) {
+        let frames = &mut self.state.frames;
+        self.state.early_cameras.retain(|id, last| {
+            if now.saturating_duration_since(*last).as_secs() >= 3 {
+                frames.remove(&(id.clone(), false));
+                return false;
+            }
+            true
+        });
+    }
+
     pub fn set_participants(&mut self, cx: &mut Cx, peers: Vec<ParticipantSummary>) {
+        // An unmute arriving before the next draw must not revive expired pixels.
+        self.expire_early_cameras(Instant::now());
         let previous = &self.state.participants;
         let changed = previous.len() != peers.len()
             || previous
@@ -858,6 +873,12 @@ impl MeetingStageView {
         self.state
             .levels
             .retain(|id, _| peers.iter().any(|p| p.peer_id == *id));
+        // Only muted -> muted updates (e.g. speaking levels) keep a pending
+        // frame. Unmute promotes it to live video, and a fresh mute discards it.
+        self.state.early_cameras.retain(|id, _| {
+            previous.iter().any(|p| p.peer_id == *id && p.video_muted)
+                && peers.iter().any(|p| p.peer_id == *id && p.video_muted)
+        });
         let early = self.state.early_share.as_ref().map(|(p, _)| &p.peer_id);
         self.state.frames.retain(|(id, share), _| {
             (*share && early == Some(id))
@@ -866,7 +887,7 @@ impl MeetingStageView {
                         && if *share {
                             p.screen_sharing
                         } else {
-                            !p.video_muted
+                            !p.video_muted || self.state.early_cameras.contains_key(id)
                         }
                 })
         });
@@ -939,16 +960,22 @@ impl MeetingStageView {
         }
         // An IDR can beat PeerMediaUpdated. Cache it for a visible slot
         // even while muted. The tile still waits for the unmute signal.
-        if self
+        if let Some((peer, share)) = self
             .visible_slots()
-            .iter()
-            .any(|(peer, share)| peer.peer_id == frame.peer_id && *share == frame.is_screen_share)
+            .into_iter()
+            .find(|(peer, share)| peer.peer_id == frame.peer_id && *share == frame.is_screen_share)
         {
+            let early = !share && peer.video_muted;
             self.state
                 .frames
                 .entry(key)
                 .or_default()
                 .upload_nv12(cx, frame)?;
+            if early {
+                self.state
+                    .early_cameras
+                    .insert(frame.peer_id.clone(), Instant::now());
+            }
             self.redraw(cx);
         }
         Ok(())
@@ -959,18 +986,10 @@ impl MeetingStageView {
     pub fn visible_tracks(&self) -> Vec<(String, bool)> {
         self.visible_slots()
             .into_iter()
-            .filter_map(|(p, share)| {
-                let key = (p.peer_id.clone(), share);
-                // Keep the pending camera texture across intermediate draws.
-                (share
-                    || !p.video_muted
-                    || self
-                        .state
-                        .frames
-                        .get(&key)
-                        .is_some_and(|f| f.texture().is_some()))
-                .then_some(key)
+            .filter(|(p, share)| {
+                *share || !p.video_muted || self.state.early_cameras.contains_key(&p.peer_id)
             })
+            .map(|(p, share)| (p.peer_id.clone(), share))
             .collect()
     }
     fn presenter(&self) -> Option<&ParticipantSummary> {
@@ -1177,6 +1196,9 @@ impl MeetingStageView {
             let start = !clicked(id!(finish_whisper_btn))
                 && !self.state.whispering
                 && !self.state.whisper_key;
+            if start && !self.require_whisper_recipient(cx) {
+                return;
+            }
             self.state.whisper_key = false;
             cx.action(MeetUiAction::SetPrivateWhisper(start));
         } else if clicked(id!(mute)) {
@@ -1516,6 +1538,9 @@ impl MeetingStageView {
         };
         let tracks = self.visible_tracks();
         self.state.frames.retain(|key, _| tracks.contains(key));
+        self.state
+            .early_cameras
+            .retain(|id, _| tracks.iter().any(|(peer, share)| !share && peer == id));
         let slots: Vec<_> = self
             .visible_slots()
             .into_iter()
@@ -1627,7 +1652,10 @@ impl Widget for MeetingStageView {
         {
             self.state.early_share = None;
         }
-        if self.state.early_share.is_some() && self.state.timer.0 == 0 {
+        self.expire_early_cameras(Instant::now());
+        if (self.state.early_share.is_some() || !self.state.early_cameras.is_empty())
+            && self.state.timer.0 == 0
+        {
             self.state.timer = cx.start_timeout(1.);
         }
         if let Some(start) = self.state.start {

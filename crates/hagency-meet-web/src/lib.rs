@@ -171,9 +171,10 @@ mod tests {
     fn smooth_screen_sharing_and_video_negotiation() {
         let source = include_str!("app.js");
         for marker in [
-            "frameRate:{ideal:60,max:60}",
-            "width:{ideal:1920,max:2560}",
-            "height:{ideal:1080,max:1440}",
+            "cap=ideal=>({ideal,max:ideal})",
+            "frameRate:cap(60)",
+            "width:cap(1920)",
+            "height:cap(1080)",
             "maxFramerate=share?60:30",
             "maxBitrate=share?6_000_000:2_000_000",
             "degradationPreference='balanced'",
