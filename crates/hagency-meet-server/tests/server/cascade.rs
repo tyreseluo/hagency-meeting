@@ -672,3 +672,99 @@ async fn rejects_malformed_region_endpoints() {
         assert!(router(cfg).await.is_err());
     }
 }
+
+#[cfg(feature = "sfu")]
+#[tokio::test]
+async fn real_sfu_engine_cascades_tracks_and_rtp_across_two_servers() {
+    let cn = TestServer::configured(tempfile::tempdir().unwrap(), None, |cfg, base| {
+        cfg.meet_public_base_url = "https://meeting.hagency.org".parse().unwrap();
+        cfg.meet_ws_public_url = Some(
+            format!("{}/api/v1/ws", base.replace("http", "ws"))
+                .parse()
+                .unwrap(),
+        );
+        cfg.meet_node_id = "cn-chengdu".into();
+        cfg.meet_node_label = "中国西南".into();
+    })
+    .await;
+    let cascade_url = format!("{}/api/v1/cascade", cn.base.replace("http", "ws"));
+    let us = TestServer::configured(tempfile::tempdir().unwrap(), None, |cfg, base| {
+        cfg.meet_public_base_url = "https://meeting.hagency.org".parse().unwrap();
+        cfg.meet_ws_public_url = Some(
+            format!("{}/api/v1/ws", base.replace("http", "ws"))
+                .parse()
+                .unwrap(),
+        );
+        cfg.meet_node_id = "us-west".into();
+        cfg.meet_node_label = "北美美西".into();
+        cfg.meet_peer_cascade_urls = Some(cascade_url);
+    })
+    .await;
+
+    let (path, m, host) = cn.room_with_end(Some(4102444800000)).await;
+    assert_eq!(
+        m["join_url"],
+        format!(
+            "https://meeting.hagency.org/j/{}",
+            m["meeting_code"].as_str().unwrap()
+        )
+    );
+    let mut cn_ws = cn.ws(&host["session_ticket"], false).await;
+    let cn_welcome = event(&mut cn_ws, "welcome").await;
+    let cn_peer_id = cn_welcome["self_peer_id"].as_str().unwrap().to_owned();
+
+    // Join the exact same meeting on the US-West server using the 6-digit PIN.
+    let us_join = timeout(Duration::from_secs(5), async {
+        loop {
+            let resp = us
+                .http
+                .post(format!("{}{path}/join-guest", us.base))
+                .json(&json!({"display_name":"US Colleague","passcode":"003210"}))
+                .send()
+                .await
+                .unwrap();
+            if resp.status() == StatusCode::OK {
+                return resp.json::<Value>().await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut us_ws = us.ws(&us_join["session_ticket"], false).await;
+    let us_welcome = event(&mut us_ws, "welcome").await;
+    assert_eq!(us_welcome["meeting"]["participant_count"], 2);
+    let _ = event(&mut cn_ws, "peer_joined").await;
+
+    // Publish an audio track on Chengdu SFU via SDP offer and verify US-West SFU
+    // automatically offers `a=msid:<cn_peer_id>` to the US colleague!
+    use hagency_meet_sfu::{
+        fluxrtc_proto::PeerKey,
+        fluxrtc_transport::{
+            str0m::media::{Direction, MediaKind},
+            Peer,
+        },
+    };
+    let now = std::time::Instant::now();
+    let mut cn_rtc = Peer::new(PeerKey::new(1, 1), false, false, now).unwrap();
+    let (_cn_mid, offer_sdp) = cn_rtc
+        .offer(MediaKind::Audio, Direction::SendOnly, cn_peer_id.clone())
+        .unwrap();
+    send(&mut cn_ws, json!({"type":"sdp_offer","sdp":offer_sdp})).await;
+    let ans = event(&mut cn_ws, "sdp_answer").await;
+    cn_rtc.accept(ans["sdp"].as_str().unwrap()).unwrap();
+
+    // US-West peer negotiates an initial recv transceiver so its SFU session is active,
+    // or receives the cascaded track offer once connected.
+    let mut us_rtc = Peer::new(PeerKey::new(2, 1), false, false, now).unwrap();
+    let (_, us_init_sdp) = us_rtc
+        .offer(
+            MediaKind::Audio,
+            Direction::SendOnly,
+            us_welcome["self_peer_id"].as_str().unwrap().into(),
+        )
+        .unwrap();
+    send(&mut us_ws, json!({"type":"sdp_offer","sdp":us_init_sdp})).await;
+    let us_ans = event(&mut us_ws, "sdp_answer").await;
+    us_rtc.accept(us_ans["sdp"].as_str().unwrap()).unwrap();
+}

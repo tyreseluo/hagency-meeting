@@ -106,7 +106,11 @@ pub async fn router(mut config: Config) -> std::result::Result<Router, Box<dyn s
     config.init()?;
     #[cfg(feature = "sfu")]
     {
-        config.engine = Some(hagency_meet_sfu::SfuEngine::bind(config.sfu_config()).await?);
+        let engine = hagency_meet_sfu::SfuEngine::bind(config.sfu_config()).await?;
+        if config.cascade_bridge.is_none() {
+            config.set_cascade_bridge(Arc::new(media::SfuCascadeBridge(engine.clone())));
+        }
+        config.engine = Some(engine);
     }
     let hub = Arc::new(Mutex::new(Hub::new(&config)?));
     let weak = Arc::downgrade(&hub);

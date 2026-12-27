@@ -31,7 +31,7 @@ pub struct Config {
     pub meet_peer_cascade_urls: Option<String>,
     #[arg(long, env, default_value = "0.0.0.0:8090")]
     pub listen_addr: SocketAddr,
-    #[arg(long, env, default_value = "https://meet.hagency.org")]
+    #[arg(long, env, default_value = "https://meeting.hagency.org")]
     pub meet_public_base_url: Url,
     #[arg(long, env)]
     pub meet_ws_public_url: Option<Url>,
