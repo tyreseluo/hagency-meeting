@@ -84,7 +84,7 @@ pub(super) struct TrackInfo {
     pub mid: Mid,
     pub kind: Kind,
     pub codecs: Vec<Codec>,
-    rids: Vec<Rid>,
+    pub(super) rids: Vec<Rid>,
 }
 impl TrackInfo {
     pub fn simulcast(&self) -> bool {

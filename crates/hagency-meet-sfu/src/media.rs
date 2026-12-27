@@ -1,12 +1,14 @@
 //! Shard-local Hagency signaling adapter. FluxRTC owns ICE, DTLS, RTP,
 //! sequence translation, retransmission history and generational routing.
+mod bridge;
 mod h264;
 use h264::Observation;
 
 use crate::{
+    cascade::{Operation, Senders},
     invalid,
     sdp::{self, TrackInfo},
-    AudioTapEvent, Command, LayerDemand,
+    AudioTapEvent, CascadeControlEvent, CascadeRtpPacket, Command, LayerDemand,
 };
 use fluxrtc_core::{EdgeReader, Router, SubscriptionOptions};
 use fluxrtc_proto::{
@@ -35,6 +37,7 @@ use tokio::sync::{broadcast, mpsc};
 
 type Source = (PeerKey, Mid);
 struct Publication {
+    publisher: String,
     stream: String,
     info: TrackInfo,
     track: TrackKey,
@@ -108,10 +111,14 @@ struct Room {
     code: String,
     local: RoomKey,
     members: HashMap<PeerKey, Member>,
+    remote_peers: HashMap<String, PeerKey>,
+    cascade_active: bool,
+    tx: Senders,
     tracks: HashMap<Source, Publication>,
 }
 pub(super) struct State {
     origin: Instant,
+    tx: Senders,
     router: Router,
     pending_leaves: VecDeque<PeerKey>,
     leave_drain_active: bool,
@@ -140,11 +147,20 @@ fn codec(c: CodecKind) -> Codec {
     }
 }
 impl State {
+    #[cfg(test)]
     pub fn new(
         audio: broadcast::Sender<AudioTapEvent>,
         demand: broadcast::Sender<LayerDemand>,
     ) -> Self {
+        Self::with_cascade(audio, demand, crate::cascade::channels().0)
+    }
+    pub fn with_cascade(
+        audio: broadcast::Sender<AudioTapEvent>,
+        demand: broadcast::Sender<LayerDemand>,
+        tx: Senders,
+    ) -> Self {
         Self {
+            tx,
             origin: Instant::now(),
             pending_leaves: VecDeque::new(),
             leave_drain_active: false,
@@ -202,27 +218,62 @@ impl State {
         cmd: Command,
     ) -> io::Result<()> {
         self.retry_leaves(s);
+        if let Command::Join(code, _)
+        | Command::Cascade(code, Operation::Activate(true) | Operation::Upsert(..)) = &cmd
+        {
+            if let std::collections::hash_map::Entry::Vacant(e) = self.rooms.entry(wire) {
+                e.insert(Room {
+                    local: self
+                        .router
+                        .create_room(code, RoomEpoch(1))
+                        .map_err(routing)?,
+                    code: code.clone(),
+                    members: HashMap::new(),
+                    remote_peers: HashMap::new(),
+                    cascade_active: false,
+                    tx: self.tx.clone(),
+                    tracks: HashMap::new(),
+                });
+            }
+        }
+        let result = self.apply(s, wire, id, cmd);
+        if self.rooms.get(&wire).is_some_and(|room| {
+            room.members.is_empty() && room.remote_peers.is_empty() && !room.cascade_active
+        }) {
+            let room = self.rooms.remove(&wire).unwrap();
+            self.router
+                .remove_room(room.local, &mut Vec::new())
+                .map_err(routing)?;
+        }
+        result
+    }
+
+    pub fn has_room(&self, wire: RoomKey) -> bool {
+        self.rooms.contains_key(&wire)
+    }
+
+    fn apply(&mut self, s: &mut Shard, wire: RoomKey, id: String, cmd: Command) -> io::Result<()> {
         let now = self.now();
         let r = &mut self.router;
-        if let Command::Join(code, signals) = cmd {
-            let room = match self.rooms.entry(wire) {
-                std::collections::hash_map::Entry::Vacant(e) => e.insert(Room {
-                    local: r.create_room(&code, RoomEpoch(1)).map_err(routing)?,
-                    code,
-                    members: HashMap::new(),
-                    tracks: HashMap::new(),
-                }),
-                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            };
+        let room = self.rooms.get_mut(&wire).ok_or(io::ErrorKind::NotFound)?;
+        if let Command::Cascade(_, op) = cmd {
+            // Feedback cannot change the subscription graph.
+            let feedback = matches!(op, Operation::Keyframe(..));
+            room.cascade(r, s, &id, op)?;
+            if !feedback {
+                room.reconcile(r, s, wire, now, &self.demand);
+            }
+            return Ok(());
+        }
+        if let Command::Join(_, signals) = cmd {
+            if room.remote_peers.contains_key(&id) {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
             let key = r
                 .add_peer(room.local, &id, None, EntityKind::Human)
                 .map_err(routing)?;
             if let Err(e) = s.join(wire, key, true) {
                 let _ = r.remove_peer(key, &mut Vec::new());
-                if room.members.is_empty() {
-                    let _ = r.remove_room(room.local, &mut Vec::new());
-                    self.rooms.remove(&wire);
-                }
                 return Err(e);
             }
             room.members.insert(
@@ -243,11 +294,7 @@ impl State {
             );
             return Ok(());
         }
-        let Some((room, key)) = self
-            .rooms
-            .get_mut(&wire)
-            .and_then(|room| room.key(&id).map(|key| (room, key)))
-        else {
+        let Some(key) = room.key(&id) else {
             return if matches!(cmd, Command::Leave) {
                 Ok(())
             } else {
@@ -259,6 +306,7 @@ impl State {
                 // Revoke grants (including queued TCP/UDP media) before any
                 // fallible route operation. Events from this generation can
                 // no longer publish once its membership has been removed.
+                room.retire_if(r, s, key, |_| true);
                 let mut departed = room.members.remove(&key).unwrap();
                 for out in departed.outputs.values_mut() {
                     out.revoke(r, s);
@@ -271,14 +319,7 @@ impl State {
                 for m in room.members.values_mut() {
                     m.choices.0.retain(|(k, _), _| *k != key);
                 }
-                room.retire_if(r, s, key, |_| true);
-                let removed = r.remove_peer(key, &mut Vec::new()).map_err(routing);
-                if room.members.is_empty() {
-                    let closed = r.remove_room(room.local, &mut Vec::new()).map_err(routing);
-                    self.rooms.remove(&wire);
-                    return removed.and(closed);
-                }
-                removed?;
+                r.remove_peer(key, &mut Vec::new()).map_err(routing)?;
             }
             Command::Signal(Client::SetSubscription {
                 peer_id,
@@ -288,6 +329,7 @@ impl State {
             }) => {
                 let publisher = room
                     .key(&peer_id)
+                    .or_else(|| room.remote_peers.get(&peer_id).copied())
                     .filter(|k| *k != key)
                     .ok_or_else(|| invalid("publisher not in room"))?;
                 let member = room.members.get_mut(&key).unwrap();
@@ -355,28 +397,7 @@ impl State {
                     } else {
                         info.codecs[0]
                     };
-                    let track = r
-                        .publish_public(key, &info.mid, media_kind(info.kind), codec, info.layers())
-                        .map_err(routing)?;
-                    room.tracks.insert(
-                        src,
-                        Publication {
-                            stream: if info.kind == Kind::ScreenShare {
-                                format!("{id}-screen")
-                            } else {
-                                id.clone()
-                            },
-                            info,
-                            track,
-                            reader: r.reader(track).expect("published track"),
-                            codec,
-                            levels: Default::default(),
-                            demand: None,
-                            requests: HashMap::new(),
-                            waiting: false,
-                            early: VecDeque::new(),
-                        },
-                    );
+                    room.publish(r, key, &id, info, codec)?;
                 }
             }
             Command::Signal(Client::SdpAnswer { sdp }) => {
@@ -397,7 +418,6 @@ impl State {
     }
     pub fn event(&mut self, s: &mut Shard, wire: RoomKey, key: PeerKey, event: PeerEvent) {
         self.retry_leaves(s);
-        let now = self.now();
         let Some(room) = self.rooms.get_mut(&wire) else {
             return;
         };
@@ -409,6 +429,7 @@ impl State {
             PeerEvent::Rtc(event) => match *event {
                 Event::Connected => {
                     member.connected = true;
+                    let now = Tick(self.origin.elapsed().as_micros() as u64);
                     room.reconcile(r, s, wire, now, &self.demand);
                 }
                 Event::KeyframeRequest(req) => {
@@ -421,7 +442,8 @@ impl State {
                             KeyframeRequestKind::Pli => KeyframeDemand::Pli,
                             KeyframeRequestKind::Fir => KeyframeDemand::Fir,
                         };
-                        let _ = s.with_peer(src.0, |p| p.request_keyframe(src.1, out.rid, kind));
+                        let rid = out.rid;
+                        room.keyframe(s, src, rid, kind);
                     }
                 }
                 _ => {}
@@ -454,6 +476,7 @@ impl State {
                             o.revoke(r, s);
                         }
                     }
+                    room.tx.unpublish(&room.code, t);
                     let _ = r.unpublish(t.track);
                     let Ok(track) = r.publish_public(
                         key,
@@ -469,42 +492,62 @@ impl State {
                     t.codec = input.codec;
                     t.early.clear();
                     t.levels = Default::default();
+                    room.tx.announce(&room.code, t, room.cascade_active);
                 }
-                // Revoke incompatible grants before this very SPS reaches fanout.
-                // Also remove the old encoding's SDP-wait prefix before reconcile
-                // can replay it to a newly compatible receiver.
-                let observation = if input.codec == CodecKind::H264 {
-                    t.levels.observe(
-                        input.rid,
-                        input.header.ssrc,
-                        input.header.seq_no,
-                        &input.payload,
-                    )
-                } else {
-                    Observation::Forward
-                };
-                let changed = matches!(
-                    observation,
-                    Observation::Reconcile | Observation::Invalidate
-                );
-                if observation == Observation::Invalidate {
-                    t.requests.insert(input.rid, KeyframeDemand::Pli);
-                }
-                if changed {
-                    t.early.retain(|packet| packet.rid != input.rid);
-                }
-                // On a gap, only outputs losing a grant should request a
-                // keyframe. Reconcile handles those transitions, leaving
-                // asymmetric single-stream grants and their RTX caches intact.
-                if changed || codec_changed || observation == Observation::StrictGap {
-                    room.reconcile(r, s, wire, now, &self.demand);
-                }
-                if matches!(observation, Observation::Drop | Observation::Invalidate) {
-                    return;
-                }
-                room.send(r, s, wire, src, input, now);
+                self.forward(s, wire, src, input, codec_changed);
             }
         }
+    }
+
+    fn forward(
+        &mut self,
+        s: &mut Shard,
+        wire: RoomKey,
+        src: Source,
+        input: Inbound,
+        codec_changed: bool,
+    ) {
+        let now = self.now();
+        let room = self.rooms.get_mut(&wire).unwrap();
+        let t = room.tracks.get_mut(&src).unwrap();
+        let r = &mut self.router;
+        // Revoke incompatible grants before this very SPS reaches fanout.
+        // Also remove the old encoding's SDP-wait prefix before reconcile
+        // can replay it to a newly compatible receiver.
+        let observation = if input.codec == CodecKind::H264 {
+            t.levels.observe(
+                input.rid,
+                input.header.ssrc,
+                input.header.seq_no,
+                &input.payload,
+            )
+        } else {
+            Observation::Forward
+        };
+        let changed = matches!(
+            observation,
+            Observation::Reconcile | Observation::Invalidate
+        );
+        if observation == Observation::Invalidate {
+            t.requests.insert(input.rid, KeyframeDemand::Pli);
+        }
+        if changed {
+            t.early.retain(|packet| packet.rid != input.rid);
+        }
+        // On a gap, only outputs losing a grant should request a
+        // keyframe. Reconcile handles those transitions, leaving
+        // asymmetric single-stream grants and their RTX caches intact.
+        if changed || codec_changed || observation == Observation::StrictGap {
+            room.reconcile(r, s, wire, now, &self.demand);
+        }
+        if matches!(observation, Observation::Drop | Observation::Invalidate) {
+            return;
+        }
+        // Never export injected RTP, nor re-export a replayed SDP prefix.
+        if room.cascade_active && room.members.contains_key(&src.0) {
+            room.tap(src, &input);
+        }
+        room.send(r, s, wire, src, input, now);
     }
 }
 
@@ -550,6 +593,9 @@ impl Room {
         self.tracks.retain(|src, t| {
             if src.0 != key || !retire(&t.info) {
                 return true;
+            }
+            if self.members.contains_key(&key) {
+                self.tx.unpublish(&self.code, t);
             }
             for member in self.members.values_mut() {
                 member.rejected.remove(src);
@@ -750,7 +796,11 @@ impl Room {
         for src in sources {
             let t = self.tracks.get_mut(&src).unwrap();
             if t.info.kind != Kind::Audio {
+                let local = self.members.contains_key(&src.0);
                 let mut layers = Vec::new();
+                if local && self.cascade_active {
+                    layers.push(Layer::High);
+                }
                 for (&key, m) in &self.members {
                     if key == src.0 || !m.connected {
                         continue;
@@ -766,15 +816,22 @@ impl Room {
                 }
                 layers.sort_by_key(|q| *q as u8);
                 if t.demand.as_ref() != Some(&layers) {
-                    let _ = demand.send(LayerDemand {
-                        meeting_code: self.code.clone(),
-                        peer_id: self.members[&src.0].id.clone(),
-                        track_kind: t.info.kind,
-                        layers: layers.clone(),
-                    });
+                    if local {
+                        let _ = demand.send(LayerDemand {
+                            meeting_code: self.code.clone(),
+                            peer_id: t.publisher.clone(),
+                            track_kind: t.info.kind,
+                            layers: layers.clone(),
+                        });
+                    }
                     t.demand = Some(layers);
                 }
                 t.requests.retain(|&rid, &mut kind| {
+                    if !local {
+                        self.tx
+                            .remote_keyframe(&self.code, &t.publisher, t.info.mid, kind);
+                        return false;
+                    }
                     // Drop requests for a layer disabled before its first RTP packet.
                     if !t
                         .demand
@@ -784,8 +841,12 @@ impl Room {
                     {
                         return false;
                     }
-                    !s.with_peer(src.0, |p| p.request_keyframe(src.1, rid, kind))
-                        .unwrap_or(false)
+                    // An SDP-created receiver can exist before its DTLS
+                    // transport can actually deliver the feedback.
+                    !self.members[&src.0].connected
+                        || !s
+                            .with_peer(src.0, |p| p.request_keyframe(src.1, rid, kind))
+                            .unwrap_or(false)
                 });
             }
             if t.early.is_empty() {
@@ -816,7 +877,12 @@ impl Room {
             return;
         };
         if let Some(kind) = t.requests.remove(&input.rid) {
-            let _ = s.with_peer(src.0, |p| p.request_keyframe(src.1, input.rid, kind));
+            if self.members.contains_key(&src.0) {
+                let _ = s.with_peer(src.0, |p| p.request_keyframe(src.1, input.rid, kind));
+            } else {
+                self.tx
+                    .remote_keyframe(&self.code, &t.publisher, src.1, kind);
+            }
         }
         let edges = t.reader.load_guard();
         if edges.edges.is_empty() {

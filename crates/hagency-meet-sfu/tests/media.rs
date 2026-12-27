@@ -1544,3 +1544,6 @@ async fn strict_revocation_does_not_interrupt_a_sibling_browser_grant() {
     assert_eq!(strict.received[1].2, low);
     assert_eq!(strict.received[2].2, fresh);
 }
+
+#[path = "media/cascade.rs"]
+mod cascade;
