@@ -1,7 +1,7 @@
 use fluxrtc_proto::{CodecKind as Codec, QualityLayer as Quality};
 use fluxrtc_transport::str0m::media::{Mid, Rid};
 use hagency_meet_proto::{MediaTrackKind as Kind, VideoQualityLayer as Layer};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub(super) fn prefer_g722(sdp: &str) -> String {
     let mut result = String::with_capacity(sdp.len());
@@ -16,6 +16,65 @@ pub(super) fn prefer_g722(sdp: &str) -> String {
             result.push_str(line);
         }
         result.push_str("\r\n");
+    }
+    result
+}
+
+// PT assignments are scoped to a media section. Keep each H.264 profile
+// next to its RTX PT, preserving profile order and all fallback codecs.
+pub(super) fn prefer_h264(sdp: &str) -> String {
+    let lines: Vec<_> = sdp.split_inclusive('\n').collect();
+    let mut result = String::with_capacity(sdp.len());
+    for (index, &line) in lines.iter().enumerate() {
+        if !line.starts_with("m=video ") {
+            result.push_str(line);
+            continue;
+        }
+        let mut h264 = HashSet::new();
+        let mut apt = HashMap::new();
+        for attr in lines[index + 1..]
+            .iter()
+            .take_while(|l| !l.starts_with("m="))
+        {
+            if let Some(map) = attr.strip_prefix("a=rtpmap:") {
+                let mut fields = map.split_ascii_whitespace();
+                if let (Some(pt), Some(codec)) = (fields.next(), fields.next()) {
+                    if codec.eq_ignore_ascii_case("H264/90000") {
+                        h264.insert(pt);
+                    }
+                }
+            } else if let Some((pt, params)) = attr
+                .strip_prefix("a=fmtp:")
+                .and_then(|s| s.split_once(char::is_whitespace))
+            {
+                for (key, value) in params.split(';').filter_map(|p| p.split_once('=')) {
+                    if key.trim().eq_ignore_ascii_case("apt") {
+                        apt.insert(pt, value.trim());
+                    }
+                }
+            }
+        }
+        let mut fields: Vec<_> = line.split_ascii_whitespace().collect();
+        if h264.is_empty() || fields.len() < 4 {
+            result.push_str(line);
+            continue;
+        }
+        let order: HashMap<_, _> = fields[3..]
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, pt)| h264.contains(pt))
+            .map(|(i, pt)| (pt, i))
+            .collect();
+        fields[3..].sort_by_key(|pt| {
+            let primary = apt.get(pt).unwrap_or(pt);
+            match order.get(primary) {
+                Some(&rank) => (rank, primary != pt),
+                None => (usize::MAX, false),
+            }
+        });
+        result.push_str(&fields.join(" "));
+        result.push_str(&line[line.trim_end_matches(['\r', '\n']).len()..]);
     }
     result
 }
@@ -218,20 +277,33 @@ pub(super) fn publications(offer: &str, answer: &str, downlinks: &HashSet<Mid>) 
 
 // The pinned transport adds one MID per offer. Preserve m-line indices and
 // mark retired senders inactive in subsequent offers.
-pub(super) fn offer(sdp: String, retired: &HashSet<Mid>, g722: bool) -> String {
+pub(super) fn offer(
+    sdp: String,
+    retired: &HashSet<Mid>,
+    screens: &HashSet<Mid>,
+    g722: bool,
+) -> String {
+    let sdp = prefer_h264(&sdp);
     let sdp = if g722 { prefer_g722(&sdp) } else { sdp };
-    if retired.is_empty() {
+    if retired.is_empty() && screens.is_empty() {
         return sdp;
     }
     let mut sections = sdp.split("\nm=");
     let mut out = String::from(sections.next().unwrap_or_default());
     for s in sections {
         out.push_str("\nm=");
-        if mid(s).is_some_and(|m| retired.contains(&m)) {
+        let id = mid(s);
+        if id.is_some_and(|m| retired.contains(&m)) {
             out.push_str(
                 &s.replace("a=sendonly", "a=inactive")
                     .replace("a=sendrecv", "a=inactive"),
             );
+        } else if s.starts_with("video ")
+            && id.is_some_and(|m| screens.contains(&m))
+            && sends(s)
+            && !s.lines().any(|l| l == "a=content:slides")
+        {
+            out.push_str(&s.replacen("a=mid:", "a=content:slides\r\na=mid:", 1));
         } else {
             out.push_str(s)
         }
@@ -289,5 +361,42 @@ mod tests {
         let tracks = publications(offer, answer, &downlinks);
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].kind, Kind::Camera);
+    }
+
+    #[test]
+    fn h264_order_preserves_rtx_pairs_fallbacks_and_per_mid_assignments() {
+        let sdp = concat!(
+            "v=0\r\nm=audio 9 RTP/AVP 111 9\r\na=rtpmap:111 opus/48000/2\r\n",
+            "m=video 9 RTP/AVP 96 97 110 108 109 111 120\r\n",
+            "a=rtpmap:96 VP8/90000\r\na=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=96\r\n",
+            "a=rtpmap:108 H264/90000\r\na=fmtp:108 profile-level-id=42e01f\r\n",
+            "a=rtpmap:109 rtx/90000\r\na=fmtp:109 apt=108\r\n",
+            "a=rtpmap:110 h264/90000\r\na=fmtp:110 profile-level-id=42001f\r\n",
+            "a=rtpmap:111 rtx/90000\r\na=fmtp:111 rtx-time=200; apt=110\r\n",
+            "a=rtpmap:120 VP9/90000\r\n",
+            "m=video 9 RTP/AVP 96 108\r\na=rtpmap:96 VP8/90000\r\na=rtpmap:108 VP9/90000\r\n",
+            "m=video 9 RTP/AVP 98 96\r\na=rtpmap:98 VP8/90000\r\na=rtpmap:96 H264/90000\r\n",
+        );
+        let expected = sdp
+            .replace("96 97 110 108 109 111 120", "110 111 108 109 96 97 120")
+            .replace("AVP 98 96", "AVP 96 98");
+        assert_eq!(prefer_h264(sdp), expected);
+        assert_eq!(prefer_h264(&expected), expected);
+    }
+
+    #[test]
+    fn slides_marker_is_unique_and_limited_to_active_screen_mids() {
+        let sdp = concat!(
+            "v=0\r\nm=video 9 RTP/AVP 108\r\na=mid:cam\r\na=sendonly\r\n",
+            "m=video 9 RTP/AVP 108\r\na=mid:screen\r\na=sendonly\r\n",
+            "m=video 9 RTP/AVP 108\r\na=mid:old\r\na=sendonly\r\n",
+            "m=video 9 RTP/AVP 108\r\na=mid:paused\r\na=inactive\r\n",
+        );
+        let screens = HashSet::from([Mid::from("screen"), Mid::from("old"), Mid::from("paused")]);
+        let retired = HashSet::from([Mid::from("old")]);
+        let result = offer(sdp.to_owned(), &retired, &screens, false);
+        assert_eq!(result.matches("a=content:slides").count(), 1);
+        assert!(result.contains("a=content:slides\r\na=mid:screen\r\n"));
+        assert_eq!(offer(result.clone(), &retired, &screens, false), result);
     }
 }

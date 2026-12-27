@@ -59,6 +59,9 @@ struct Endpoint {
     ice_local: SocketAddr,
     audio: Mid,
     video: Mid,
+    screen: Option<Mid>,
+    received_mids: Vec<Mid>,
+    initial_offer: String,
     received: Vec<(Codec, u32, Vec<u8>)>,
     sequences: Vec<u16>,
     reject_next_camera: bool,
@@ -85,10 +88,20 @@ impl Endpoint {
         opus: bool,
         red: bool,
     ) -> Self {
+        let peer = Self::with_rtc(engine, id, publish, client_with_audio(opus, red), false).await;
+        assert!(peer.answer_sdp.contains("42e01f"));
+        peer
+    }
+    async fn with_rtc(
+        engine: &SfuEngine,
+        id: &'static str,
+        publish: bool,
+        mut rtc: Rtc,
+        share: bool,
+    ) -> Self {
         let room = engine.room("meeting");
         let mut signals = room.join(id).await.unwrap();
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let mut rtc = client_with_audio(opus, red);
         let cand = Candidate::host(socket.local_addr().unwrap(), "udp").unwrap();
         let mut changes = rtc.sdp_api();
         let dir = if publish {
@@ -98,11 +111,21 @@ impl Endpoint {
         };
         let audio = changes.add_media(MediaKind::Audio, dir, None, None, None);
         let video = changes.add_media(MediaKind::Video, dir, None, None, None);
+        let screen = share.then(|| {
+            changes.add_media(
+                MediaKind::Video,
+                Direction::SendOnly,
+                Some(format!("{id}-screen")),
+                None,
+                None,
+            )
+        });
         let (offer, pending) = changes.apply().unwrap();
+        let initial_offer = offer.to_sdp_string();
         room.handle_signal(
             id,
             Client::SdpOffer {
-                sdp: offer.to_sdp_string(),
+                sdp: initial_offer.clone(),
             },
         )
         .await
@@ -111,7 +134,6 @@ impl Endpoint {
             panic!()
         };
         assert!(sdp.contains("tcptype passive"));
-        assert!(sdp.contains("42e01f"));
         rtc.sdp_api()
             .accept_answer(pending, SdpAnswer::from_sdp_string(&sdp).unwrap())
             .unwrap();
@@ -135,6 +157,9 @@ impl Endpoint {
             socket,
             audio,
             video,
+            screen,
+            initial_offer,
+            received_mids: vec![],
             received: vec![],
             sequences: vec![],
             reject_next_camera: false,
@@ -177,6 +202,13 @@ impl Endpoint {
                         .unwrap()
                         .spec()
                         .codec;
+                    let mid = self
+                        .rtc
+                        .direct_api()
+                        .stream_rx(&p.header.ssrc)
+                        .unwrap()
+                        .mid();
+                    self.received_mids.push(mid);
                     self.sequences.push(p.header.sequence_number);
                     self.received
                         .push((codec, p.header.timestamp, p.payload.to_vec()));
@@ -587,6 +619,10 @@ async fn bidirectional_audio_prefers_g722_with_a_non_opus_peer() {
     let mut native = Endpoint::with_audio(&engine, "native", true, false).await;
     drive(&mut web, &mut native, |a, b| a.offers > 0 && b.offers > 0).await;
     assert_eq!(web.preferred_audio.as_deref(), Some("9"));
+    // The subsequent camera answer replaces TX grants and purges old queued
+    // packets. Send the single G.722 probe after both bindings are stable.
+    drive(&mut web, &mut native, |a, b| a.offers == 2 && b.offers == 2).await;
+    assert_eq!(web.preferred_audio.as_deref(), Some("9"));
     web.send(web.audio, Codec::G722, 1, 160, &[0x11; 160]);
     native.send(native.audio, Codec::G722, 1, 160, &[0x22; 160]);
     drive(&mut web, &mut native, |a, b| {
@@ -884,4 +920,103 @@ async fn same_ssrc_resume_skips_suppressed_audio_without_sequence_holes() {
     })
     .await;
     assert_eq!(b.sequences, [1, 2]);
+}
+
+fn interop_client(browser_profile: Option<u32>) -> Rtc {
+    let mut builder = Rtc::builder()
+        .set_crypto_provider(Arc::new(rind_str0m::default_provider()))
+        .set_rtp_mode(true)
+        .clear_codecs()
+        .enable_g722(true, false)
+        .enable_pcmu(true, false)
+        .enable_pcma(true, false);
+    if let Some(profile) = browser_profile {
+        builder = builder.enable_vp8(true);
+        builder
+            .codec_config()
+            .add_h264(102.into(), Some(103.into()), true, profile);
+    } else {
+        // Match the native client's sole video codec and payload assignments.
+        builder
+            .codec_config()
+            .add_h264(108.into(), Some(109.into()), true, 0x42e01f);
+    }
+    builder.build(Instant::now())
+}
+
+fn first_video_codec(section: &str) -> &str {
+    let primary = section.split_ascii_whitespace().nth(3).unwrap();
+    let prefix = format!("a=rtpmap:{primary} ");
+    section
+        .lines()
+        .find_map(|l| l.strip_prefix(&prefix))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn vp8_first_browser_sends_camera_and_slides_to_h264_only_native() {
+    for profile in [0x42e01f, 0x42001f] {
+        let engine = bind().await;
+        let mut browser = Endpoint::with_rtc(
+            &engine,
+            "browser",
+            true,
+            interop_client(Some(profile)),
+            true,
+        )
+        .await;
+        let mut native =
+            Endpoint::with_rtc(&engine, "native", false, interop_client(None), false).await;
+        assert!(!native.initial_offer.contains("VP8/90000"));
+        for (sdp, expected) in [
+            (&browser.initial_offer, "VP8/90000"),
+            (&browser.answer_sdp, "H264/90000"),
+        ] {
+            let sections: Vec<_> = sdp
+                .split("\nm=")
+                .filter(|s| s.starts_with("video "))
+                .collect();
+            assert_eq!(sections.len(), 2);
+            for section in sections {
+                assert!(
+                    section.contains(&format!("profile-level-id={profile:06x}")),
+                    "{section}"
+                );
+                assert!(
+                    first_video_codec(section).eq_ignore_ascii_case(expected),
+                    "{section}"
+                );
+            }
+        }
+        drive(&mut browser, &mut native, |a, b| {
+            a.rtc.is_connected() && b.offers == 3
+        })
+        .await;
+        let offer = &native.last_offer;
+        assert_eq!(offer.matches("a=content:slides").count(), 1);
+        let mut expected = Vec::new();
+        for (stream, mid, value) in [
+            ("browser", browser.video, 1),
+            ("browser-screen", browser.screen.unwrap(), 2),
+        ] {
+            let section = offer
+                .split("\nm=")
+                .find(|s| s.starts_with("video ") && s.contains(&format!("a=msid:{stream} ")))
+                .unwrap();
+            assert!(
+                first_video_codec(section).eq_ignore_ascii_case("H264/90000"),
+                "{section}"
+            );
+            assert_eq!(section.contains("a=content:slides"), value == 2);
+            let mut payload = vec![value; 1200];
+            payload[0] = 0x65;
+            browser.send(mid, Codec::H264, 1, 1500, &payload);
+            expected.push((last_mid(section), payload));
+        }
+        drive(&mut browser, &mut native, |_, b| b.received.len() >= 2).await;
+        for (mid, payload) in expected {
+            let index = native.received_mids.iter().position(|m| *m == mid).unwrap();
+            assert_eq!(native.received[index], (Codec::H264, 1500, payload));
+        }
+    }
 }

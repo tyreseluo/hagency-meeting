@@ -89,6 +89,7 @@ struct Member {
     signals: mpsc::Sender<Server>,
     choices: Choices,
     connected: bool,
+    video_target: bool,
     pending: bool,
     retired: HashSet<Mid>,
     rejected: HashSet<Source>,
@@ -224,6 +225,7 @@ impl State {
                     id,
                     signals,
                     connected: false,
+                    video_target: false,
                     pending: false,
                     changed: false,
                     retired: HashSet::new(),
@@ -321,6 +323,7 @@ impl State {
                     .signals
                     .try_reserve()
                     .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                let sdp = sdp::prefer_h264(&sdp);
                 let answer = s.with_peer(key, |p| p.answer(&sdp))?;
                 let member = &room.members[&key];
                 let downlinks = member
@@ -341,7 +344,11 @@ impl State {
                     if room.tracks.contains_key(&src) {
                         continue;
                     }
-                    let codec = info.codecs[0];
+                    let codec = if info.codecs.contains(&CodecKind::H264) {
+                        CodecKind::H264
+                    } else {
+                        info.codecs[0]
+                    };
                     let track = r
                         .publish_public(key, &info.mid, media_kind(info.kind), codec, info.layers())
                         .map_err(routing)?;
@@ -527,9 +534,19 @@ impl Room {
         for t in self.tracks.values_mut() {
             t.waiting = false;
         }
+        let has_video = self.tracks.values().any(|t| t.info.kind != Kind::Audio);
         for (&dst, member) in &mut self.members {
             if !member.connected {
                 continue;
+            }
+            // Changing the target rearms the pacer. Do this only on room
+            // transitions, with no minimum padding demand.
+            if has_video != member.video_target {
+                let target = if has_video { 8_000_000 } else { 0 };
+                match s.with_peer(dst, |peer| peer.bandwidth_target(0, target)) {
+                    Ok(()) => member.video_target = has_video,
+                    Err(err) => tracing::warn!(%err, "could not update TWCC target"),
+                }
             }
             let mut add = None;
             for &src in &sources {
@@ -630,7 +647,17 @@ impl Room {
                     }
                     member.pending = true;
                     member.changed = false;
-                    let sdp = sdp::offer(sdp, &member.retired, g722);
+                    // Include the just-offered MID before it has a bound link.
+                    let screens = member
+                        .outputs
+                        .iter()
+                        .filter_map(|(src, out)| {
+                            (self.tracks[src].info.kind == Kind::ScreenShare
+                                && member.choices.get((src.0, Kind::ScreenShare)).is_some())
+                            .then_some(out.mid)
+                        })
+                        .collect();
+                    let sdp = sdp::offer(sdp, &member.retired, &screens, g722);
                     member.last_sdp_bytes = sdp.len();
                     permit.send(Server::SdpOffer { sdp });
                 }
@@ -990,6 +1017,31 @@ mod tests {
                 state.rooms[&wire].tracks[&(bob, camera)].info.kind,
                 Kind::Camera
             );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn twcc_video_target_follows_room_video_and_late_connections() {
+        let mux = fluxrtc_transport::Mux::bind("127.0.0.1:0".parse().unwrap(), 1, |_, _, _, _| {})
+            .await
+            .unwrap();
+        let wire = RoomKey::new(0, 1);
+        mux.call(wire, move |s| {
+            let mut state = State::new(broadcast::channel(8).0, broadcast::channel(8).0);
+            let (a, _, _, _a_rx) = publish(&mut state, s, wire, "alice", Media::Audio);
+            state.event(s, wire, a, PeerEvent::Rtc(Box::new(Event::Connected)));
+            assert!(!state.rooms[&wire].members[&a].video_target);
+            let (b, _, _, _b_rx) = publish(&mut state, s, wire, "bob", Media::Video);
+            assert!(state.rooms[&wire].members[&a].video_target);
+            assert!(!state.rooms[&wire].members[&b].video_target);
+            state.event(s, wire, b, PeerEvent::Rtc(Box::new(Event::Connected)));
+            assert!(state.rooms[&wire].members[&b].video_target);
+            state
+                .command(s, wire, "bob".into(), Command::Leave)
+                .unwrap();
+            assert!(!state.rooms[&wire].members[&a].video_target);
         })
         .await
         .unwrap();

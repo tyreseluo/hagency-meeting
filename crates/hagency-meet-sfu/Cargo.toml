@@ -10,9 +10,9 @@ description = "FluxRTC WebRTC SFU engine, Single-Port UDP Mux, ICE-TCP, and buil
 hagency-meet-proto = { path = "../hagency-meet-proto" }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
 tracing = "0.1"
-fluxrtc-proto = { git = "https://github.com/tyreseluo/fluxrtc.git", rev = "5b65c33e1526b9307918e8126e3ad7b93f542d4b" }
-fluxrtc-core = { git = "https://github.com/tyreseluo/fluxrtc.git", rev = "5b65c33e1526b9307918e8126e3ad7b93f542d4b" }
-fluxrtc-transport = { git = "https://github.com/tyreseluo/fluxrtc.git", rev = "5b65c33e1526b9307918e8126e3ad7b93f542d4b" }
+fluxrtc-proto = { git = "https://github.com/tyreseluo/fluxrtc.git", rev = "bfb3d6daa0156e28f72dcffa11e16b0a1af7537d" }
+fluxrtc-core = { git = "https://github.com/tyreseluo/fluxrtc.git", rev = "bfb3d6daa0156e28f72dcffa11e16b0a1af7537d" }
+fluxrtc-transport = { git = "https://github.com/tyreseluo/fluxrtc.git", rev = "bfb3d6daa0156e28f72dcffa11e16b0a1af7537d" }
 rand = "0.9"
 
 [dev-dependencies]
