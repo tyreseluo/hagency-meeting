@@ -62,6 +62,16 @@ impl Scene {
     fn rect(&self, id: LiveId) -> Rect {
         self.root.widget(&self.cx, &[id]).area().rect(&self.cx)
     }
+    fn radius(&mut self, id: LiveId) -> f32 {
+        let mut value = [-1.];
+        self.root
+            .view(&self.cx, &[id])
+            .borrow()
+            .unwrap()
+            .draw_bg
+            .get_uniform(&mut self.cx, id!(border_radius), &mut value);
+        value[0]
+    }
     fn main_aspect(&mut self) -> f32 {
         let mut value = [-1.];
         self.root
@@ -1138,7 +1148,8 @@ fn stage_pills_and_dock_are_compact_and_centered() {
             let copy = s.rect(id!(copy));
             let mini = s.rect(id!(mini));
             assert!(mode.size.x < 130. && mini.size.x < 90. && mini.pos.x + mini.size.x <= w);
-            assert_eq!(mode.size.y, 30.);
+            assert_eq!(mode.size, dvec2(32., 28.));
+            assert_eq!(mini.size, dvec2(32., 28.));
             assert_eq!(copy.size.y, 28.);
             assert!(
                 copy.pos.x + copy.size.x <= header.pos.x + header.size.x,
@@ -2552,9 +2563,12 @@ fn lucide_assets_are_embedded_and_render_on_mobile_and_desktop() {
                     "{name}"
                 );
                 let svg = std::str::from_utf8(bytes).unwrap();
-                assert!(
-                    svg.contains("viewBox=\"0 0 24 24\"") && svg.contains("stroke-width=\"1.75\"")
-                );
+                let stroke = match *name {
+                    "layout-grid.svg" | "layout-spotlight.svg" | "picture-in-picture-2.svg" => "2",
+                    _ => "1.75",
+                };
+                assert!(svg.contains(r#"viewBox="0 0 24 24""#));
+                assert!(svg.contains(&format!(r#"stroke-width="{stroke}""#)));
                 assert!(svg.lines().nth(1).unwrap().contains("M1 1M23 23"));
             }
         }
@@ -3465,4 +3479,197 @@ fn tiny_board_bounds_contain_every_card() {
             }
         }
     }
+}
+
+#[test]
+fn remembered_pin_follows_only_the_typed_meeting() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* JoinMeetingDialogView{}}));
+        s.draw(400., 520.);
+        let code = MeetingCode::from_prefix8("89114293").unwrap();
+        let other = MeetingCode::from_prefix8("12345678").unwrap();
+        let pin = s.root.widget(&s.cx, ids!(passcode));
+        s.enter_text(id!(code), "891");
+        assert_eq!(
+            s.root
+                .borrow::<JoinMeetingDialogView>()
+                .unwrap()
+                .typed_meeting_code(&s.cx),
+            None
+        );
+        s.enter_text(id!(code), code.digits());
+        {
+            let mut dialog = s.root.borrow_mut::<JoinMeetingDialogView>().unwrap();
+            assert_eq!(dialog.typed_meeting_code(&s.cx).as_ref(), Some(&code));
+            dialog.set_remembered_passcode(&mut s.cx, &other, "777777");
+            dialog.set_remembered_passcode(&mut s.cx, &code, "");
+            assert!(pin.text().is_empty());
+            dialog.set_remembered_passcode(&mut s.cx, &code, "001234");
+            assert_eq!(pin.text(), "001234");
+        }
+        s.enter_text(id!(code), &code.formatted());
+        assert_eq!(pin.text(), "001234");
+        s.enter_text(id!(code), other.digits());
+        assert!(pin.text().is_empty());
+        s.enter_text(id!(passcode), "543210");
+        s.root
+            .borrow_mut::<JoinMeetingDialogView>()
+            .unwrap()
+            .set_remembered_passcode(&mut s.cx, &other, "012345");
+        assert_eq!(pin.text(), "543210");
+    });
+}
+
+#[test]
+fn integrated_header_icons_and_drag_regions() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingStageView{}}));
+        {
+            let mut stage = s.root.borrow_mut::<MeetingStageView>().unwrap();
+            let mut info = meeting(MeetingStatus::Live, "12345678");
+            info.title = "Hagency 全六端原生视频会议测试 ".repeat(10);
+            stage.set_meeting(&mut s.cx, info);
+            stage.set_security(&mut s.cx, MeetingSecurity::Tls);
+            stage.set_integrated_titlebar(&mut s.cx, true, 70., 0.);
+        }
+        for w in [320., 375., 680., 740., 760., 820., 1120., 1180.] {
+            s.draw(w, 800.);
+            let header = s.rect(id!(header));
+            let mode = s.rect(id!(mode));
+            let mini = s.rect(id!(mini));
+            let copy = s.rect(id!(copy));
+            let title = s.rect(id!(subject));
+            assert_eq!(s.radius(id!(header)), 0.);
+            assert_eq!(header.pos, dvec2(0., 0.));
+            assert_eq!(header.size.x, w);
+            assert!(title.pos.x >= 70., "{w} {title:?}");
+            assert!(
+                copy.pos.x + copy.size.x <= w && s.rect(id!(code_pill)).pos.x >= 0.,
+                "{w} {copy:?}"
+            );
+            assert!(title.pos.x + title.size.x <= w, "{w} {title:?}");
+            assert_eq!(mode.size, dvec2(32., 28.));
+            assert_eq!(mini.size, mode.size);
+            assert!(
+                mode.pos.x + mode.size.x <= mini.pos.x && mini.pos.x + mini.size.x <= w,
+                "{w}: {mode:?} {mini:?}"
+            );
+            assert!(
+                copy.pos.x + copy.size.x <= mode.pos.x || copy.pos.y + copy.size.y <= mode.pos.y,
+                "{w}: {copy:?} {mode:?}"
+            );
+            if w >= 760. {
+                assert_eq!(header.size.y, 44.);
+                assert!(title.pos.x + title.size.x <= s.rect(id!(code_pill)).pos.x);
+            }
+            let body = s.rect(id!(center));
+            assert_eq!(body.pos, dvec2(12., header.size.y + 10.));
+            assert_eq!(body.size.x, w - 24.);
+            let footer = s.rect(id!(footer));
+            assert_eq!(footer.pos.y + footer.size.y, 788.);
+            let stage = s.root.borrow::<MeetingStageView>().unwrap();
+            let hit = |pos| stage.is_header_drag_point(&s.cx, pos);
+            assert_eq!(hit(dvec2(w - 2., 2.)), Some(true));
+            assert_eq!(hit(dvec2(20., header.size.y + 1.)), None);
+            for id in [id!(subject), id!(shield), id!(code_pill), id!(time_pill)] {
+                assert_eq!(hit(s.rect(id).center()), Some(true), "{w}: {id}");
+            }
+            for id in [
+                id!(copy),
+                id!(net_pill),
+                id!(mode),
+                id!(mini),
+                id!(route),
+                id!(flip),
+            ] {
+                if s.root.widget(&s.cx, &[id]).visible() {
+                    assert_eq!(hit(s.rect(id).center()), Some(false), "{w}: {id}");
+                }
+            }
+        }
+        for id in [id!(mode), id!(mini)] {
+            assert!(s.root.widget(&s.cx, &[id]).text().is_empty());
+        }
+        assert_eq!(s.button_icon(id!(mini)), "picture-in-picture-2.svg");
+        assert_eq!(s.button_icon(id!(mode)), "layout-spotlight.svg");
+        for icon in ["layout-grid.svg", "layout-spotlight.svg"] {
+            s.click(id!(mode));
+            s.draw(1120., 720.);
+            assert_eq!(s.button_icon(id!(mode)), icon);
+        }
+        s.click(id!(net_pill));
+        s.draw(1120., 720.);
+        assert_eq!(s.rect(id!(net_popover)).pos.y, 50.);
+        {
+            let mut stage = s.root.borrow_mut::<MeetingStageView>().unwrap();
+            stage.set_integrated_titlebar(&mut s.cx, true, 70., 110.);
+            stage.set_recording_state(&mut s.cx, false, true, Some("Alice"));
+            stage.set_supports_camera_flip(&mut s.cx, true);
+        }
+        s.draw(1120., 720.);
+        let mini = s.rect(id!(mini));
+        assert!(mini.pos.x + mini.size.x <= 1120. - 110.);
+        assert_eq!(
+            s.root
+                .borrow::<MeetingStageView>()
+                .unwrap()
+                .is_header_drag_point(&s.cx, s.rect(id!(rec_pill)).center()),
+            Some(true)
+        );
+        assert_eq!(
+            s.root
+                .borrow::<MeetingStageView>()
+                .unwrap()
+                .is_header_drag_point(&s.cx, s.rect(id!(flip)).center()),
+            Some(false)
+        );
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_integrated_titlebar(&mut s.cx, false, 0., 0.);
+        s.draw(1120., 720.);
+        assert_eq!(s.rect(id!(header)).pos, dvec2(12., 12.));
+        assert_eq!(s.radius(id!(header)), 5.);
+        let point = s.rect(id!(header)).center();
+        s.root
+            .widget(&s.cx, ids!(header))
+            .set_visible(&mut s.cx, false);
+        assert_eq!(
+            s.root
+                .borrow::<MeetingStageView>()
+                .unwrap()
+                .is_header_drag_point(&s.cx, point),
+            None
+        );
+    });
+}
+
+#[test]
+fn pip_uses_one_rounded_surface_even_during_takeover() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingMiniPipView{}}));
+        {
+            let mut pip = s.root.borrow_mut::<MeetingMiniPipView>().unwrap();
+            assert!(!pip.show_bg);
+            pip.set_controls_hovered(&mut s.cx, true);
+            pip.set_screen_sharing(&mut s.cx, true);
+            pip.set_screen_share_request(&mut s.cx, Some(("abc".into(), "Bob".into())));
+        }
+        s.draw(320., 180.);
+        let mut corner = [-1.];
+        s.root
+            .view(&s.cx, ids!(speaker))
+            .borrow()
+            .unwrap()
+            .draw_bg
+            .get_instance(&mut s.cx, id!(corner), &mut corner);
+        assert_eq!(corner[0], 11.);
+        assert_eq!(s.radius(id!(takeover)), corner[0]);
+        let overlay = s.rect(id!(takeover));
+        assert_eq!(overlay.pos, dvec2(1.5, 1.5));
+        assert_eq!(overlay.size, dvec2(317., 177.));
+        assert_eq!(s.radius(id!(pip_share_bar)), 14.);
+        assert_eq!(s.rect(id!(pip_share_bar)).pos.y, 8.);
+        assert_eq!(s.radius(id!(hover_dock)), 22.);
+    });
 }

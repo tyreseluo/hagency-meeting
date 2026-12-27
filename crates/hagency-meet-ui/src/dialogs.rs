@@ -151,6 +151,20 @@ impl JoinMeetingDialogView {
         self.widget(cx, ids!(display_name)).set_text(cx, name);
         self.validate(cx);
     }
+    pub fn typed_meeting_code(&self, cx: &Cx) -> Option<MeetingCode> {
+        MeetingCode::parse(&self.widget(cx, ids!(code)).text()).ok()
+    }
+    /// A delayed lookup must not replace a typed PIN or fill another meeting.
+    pub fn set_remembered_passcode(&mut self, cx: &mut Cx, code: &MeetingCode, pass: &str) {
+        let input = self.widget(cx, ids!(passcode));
+        if !pass.is_empty()
+            && input.text().is_empty()
+            && self.typed_meeting_code(cx).as_ref() == Some(code)
+        {
+            self.filled_for = Some(code.clone());
+            input.set_text(cx, pass);
+        }
+    }
     pub fn set_passcode(&mut self, cx: &mut Cx, pass: &str) {
         self.filled_for = None;
         self.widget(cx, ids!(passcode)).set_text(cx, pass);
@@ -166,8 +180,8 @@ impl JoinMeetingDialogView {
         self.redraw(cx);
     }
     fn validate(&self, cx: &mut Cx) -> Option<MeetingCode> {
-        let code = MeetingCode::parse(&self.widget(cx, ids!(code)).text())
-            .ok()
+        let code = self
+            .typed_meeting_code(cx)
             .filter(|_| !self.widget(cx, ids!(display_name)).text().trim().is_empty());
         self.button(cx, ids!(submit))
             .set_enabled(cx, code.is_some());

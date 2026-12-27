@@ -44,6 +44,11 @@ script_mod! {
             }
         }
     }
+    mod.widgets.StageIconBtn = mod.widgets.StageButton {
+        width: 32 height: 28 padding: 0 spacing: 0 align: Center text: ""
+        icon_walk: Walk{width: 16 height: 16}
+        draw_icon +: {color: #xEDF2FA}
+    }
     mod.widgets.StageSignal = mod.widgets.StageButton {
         height: 28 width: 78 text: "检测中" padding: Inset{left: 26 right: 4}
         draw_text +: {text_style +: {font_size: 9.5}}

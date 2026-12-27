@@ -29,17 +29,11 @@ script_mod! {
     }
     mod.widgets.MeetingMiniPipViewBase = #(MeetingMiniPipView::register_widget(vm))
     mod.widgets.MeetingMiniPipView = set_type_default() do mod.widgets.MeetingMiniPipViewBase {
-        width: Fill height: Fill flow: Overlay show_bg: true
-        draw_bg +: {pixel: fn(){
-            let g = Sdf2d.viewport(self.pos*self.rect_size)
-            g.box(0.5,0.5,self.rect_size.x-1.,self.rect_size.y-1.,5.)
-            g.fill_keep(#x101722) g.stroke(#x334257,1.)
-            return g.result
-        }}
-        speaker := MeetTile{draw_bg +: {corner: 5.}}
-        View{align: Align{x: 0.5} padding: Inset{top: 5}
-            pip_share_bar := RoundedView{visible: false width: Fit height: 28 spacing: 4 padding: Inset{left: 5 right: 3} align: Align{y: 0.5}
-                draw_bg +: {color: #x064E3BEB border_color: #x10B981 border_size: 1 border_radius: 3.0}
+        width: Fill height: Fill flow: Overlay show_bg: false
+        speaker := MeetTile{draw_bg +: {corner: 11.}}
+        View{align: Align{x: 0.5} padding: Inset{top: 8}
+            pip_share_bar := RoundedView{visible: false width: Fit height: 28 spacing: 4 padding: Inset{left: 8 right: 4} align: Align{y: 0.5}
+                draw_bg +: {color: #x064E3BEB border_color: #x10B981 border_size: 1 border_radius: 14.0}
                 RoundedView{width: 7 height: 7 draw_bg +: {color: #x34D399 border_radius: 2.0}}
                 StageNote{width: Fit text: "共享中" draw_text +: {color: #fff text_style +: {font_size: 9}}}
                 stop_share := MeetDanger{spacing: 2 icon_walk: Walk{width: 11 height: 11} draw_icon +: {svg: MeetGlyph.square color: #fff} height: 22 width: 66 padding: 0 text: "停止共享" draw_text +: {text_style +: {font_size: 9}}}
@@ -48,13 +42,13 @@ script_mod! {
         View{align: Align{x: 0.5 y: 0.88}
             hover_dock := RoundedView{
                 visible: false width: Fit height: 44 spacing: 12 padding: Inset{left: 10 right: 10} align: Align{y: 0.5}
-                draw_bg +: {color: #x0F172AE6 border_color: #x334257 border_size: 1 border_radius: 5.0}
+                draw_bg +: {color: #x0F172AE6 border_color: #x334257 border_size: 1 border_radius: 22.0}
                 mute := PipTool{draw_icon.svg: MeetGlyph.mic}
                 restore := PipTool{draw_icon.svg: MeetGlyph.maximize_2 draw_bg +: {kind: 1.}}
                 hangup := PipTool{draw_icon.svg: MeetGlyph.phone_off draw_bg +: {kind: 2.}}
             }
         }
-        takeover := SolidView{visible: false align: Center draw_bg +: {color: #x050B16B0}
+        takeover := RoundedView{visible: false margin: 1.5 padding: 6 align: Center draw_bg +: {color: #x050B16B0 border_radius: 11.0}
             MeetPanel{width: Fill padding: 8 spacing: 6
                 draw_bg +: {color: #x1B2636 border_color: #x334257 border_radius: 5.0}
                 request_message := StageNote{max_lines: 2 text_overflow: TextOverflow.Ellipsis draw_text +: {color: #xEDF2FA}}

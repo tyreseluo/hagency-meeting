@@ -28,44 +28,7 @@ script_mod! {
         draw_text +: {text_style: theme.font_bold{font_size: 11.5}}
         draw_bg +: {color: #xC43245 color_default: #xC43245 color_hover: #xD93D52 color_down: #xA3182C color_focus: #xA3182C border_radius: 3.0}
     }
-    mod.widgets.MeetingStageViewBase = #(MeetingStageView::register_widget(vm))
-    mod.widgets.MeetingStageView = set_type_default() do mod.widgets.MeetingStageViewBase {
-        width: Fill height: Fill flow: Overlay padding: 12 show_bg: true
-        draw_bg +: {pixel: fn(){return #x101722}}
-        stage_content := View{width: Fill height: Fill flow: Down spacing: 10
-            header := RoundedView{
-                width: Fill height: 44 padding: Inset{left: 14 right: 14} align: Align{y: 0.5} spacing: 8
-                draw_bg +: {color: #x1B2636 border_radius: 5.0}
-                info := View{
-                    width: Fill height: Fit spacing: 10 align: Align{y: 0.5}
-                    title_group := View{width: Fit height: Fit align: Align{y: 0.5} spacing: 8
-                        shield := Icon{visible: false icon_walk: Walk{width: 22 height: 22} draw_icon +: {svg: MeetGlyph.shield_check color: #x34D399}}
-                        subject := MeetTitle{width: Fit text: "会议" draw_text +: {color: #xEDF2FA text_style +: {font_size: 14}}}
-                        rec_pill := StagePill{visible: false draw_bg +: {color: #x7F1D1D}
-                            RoundedView{width: 7 height: 7 draw_bg +: {color: #xEF4444 border_radius: 2.0}}
-                            rec_text := Caption{text: "录制中" max_lines: 1 text_overflow: TextOverflow.Ellipsis}
-                        }
-                    }
-                    metadata := View{width: Fit height: Fit spacing: 10 align: Align{y: 0.5}
-                        code_pill := StagePill {
-                            code := Caption{text: "连接中" draw_text +: {color: #x94A3B8}}
-                        }
-                        time_pill := StagePill {
-                            RoundedView{width: 7 height: 7 draw_bg +: {color: #x10B981 border_radius: 2.0}}
-                            clock := Caption{text: "00:00"}
-                        }
-                        net_pill := StageSignal{}
-                        copy := StageButton{height: 28 padding: Inset{left: 10 right: 10} text: "复制邀请"}
-                    }
-                }
-                tools := View {
-                    width: Fit height: Fit spacing: 8 align: Align{y: 0.5}
-                    mode := StageButton{text: "演讲者视图"}
-                    route := StageButton{text: "扬声器" visible: false}
-                    flip := StageButton{text: "翻转镜头" visible: false}
-                    mini := StageButton{text: "小窗"}
-                }
-            }
+    let StageBody = View{width: Fill height: Fill flow: Down spacing: 10
             whisper_banner := RoundedView{
                 visible: false width: Fill height: Fit flow: Down padding: 9 spacing: 6
                 draw_bg +: {color: #x102A33 border_color: #x72D3DF border_size: 1 border_radius: 4.0}
@@ -253,6 +216,59 @@ script_mod! {
                     }
                 }
             }
+    }
+    mod.widgets.MeetingStageViewBase = #(MeetingStageView::register_widget(vm))
+    mod.widgets.MeetingStageView = set_type_default() do mod.widgets.MeetingStageViewBase {
+        width: Fill height: Fill flow: Overlay padding: 12 show_bg: true
+        draw_bg +: {pixel: fn(){return #x101722}}
+        stage_content := View{width: Fill height: Fill flow: Down spacing: 10
+            header := RoundedView{
+                width: Fill height: 44 padding: Inset{left: 14 right: 14} align: Align{y: 0.5} spacing: 8
+                draw_bg +: {
+                    color: #x1B2636 border_radius: 5.0
+                    pixel: fn(){
+                        let p = self.pos*self.rect_size
+                        if self.border_radius < 0.5 {
+                            if p.y >= self.rect_size.y-1. {return #x27364B}
+                            return self.color
+                        }
+                        let g = Sdf2d.viewport(p)
+                        g.box(0.,0.,self.rect_size.x,self.rect_size.y,self.border_radius)
+                        g.fill(self.color)
+                        return g.result
+                    }
+                }
+                info := View{
+                    width: Fill height: Fit spacing: 10 align: Align{y: 0.5}
+                    title_group := View{width: Fit height: Fit align: Align{y: 0.5} spacing: 8
+                        shield := Icon{visible: false icon_walk: Walk{width: 22 height: 22} draw_icon +: {svg: MeetGlyph.shield_check color: #x34D399}}
+                        subject := MeetTitle{width: Fit text: "会议" draw_text +: {color: #xEDF2FA text_style +: {font_size: 14}}}
+                        rec_pill := StagePill{visible: false draw_bg +: {color: #x7F1D1D}
+                            RoundedView{width: 7 height: 7 draw_bg +: {color: #xEF4444 border_radius: 2.0}}
+                            rec_text := Caption{text: "录制中" max_lines: 1 text_overflow: TextOverflow.Ellipsis}
+                        }
+                    }
+                    metadata := View{width: Fit height: Fit spacing: 10 align: Align{y: 0.5}
+                        code_pill := StagePill {
+                            code := Caption{text: "连接中" draw_text +: {color: #x94A3B8}}
+                        }
+                        time_pill := StagePill {
+                            RoundedView{width: 7 height: 7 draw_bg +: {color: #x10B981 border_radius: 2.0}}
+                            clock := Caption{text: "00:00"}
+                        }
+                        net_pill := StageSignal{}
+                        copy := StageButton{height: 28 padding: Inset{left: 10 right: 10} text: "复制邀请"}
+                    }
+                }
+                tools := View {
+                    width: Fit height: Fit spacing: 8 align: Align{y: 0.5}
+                    mode := StageIconBtn{draw_icon +: {svg: MeetGlyph.speaker_view}}
+                    route := StageButton{text: "扬声器" visible: false}
+                    flip := StageButton{text: "翻转镜头" visible: false}
+                    mini := StageIconBtn{draw_icon +: {svg: MeetGlyph.picture_in_picture}}
+                }
+            }
+            stage_body := StageBody{}
         }
         net_anchor := View{width: Fill height: Fit align: Align{x: 0.5} visible: false
             net_popover := MeetPanel{width: 312 height: Fit padding: 14 spacing: 10 visible: false
@@ -372,6 +388,7 @@ struct Stage {
     flip: bool,
     route: AudioOutputRoute,
     gallery: bool,
+    mode_icon_gallery: Option<bool>,
     compact: bool,
     page: usize,
     drawer: Drawer,
@@ -423,6 +440,7 @@ impl Default for Stage {
             flip: Default::default(),
             route: Default::default(),
             gallery: true,
+            mode_icon_gallery: None,
             compact: Default::default(),
             page: Default::default(),
             drawer: Default::default(),
@@ -459,6 +477,8 @@ pub struct MeetingStageView {
     #[rust]
     state: Stage,
     #[rust]
+    integrated_titlebar: (bool, f64, f64),
+    #[rust]
     toast: ToastState,
     #[rust]
     request: Takeover,
@@ -469,6 +489,49 @@ pub struct MeetingStageView {
 }
 
 impl MeetingStageView {
+    /// Reserve the host window controls while keeping the meeting body inset.
+    pub fn set_integrated_titlebar(
+        &mut self,
+        cx: &mut Cx,
+        active: bool,
+        left_inset: f64,
+        right_inset: f64,
+    ) {
+        let next = (active, left_inset.max(0.), right_inset.max(0.));
+        if self.integrated_titlebar == next {
+            return;
+        }
+        self.integrated_titlebar = next;
+        self.view(cx, ids!(header)).set_uniform(
+            cx,
+            id!(border_radius),
+            &[if active { 0. } else { 5. }],
+        );
+        self.redraw(cx);
+    }
+
+    /// Outside the header the host decides. Inside it, buttons own their hits.
+    pub fn is_header_drag_point(&self, cx: &Cx, abs: Vec2d) -> Option<bool> {
+        let header = self.widget(cx, ids!(header));
+        if !header.visible() || !header.area().rect(cx).contains(abs) {
+            return None;
+        }
+        for id in [
+            id!(net_pill),
+            id!(copy),
+            id!(mode),
+            id!(route),
+            id!(flip),
+            id!(mini),
+        ] {
+            let control = header.widget(cx, &[id]);
+            if control.visible() && control.area().rect(cx).contains(abs) {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
     pub fn show_toast(&mut self, cx: &mut Cx, message: &str, is_error: bool) {
         self.toast.show(cx, &mut self.view, message, is_error);
     }
@@ -1351,13 +1414,29 @@ impl MeetingStageView {
     fn layout_stage(&mut self, cx: &mut Cx2d, walk: Walk) {
         let size = cx.peek_walk_turtle(walk).size;
         let safe = cx.display_context.safe_area_insets;
-        self.view.layout.padding = Inset {
+        let (integrated, left, right) = self.integrated_titlebar;
+        let outer = Inset {
             left: 12. + safe.left,
             right: 12. + safe.right,
             top: 12. + safe.top,
             bottom: 12. + safe.bottom,
         };
+        self.view.layout.padding = if integrated { Inset::default() } else { outer };
+        if let Some(mut body) = self.view(cx, ids!(stage_body)).borrow_mut() {
+            body.layout.padding = if integrated {
+                Inset { top: 0., ..outer }
+            } else {
+                Inset::default()
+            };
+        }
         let w = size.x - safe.left - safe.right;
+        let (left, right) = if integrated { (left, right) } else { (0., 0.) };
+        // Header breakpoints and title reserves include the two standalone 12pt margins.
+        let header_w = if integrated {
+            size.x - left - right + 24.
+        } else {
+            w
+        };
         let h = size.y - safe.top - safe.bottom;
         self.toast.layout(cx, &self.view, w - 24.);
         self.widget(cx, ids!(sharing_label))
@@ -1373,12 +1452,12 @@ impl MeetingStageView {
         self.widget(cx, ids!(route))
             .set_visible(cx, is_mobile_width(w));
         self.widget(cx, ids!(flip)).set_visible(cx, self.state.flip);
-        let narrow = w < 680.;
-        let tight = w < 510.;
-        self.display_code(cx, w < 440.);
+        let narrow = header_w < 680.;
+        let tight = header_w < 510.;
+        self.display_code(cx, header_w < 440.);
         if let Some(text) = &self.recording {
             self.widget(cx, ids!(rec_text))
-                .set_text(cx, if w < 980. { "录制中" } else { text });
+                .set_text(cx, if header_w < 980. { "录制中" } else { text });
             if let Some(mut label) = self.label(cx, ids!(rec_text)).borrow_mut() {
                 label.walk.max_width = Some(FitBound::Abs(130.));
             }
@@ -1396,17 +1475,29 @@ impl MeetingStageView {
         }
         self.widget(cx, ids!(copy))
             .set_text(cx, if tight { "复制" } else { "复制邀请" });
+        let expand_metadata = integrated && header_w < 350.;
         if let Some(mut meta) = self.view(cx, ids!(metadata)).borrow_mut() {
             meta.layout.spacing = if tight { 3. } else { 10. };
+            // The second row is below the native buttons. On very narrow
+            // windows it needs the full width for the code, RTT and copy.
+            meta.walk.margin = if expand_metadata {
+                Inset {
+                    left: -left,
+                    right: -right,
+                    ..Default::default()
+                }
+            } else {
+                Inset::default()
+            };
         }
         if let Some(mut tools) = self.view(cx, ids!(tools)).borrow_mut() {
             tools.layout.spacing = if tight { 3. } else { 8. };
         }
-        let reserve = 650.
+        let reserve = 580.
             + if self.recording.is_some() { 165. } else { 0. }
             + if self.state.flip { 90. } else { 0. }
             + if MOBILE { 76. } else { 0. };
-        let stack_info = compact || w < reserve + 90.;
+        let stack_info = compact || header_w < reserve + 90.;
         let header_height = if narrow {
             116.
         } else if stack_info {
@@ -1415,6 +1506,9 @@ impl MeetingStageView {
             44.
         };
         self.layout_telemetry(cx, w, h, header_height);
+        if let Some(mut toast) = self.view(cx, ids!(toast)).borrow_mut() {
+            toast.layout.padding.top = if integrated { header_height + 6. } else { 12. };
+        }
         if let Some(mut header) = self.view(cx, ids!(header)).borrow_mut() {
             header.layout.flow = if narrow { Flow::Down } else { Flow::right() };
             header.layout.align = Align {
@@ -1424,13 +1518,14 @@ impl MeetingStageView {
             header.layout.spacing = if narrow { 5. } else { 8. };
             let side = if narrow { 6. } else { 14. };
             header.layout.padding = Inset {
-                left: side,
-                right: side,
+                left: side + left,
+                right: side + right,
                 ..Default::default()
             };
             header.walk.height = Size::Fixed(header_height);
         }
         if let Some(mut info) = self.view(cx, ids!(info)).borrow_mut() {
+            info.layout.clip_x = !expand_metadata;
             info.layout.flow = if stack_info {
                 Flow::Down
             } else {
@@ -1458,7 +1553,7 @@ impl MeetingStageView {
             } else {
                 reserve
             };
-            label.walk.max_width = Some(FitBound::Abs((w - reserve).max(62.)));
+            label.walk.max_width = Some(FitBound::Abs((header_w - reserve).max(62.)));
         }
         let two_rows = w < 720.;
         if let Some(mut v) = self.view(cx, ids!(whisper_banner)).borrow_mut() {
@@ -1475,7 +1570,7 @@ impl MeetingStageView {
         if let Some(mut v) = self.view(cx, ids!(dock)).borrow_mut() {
             v.layout.flow = if two_rows { Flow::Down } else { Flow::right() };
             v.walk.height = Size::Fixed(if two_rows { 120. } else { 64. });
-            let side = if tight { 4. } else { 14. };
+            let side = if w < 510. { 4. } else { 14. };
             v.layout.padding = Inset {
                 left: side,
                 right: side,
@@ -1511,7 +1606,7 @@ impl MeetingStageView {
                     };
                 }
             }
-            for id in [id!(mode), id!(route), id!(flip), id!(mini)] {
+            for id in [id!(route), id!(flip)] {
                 let mut b = self.widget(cx, &[id]);
                 let side = if compact { 6. } else { 12. };
                 script_apply_eval!(cx,b,{padding: mod.turtle.Inset{left: #(side) right: #(side)}});
@@ -1574,14 +1669,15 @@ impl MeetingStageView {
         }
         let pages = self.pages();
         self.state.page = self.state.page.min(pages - 1);
-        self.widget(cx, ids!(mode)).set_text(
-            cx,
+        if self.state.mode_icon_gallery != Some(self.state.gallery) {
+            let mut mode = self.widget(cx, ids!(mode));
             if self.state.gallery {
-                "演讲者视图"
+                script_apply_eval!(cx,mode,{draw_icon +: {svg: mod.widgets.MeetGlyph.speaker_view}});
             } else {
-                "宫格视图"
-            },
-        );
+                script_apply_eval!(cx,mode,{draw_icon +: {svg: mod.widgets.MeetGlyph.layout_grid}});
+            }
+            self.state.mode_icon_gallery = Some(self.state.gallery);
+        }
         self.widget(cx, ids!(pager))
             .set_visible(cx, !loading && pages > 1);
         self.widget(cx, ids!(page))

@@ -24,6 +24,9 @@ script_mod! {
         user_plus: crate_resource("self://resources/icons/user-plus.svg")
         users: crate_resource("self://resources/icons/users.svg")
         message_square: crate_resource("self://resources/icons/message-square.svg")
+        layout_grid: crate_resource("self://resources/icons/layout-grid.svg")
+        speaker_view: crate_resource("self://resources/icons/layout-spotlight.svg")
+        picture_in_picture: crate_resource("self://resources/icons/picture-in-picture-2.svg")
         maximize_2: crate_resource("self://resources/icons/maximize-2.svg")
         phone_off: crate_resource("self://resources/icons/phone-off.svg")
         chevron_down: crate_resource("self://resources/icons/chevron-down.svg")
@@ -99,6 +102,18 @@ pub(crate) const ICONS: &[(&str, &[u8])] = &[
     (
         "message-square.svg",
         include_bytes!("../resources/icons/message-square.svg"),
+    ),
+    (
+        "layout-grid.svg",
+        include_bytes!("../resources/icons/layout-grid.svg"),
+    ),
+    (
+        "layout-spotlight.svg",
+        include_bytes!("../resources/icons/layout-spotlight.svg"),
+    ),
+    (
+        "picture-in-picture-2.svg",
+        include_bytes!("../resources/icons/picture-in-picture-2.svg"),
     ),
     (
         "maximize-2.svg",
