@@ -46,22 +46,35 @@ async function cameraChecks(touch) {
       if(ms===1000) window.sample=fn;
       return schedule(fn,ms===1000?60000:ms,...args);
     };
-    let i=0,extraLost=0,outgoing=0;
+    let i=0,extraLost=0,outgoing=0,feedbackTime=0;
     RTCPeerConnection.prototype.getStats=async()=>{
       if (window.delay) await new Promise(r=>window.release=r);
       const n=++i;
-      if (!window.idle) outgoing++;
+      if (!window.idle && !window.audioOnly) outgoing++;
+      if (!window.staleFeedback) feedbackTime=n*1000;
       extraLost+=window.extraLoss||0;
       window.samples=n;
-      return new Map([
+      const stats=new Map([
         ['transport',{type:'transport',selectedCandidatePairId:'pair'}],
         ['pair',{type:'candidate-pair',localCandidateId:'local',currentRoundTripTime:window.rtt===null?undefined:window.rtt??.019}],
         ['local',{protocol:'udp',candidateType:'host'}],
         ['in',{type:'inbound-rtp',id:'in',timestamp:n*1000,bytesReceived:n*262500,jitter:.002,
           packetsLost:n,packetsReceived:n*999,frameWidth:1920,frameHeight:1080,framesPerSecond:30}],
-        ['out',{type:'outbound-rtp',id:'out',timestamp:n*1000,bytesSent:outgoing*225000,packetsSent:outgoing*1000}],
-        ['remote',{type:'remote-inbound-rtp',id:'remote',packetsLost:outgoing*2+extraLost}]
+        ['source',{type:'media-source',trackIdentifier:window.presentation?.id}],
+        ['out',{type:'outbound-rtp',kind:'video',id:'out',ssrc:101,mediaSourceId:'source',
+          timestamp:n*1000,bytesSent:outgoing*225000,packetsSent:outgoing*1000}],
+        ['remote',{type:'remote-inbound-rtp',id:'remote',ssrc:101,timestamp:feedbackTime,packetsLost:outgoing*2+extraLost}]
       ]);
+      if (window.presentation) {
+        // The microphone sends and receives fresh reports even without slides.
+        stats.set('mic',{type:'outbound-rtp',kind:'audio',id:'mic',ssrc:202,
+          timestamp:n*1000,bytesSent:n*4000,packetsSent:n*50});
+        stats.set('micRemote',{type:'remote-inbound-rtp',id:'micRemote',ssrc:202,
+          timestamp:n*1000,packetsLost:0});
+      }
+      if (window.audioOnly) stats.delete('out');
+      if (window.audioOnly || window.noFeedback) stats.delete('remote');
+      return stats;
     };
   });
   let allowJoin;
@@ -266,10 +279,27 @@ async function clarityChecks(page,touch) {
   await fhd();
   await step(null,2,40);
   await hd();
+  await page.evaluate(()=>window.audioOnly=true);
+  await step(.02,8);
+  await hd();
+  await page.evaluate(()=>window.audioOnly=false);
+  await step(.11,1); // Rebuild the screen baseline after the RTP rows return.
   await step(.11,5);
   await hd();
   await step(.11,1);
   await fhd();
+  // Neither 50 audio packets/s at 20 ms RTT nor sending screen packets
+  // without a matching fresh receiver report justifies a promotion.
+  await page.evaluate(()=>window.audioOnly=true);
+  await step(.02,8);
+  await fhd();
+  await page.evaluate(()=>{window.audioOnly=false;window.noFeedback=true;});
+  await step(.02,8);
+  await fhd();
+  await page.evaluate(()=>{window.noFeedback=false;window.staleFeedback=true;});
+  await step(.02,8);
+  await fhd();
+  await page.evaluate(()=>window.staleFeedback=false);
   await page.evaluate(()=>window.idle=true);
   await step(.05,8);
   await fhd();
@@ -278,6 +308,21 @@ async function clarityChecks(page,touch) {
   await fhd();
   await step(.05,1);
   await ultra();
+  // Same track and tier, but the captured window expands and shrinks.
+  const resize=async(width,height,scale)=>{
+    const previous=await page.evaluate(([width,height])=>{
+      presentation.getSettings=()=>({width,height});
+      return encodings.length;
+    },[width,height]);
+    await step(.02,1);
+    await page.waitForFunction(n=>encodings.length>n,previous);
+    assert.equal(await page.evaluate(()=>encodings.at(-1).scaleResolutionDownBy),scale);
+    await step(.02,2);
+    assert.equal(await page.evaluate(()=>encodings.length),previous+1);
+  };
+  await resize(1280,720,1);
+  await resize(5120,1440,2);
+  if (!touch) await resize(2560,1440,1);
   await step(.2,2);
   await hd();
   await page.selectOption('#shareQuality','ultra');

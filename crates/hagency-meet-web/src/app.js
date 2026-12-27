@@ -563,7 +563,7 @@ function setTrack(k,track) {
     $('sharing').hidden=!track;
     ++screenGen;
     resetAdaptation();
-    appliedTier=null;
+    appliedScreen=observedCapture=null;
     desiredTier=shareQuality.value==='auto'?'ultra':shareQuality.value;
     retryCount=retryIn=0;
     $('shareTier').textContent=track?t('Applying…|设置中…'):'';
@@ -674,7 +674,15 @@ const screenTiers={
   fhd:{label:'1080p60',bitrate:6_000_000,fps:60,width:1920,height:1080},
   hd:{label:'720p30',bitrate:2_200_000,fps:30,width:1280,height:720}
 };
-let desiredTier='ultra', appliedTier=null, screenGen=0, retuneScreen;
+let desiredTier='ultra', appliedScreen, observedCapture, screenGen=0, retuneScreen;
+function screenCapture() {
+  const track=local.screen;
+  const {width=0,height=0}=track.getSettings();
+  return {track,width,height};
+}
+function sameCapture(a,b) {
+  return a?.track===b.track && a.width===b.width && a.height===b.height;
+}
 let retryCount=0, retryIn=0;
 let poor=0, strained=0, good=0, excellent=0;
 function resetAdaptation() {
@@ -682,8 +690,8 @@ function resetAdaptation() {
 }
 function showTier() {
   const badge=$('shareTier');
-  if (appliedTier) {
-    badge.textContent=screenTiers[appliedTier].label;
+  if (appliedScreen && sameCapture(appliedScreen,observedCapture)) {
+    badge.textContent=screenTiers[appliedScreen.tier].label;
   } else {
     // The capture dimensions describe the input, never a confirmed encode.
     const {width,height}=local.screen?.getSettings?.()||{};
@@ -698,15 +706,16 @@ function setTier(tier) {
 shareQuality.onchange=()=>{
   resetAdaptation();
   // Re-enter automatic mode at the last confirmed rate.
-  setTier(shareQuality.value==='auto'?appliedTier||desiredTier:shareQuality.value);
+  setTier(shareQuality.value==='auto'?appliedScreen?.tier||desiredTier:shareQuality.value);
 };
-function adaptScreen(rtt,loss,sent) {
+function adaptScreen(rtt,loss,screenLoss) {
   if (!local.screen || shareQuality.value!=='auto') return;
-  // Either signal can justify a downgrade. RTT alone cannot demonstrate
-  // loss-free delivery while traffic is idle or the baseline is missing.
+  // Room congestion can force a downgrade. Promotion requires a fresh
+  // receiver report for the presentation itself, even if audio is flowing.
+  const measured=Number.isFinite(screenLoss) && Number.isFinite(rtt);
+  if (Number.isFinite(screenLoss)) loss=max(loss,screenLoss);
   poor=rtt>180 || loss>3 ? poor+1:0;
   strained=rtt>90 || loss>1.2 ? strained+1:0;
-  const measured=sent>0 && Number.isFinite(rtt);
   good=measured && rtt<=140 && loss<2 ? good+1:0;
   excellent=measured && rtt<=75 && loss<.8 ? excellent+1:0;
   let next=desiredTier;
@@ -1201,7 +1210,6 @@ function startRTC(iceServers) {
   let rtc;
   try { rtc = pc = new RTCPeerConnection({iceServers}); }
   catch { connecting.hidden=true; return toast(unavailableRTC); }
-  monitor(rtc);
   const pending = [];
   const display = new MediaStream();
   let chain = Promise.resolve();
@@ -1256,22 +1264,29 @@ function startRTC(iceServers) {
   async function tune(k) {
     const share=k==='screen', gen=screenGen, target=desiredTier;
     const sender=slots[k].sender;
-    if (share && (!local.screen || sender.track!==local.screen || appliedTier===target)) return;
+    if (share && (!local.screen || sender.track!==local.screen)) return;
     const current=()=>rtc===pc && gen===screenGen && local.screen?.readyState==='live';
     try {
+      const capture=share && screenCapture();
+      if (share) {
+        observedCapture=capture;
+        if (appliedScreen?.tier===target && sameCapture(appliedScreen,capture)) {
+          showTier();
+          return;
+        }
+      }
       const params=sender.getParameters();
       if (!params.encodings?.length) throw new Error('Encoder not negotiated');
       const tier=screenTiers[target];
-      const {width=0,height=0}=share?local.screen.getSettings():{};
       for (const enc of params.encodings) {
         enc.maxFramerate=share?tier.fps:30;
         enc.maxBitrate=share?tier.bitrate:2_000_000;
-        if (share) enc.scaleResolutionDownBy=max(1,width/tier.width,height/tier.height);
+        if (share) enc.scaleResolutionDownBy=max(1,capture.width/tier.width,capture.height/tier.height);
       }
       if (share) params.degradationPreference='balanced';
       await sender.setParameters(params);
       if (share && current()) {
-        appliedTier=target;
+        appliedScreen={...capture,tier:target};
         retryIn=retryCount=0;
         showTier();
       }
@@ -1353,6 +1368,7 @@ function startRTC(iceServers) {
       if (k!=='audio') preferH264(slots[k]);
     }
   } catch { toast(unavailableRTC); }
+  monitor(rtc,slots.screen);
 }
 // Sort primaries stably, then attach any RTX payloads to their apt.
 // Browser capabilities may expose a single generic RTX without payload IDs.
@@ -1445,15 +1461,44 @@ function quality([rtt,jitter,up,down,tx,rx]=[],video='',protocol='') {
     '\n'+t('Loss|丢包')+pair(up,down,'%')+'\n'+t('Bitrate|码率')+pair(tx,rx,' Mbps')+
     '\n'+video+' · '+protocol);
 }
-function monitor(rtc) {
+// A remote-inbound timestamp tracks the last RTCP report, which may be
+// reused across polls. Do not infer zero loss from a missing or stale report.
+function presentationLoss(stats,last,slot) {
+  const track=slot?.sender.track;
+  if (!last || !track || track!==local.screen) return;
+  for (const out of stats.values()) {
+    if (out.type!=='outbound-rtp' || out.kind==='audio') continue;
+    const source=out.trackIdentifier ?? stats.get(out.mediaSourceId)?.trackIdentifier;
+    if (source!=null ? source!==track.id : slot.mid==null || slot.mid!==out.mid) continue;
+    const prior=last.get(out.id);
+    if (!(out.timestamp>prior?.timestamp) || prior.ssrc!==out.ssrc) continue;
+    const packets=out.packetsSent-prior.packetsSent;
+    if (!(packets>0 || out.bytesSent>prior.bytesSent)) continue;
+    const remote=stats.get(out.remoteId) || [...stats.values()].find(r=>
+      r.type==='remote-inbound-rtp' && (r.localId===out.id || out.ssrc!=null && r.ssrc===out.ssrc));
+    if (remote?.type!=='remote-inbound-rtp') continue;
+    const old=last.get(remote.id);
+    if (!old || old.ssrc!==remote.ssrc || !(remote.timestamp>old.timestamp)) continue;
+    if (remote.reportsReceived!=null && !(remote.reportsReceived>old.reportsReceived)) continue;
+    if (Number.isFinite(remote.fractionLost)) return 100*remote.fractionLost;
+    if (packets>0) return 100*max(0,remote.packetsLost-old.packetsLost)/packets;
+  }
+}
+function monitor(rtc,screenSlot) {
   let last,avg,busy,lastGen;
   const timer=sampler=setInterval(async()=>{
     if (rtc.connectionState==='closed') return clearInterval(timer);
     if (busy || rtc!==pc) return;
     busy=true;
     const gen=screenGen;
-    if (retryIn>0 && --retryIn===0) retuneScreen?.();
     try {
+      const capture=local.screen && screenCapture();
+      if (capture && observedCapture && !sameCapture(observedCapture,capture)) {
+        // A resized window is a new encoder target even on the same track.
+        observedCapture=capture;
+        retryIn=retryCount=0;
+        retuneScreen?.();
+      } else if (retryIn>0 && --retryIn===0) retuneScreen?.();
       const stats=await rtc.getStats();
       if (pc!==rtc || gen!==screenGen) return;
       if (lastGen!==gen) {
@@ -1488,12 +1533,13 @@ function monitor(rtc) {
         }
       }
       const baseline=!last;
+      const screenLoss=presentationLoss(stats,last,screenSlot);
       last=stats;
       pair ||= fallback;
       const candidate=stats.get(pair?.localCandidateId);
       const rtt=pair?.currentRoundTripTime;
       const up=min(100,100*remoteLost/(sent||1)), down=100*lost/(received+lost||1);
-      adaptScreen(rtt==null?NaN:rtt*1000,baseline?NaN:max(up,down),sent);
+      adaptScreen(rtt==null?NaN:rtt*1000,baseline?NaN:max(up,down),screenLoss);
       if (rtt==null) return quality();
       avg=[rtt*1000,jitter*1000,up,down,tx,rx]
         .map((v,i)=>avg?.[i]!=null?avg[i]*.7+v*.3:v);
