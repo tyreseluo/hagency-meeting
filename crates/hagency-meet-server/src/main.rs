@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+use axum::serve::ListenerExt;
 use clap::Parser;
 use hagency_meet_server::{router, Config};
 use std::net::SocketAddr;
@@ -11,7 +13,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("Hagency Meet listening on {}", listener.local_addr()?);
     axum::serve(
-        listener,
+        listener.tap_io(|s| {
+            let _ = s.set_nodelay(true);
+        }),
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .await?;

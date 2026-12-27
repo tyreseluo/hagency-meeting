@@ -51,6 +51,17 @@ impl Room {
     }
 
     fn share_result(&mut self, request_id: String, id: String, reason: Option<&str>) {
+        if self.remote_peers.contains_key(&id) {
+            self.route_share(
+                &id,
+                Event::ScreenShareRequestResult {
+                    request_id,
+                    approved: reason.is_none(),
+                    reason: reason.map(str::to_owned),
+                },
+            );
+            return;
+        }
         if reason.is_none() {
             self.takeover_grant = Some((id.clone(), Instant::now()));
         }
@@ -70,6 +81,21 @@ impl Room {
         let request_id = random_id();
         if p.role == Role::Guest && !self.record.info.guest_screen_share_allowed {
             return self.share_result(request_id, id, Some(DISABLED));
+        }
+        if let Some(target) = self
+            .remote_peers
+            .values()
+            .find(|p| p.summary.screen_sharing)
+        {
+            self.route_share(
+                &target.summary.peer_id,
+                Event::ScreenShareRequested {
+                    request_id,
+                    requester_peer_id: id,
+                    requester_name: p.display_name.clone(),
+                },
+            );
+            return;
         }
         let Some(target) = self.sharer().filter(|s| s.summary.peer_id != id) else {
             let reason = self.reserved_for_other(&id).then_some(OCCUPIED);
@@ -92,6 +118,94 @@ impl Room {
             requester_name: pending.requester_name.clone(),
         });
         self.pending_takeover = Some(pending);
+    }
+
+    pub fn receive_share(&mut self, node: &str, target: String, event: Event) {
+        self.expire_sharing();
+        let Some(local) = self.active_peer(&target) else {
+            return;
+        };
+        match event {
+            Event::ScreenShareRequested {
+                request_id,
+                requester_peer_id,
+                requester_name,
+            } if self
+                .remote_peers
+                .get(&requester_peer_id)
+                .is_some_and(|p| p.origin_node == node) =>
+            {
+                if !local.summary.screen_sharing || self.pending_takeover.is_some() {
+                    return self.share_result(request_id, requester_peer_id, Some(OCCUPIED));
+                }
+                local.send(Event::ScreenShareRequested {
+                    request_id: request_id.clone(),
+                    requester_peer_id: requester_peer_id.clone(),
+                    requester_name: requester_name.clone(),
+                });
+                self.pending_takeover = Some(PendingTakeover {
+                    request_id,
+                    requester_peer_id,
+                    requester_name,
+                    target_peer_id: target,
+                    created: Instant::now(),
+                });
+            }
+            Event::ScreenShareRequestResult {
+                request_id,
+                approved,
+                reason,
+            } => {
+                self.share_result(
+                    request_id,
+                    target,
+                    if approved {
+                        None
+                    } else {
+                        Some(reason.as_deref().unwrap_or("declined"))
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+
+    pub fn preempt_local(&mut self) {
+        self.takeover_grant = None;
+        if let Some(p) = self
+            .sessions
+            .values_mut()
+            .find(|p| p.tx.is_some() && p.summary.screen_sharing)
+        {
+            p.summary.screen_sharing = false;
+            let update = p.update();
+            let id = p.summary.peer_id.clone();
+            self.broadcast(update);
+            self.share_stopped(&id);
+        }
+    }
+
+    fn preempt_remote(&mut self) {
+        for p in self
+            .remote_peers
+            .values_mut()
+            .filter(|p| p.summary.screen_sharing)
+        {
+            let s = &mut p.summary;
+            s.screen_sharing = false;
+            let event = Event::PeerMediaUpdated {
+                peer_id: s.peer_id.clone(),
+                audio_muted: s.audio_muted,
+                video_muted: s.video_muted,
+                unmute_blocked: s.unmute_blocked,
+                screen_sharing: false,
+                hand_raised: s.hand_raised,
+                speaking_level: s.speaking_level,
+            };
+            for local in self.sessions.values() {
+                local.send(event.clone());
+            }
+        }
     }
 
     pub fn respond_share(
@@ -158,6 +272,9 @@ impl Room {
         peer.summary.video_muted = video_muted;
         peer.summary.screen_sharing = screen_sharing;
         let event = peer.update();
+        if screen_sharing {
+            self.preempt_remote();
+        }
         self.broadcast(event);
         if let Some(id) = stopped {
             self.share_stopped(&id);

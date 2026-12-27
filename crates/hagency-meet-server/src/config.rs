@@ -1,7 +1,13 @@
 use crate::auth::sign;
+use crate::cascade::MediaCascadeBridge;
 use clap::Parser;
+use hagency_meet_proto::{RegionDirectoryResponse, RegionEdgeInfo};
 use hagency_meet_sfu::SfuConfig;
 use reqwest::Url;
+use std::{
+    io::{self, Error},
+    sync::Arc,
+};
 use std::{
     net::{IpAddr, SocketAddr},
     path::PathBuf,
@@ -13,6 +19,16 @@ pub struct Config {
     #[cfg(feature = "sfu")]
     #[arg(skip)]
     pub(crate) engine: Option<hagency_meet_sfu::SfuEngine>,
+    #[arg(skip)]
+    pub(crate) cascade_bridge: Option<Arc<dyn MediaCascadeBridge>>,
+    #[arg(long, env = "MEET_NODE_ID", default_value = "default")]
+    pub meet_node_id: String,
+    #[arg(long, env = "MEET_NODE_LABEL", default_value = "Default")]
+    pub meet_node_label: String,
+    #[arg(long, env = "MEET_REGION_EDGES")]
+    pub meet_region_edges: Option<String>,
+    #[arg(long, env = "MEET_PEER_CASCADE_URLS")]
+    pub meet_peer_cascade_urls: Option<String>,
     #[arg(long, env, default_value = "0.0.0.0:8090")]
     pub listen_addr: SocketAddr,
     #[arg(long, env, default_value = "https://meet.hagency.org")]
@@ -60,7 +76,8 @@ pub struct Config {
 
 impl Config {
     pub(crate) fn init(&mut self) -> std::io::Result<()> {
-        use std::io::Error;
+        self.regions()?;
+        self.cascade_urls()?;
         if self.require_sfu && !cfg!(feature = "sfu") {
             return Err(Error::other(
                 "REQUIRE_SFU needs a build with --features sfu",
@@ -106,6 +123,12 @@ impl Config {
     pub(crate) fn secret(&self) -> &str {
         self.meet_hmac_secret.as_deref().unwrap_or_default()
     }
+    pub(crate) fn join_url(&self, code: &str) -> String {
+        format!(
+            "{}/j/{code}",
+            self.meet_public_base_url.as_str().trim_end_matches('/')
+        )
+    }
     pub(crate) fn ws_url(&self) -> String {
         if let Some(url) = &self.meet_ws_public_url {
             return url.to_string();
@@ -121,5 +144,90 @@ impl Config {
             advertised_ips: self.ice_candidate_ips.clone(),
             turn_secret: sign(self.secret(), b"turn"),
         }
+    }
+}
+
+pub(crate) fn node_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+fn endpoint(url: &Url, schemes: &[&str]) -> io::Result<()> {
+    if !schemes.contains(&url.scheme())
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(Error::other("invalid regional endpoint"));
+    }
+    Ok(())
+}
+impl Config {
+    pub fn set_cascade_bridge(&mut self, bridge: Arc<dyn MediaCascadeBridge>) {
+        self.cascade_bridge = Some(bridge);
+    }
+    pub(crate) fn regions(&self) -> io::Result<RegionDirectoryResponse> {
+        if !node_id(&self.meet_node_id) || self.meet_node_label.trim().is_empty() {
+            return Err(Error::other("invalid node id or label"));
+        }
+        endpoint(&self.meet_public_base_url, &["http", "https"])?;
+        let canonical_base_url = self
+            .meet_public_base_url
+            .as_str()
+            .trim_end_matches('/')
+            .to_owned();
+        let mut edges = Vec::<RegionEdgeInfo>::new();
+        if let Some(entries) = self
+            .meet_region_edges
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            for item in entries.split(',') {
+                let fields: Vec<_> = item.split('|').map(str::trim).collect();
+                let [id, label, raw] = fields.as_slice() else {
+                    return Err(Error::other("expected id|label|api_base_url"));
+                };
+                if !node_id(id) || label.is_empty() || edges.iter().any(|e| e.id == *id) {
+                    return Err(Error::other("invalid or duplicate region"));
+                }
+                let url = Url::parse(raw).map_err(Error::other)?;
+                endpoint(&url, &["http", "https"])?;
+                edges.push(RegionEdgeInfo {
+                    id: id.to_string(),
+                    label: label.to_string(),
+                    api_base_url: url.as_str().trim_end_matches('/').into(),
+                });
+            }
+        } else {
+            edges.push(RegionEdgeInfo {
+                id: self.meet_node_id.clone(),
+                label: self.meet_node_label.clone(),
+                api_base_url: canonical_base_url.clone(),
+            });
+        }
+        Ok(RegionDirectoryResponse {
+            canonical_base_url,
+            current_node_id: self.meet_node_id.clone(),
+            current_node_label: self.meet_node_label.clone(),
+            edges,
+        })
+    }
+    pub(crate) fn cascade_urls(&self) -> io::Result<Vec<Url>> {
+        self.meet_peer_cascade_urls
+            .as_deref()
+            .unwrap_or("")
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|raw| {
+                let url = Url::parse(raw).map_err(Error::other)?;
+                endpoint(&url, &["ws", "wss"])?;
+                Ok(url)
+            })
+            .collect()
     }
 }

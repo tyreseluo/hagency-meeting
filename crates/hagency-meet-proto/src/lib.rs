@@ -3,6 +3,8 @@
 //! Contract shared across server, Web guest frontend, 6-platform RTC engine,
 //! Makepad UI widgets, and `hagency-desktop` Matrix integration.
 
+#![forbid(unsafe_code)]
+
 mod auth;
 mod invite;
 mod links;
@@ -16,6 +18,21 @@ pub use matrix::*;
 use rand::{rngs::OsRng, Rng};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegionEdgeInfo {
+    pub id: String,
+    pub label: String,
+    pub api_base_url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegionDirectoryResponse {
+    pub canonical_base_url: String,
+    pub current_node_id: String,
+    pub current_node_label: String,
+    pub edges: Vec<RegionEdgeInfo>,
+}
 
 /// Default Matrix `.well-known` namespace key for Hagency Meet discovery.
 pub const WELL_KNOWN_MEET_KEY: &str = "org.hagency.meet";

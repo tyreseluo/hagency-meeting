@@ -19,13 +19,16 @@
 //! Configure the signaling service to refresh credentials before their expiry.
 #![forbid(unsafe_code)]
 
+mod cascade;
 mod media;
 mod mux;
 mod sdp;
 mod turn;
 
+pub use cascade::{CascadeControlEvent, CascadeReceivers, CascadeRtpPacket};
 pub use fluxrtc_core;
 pub use fluxrtc_proto;
+pub use fluxrtc_proto::{CodecKind, KeyframeDemand, RtpHeaderMeta};
 pub use fluxrtc_transport;
 
 pub use fluxrtc_transport::str0m::format::Codec;
@@ -90,6 +93,8 @@ pub struct LayerDemand {
 pub struct SfuEngine {
     config: Arc<SfuConfig>,
     commands: mpsc::Sender<Request>,
+    path: mux::MediaPath,
+    cascade_rx: Arc<std::sync::Mutex<Option<CascadeReceivers>>>,
     audio: broadcast::Sender<AudioTapEvent>,
     demand: broadcast::Sender<LayerDemand>,
 }
@@ -102,6 +107,8 @@ pub struct SfuRoom {
 }
 
 enum Command {
+    Cascade(String, cascade::Operation),
+    ClearAll,
     Join(String, mpsc::Sender<ServerSignalMsg>),
     Signal(ClientSignalMsg),
     Leave,
