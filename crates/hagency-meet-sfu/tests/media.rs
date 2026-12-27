@@ -60,7 +60,7 @@ struct Endpoint {
     audio: Mid,
     video: Mid,
     screen: Option<Mid>,
-    received_mids: Vec<Mid>,
+    received_headers: Vec<(Mid, bool)>,
     initial_offer: String,
     received: Vec<(Codec, u32, Vec<u8>)>,
     sequences: Vec<u16>,
@@ -72,6 +72,7 @@ struct Endpoint {
     last_offer: String,
     deadline: Instant,
     drop_h264: Option<u16>,
+    held_video: Option<Vec<(SocketAddr, Vec<u8>)>>,
     preferred_audio: Option<String>,
 }
 impl Endpoint {
@@ -90,7 +91,7 @@ impl Endpoint {
     ) -> Self {
         let peer = Self::with_rtc(engine, id, publish, client_with_audio(opus, red), false).await;
         assert!(peer.initial_offer.contains("profile-level-id=42e01f"));
-        assert!(peer.answer_sdp.contains("profile-level-id=42e02a"));
+        assert!(peer.answer_sdp.contains("profile-level-id=42e033"));
         peer
     }
     async fn with_rtc(
@@ -160,7 +161,7 @@ impl Endpoint {
             video,
             screen,
             initial_offer,
-            received_mids: vec![],
+            received_headers: vec![],
             received: vec![],
             sequences: vec![],
             reject_next_camera: false,
@@ -171,6 +172,7 @@ impl Endpoint {
             last_offer: String::new(),
             deadline: Instant::now(),
             drop_h264: None,
+            held_video: None,
             preferred_audio: None,
         }
     }
@@ -182,6 +184,15 @@ impl Endpoint {
                     break;
                 }
                 Output::Transmit(tx) => {
+                    if let Some(held) = &mut self.held_video {
+                        if tx.contents.len() >= 12
+                            && tx.contents[0] >> 6 == 2
+                            && tx.contents[1] & 127 == 108
+                        {
+                            held.push((tx.destination, tx.contents.to_vec()));
+                            continue;
+                        }
+                    }
                     self.socket
                         .send_to(&tx.contents, tx.destination)
                         .await
@@ -209,7 +220,7 @@ impl Endpoint {
                         .stream_rx(&p.header.ssrc)
                         .unwrap()
                         .mid();
-                    self.received_mids.push(mid);
+                    self.received_headers.push((mid, p.header.marker));
                     self.sequences.push(p.header.sequence_number);
                     self.received
                         .push((codec, p.header.timestamp, p.payload.to_vec()));
@@ -270,6 +281,18 @@ impl Endpoint {
     }
 
     fn send(&mut self, mid: Mid, codec: Codec, seq: u64, ts: u32, payload: &[u8]) {
+        self.send_packet(mid, codec, seq, ts, payload, true);
+    }
+
+    fn send_packet(
+        &mut self,
+        mid: Mid,
+        codec: Codec,
+        seq: u64,
+        ts: u32,
+        payload: &[u8],
+        marker: bool,
+    ) {
         // Two H.264 profiles can share a codec enum, but only the agreed
         // payload type may be used for this media section.
         let negotiated = self.rtc.media(mid).unwrap().remote_pts();
@@ -285,7 +308,7 @@ impl Endpoint {
             .unwrap()
             .write_rtp(
                 RtpWrite::new(pt, seq.into(), ts, Instant::now(), payload.to_vec())
-                    .marker(true)
+                    .marker(marker)
                     .nackable(mid != self.audio),
             );
     }
@@ -307,11 +330,11 @@ async fn drive(a: &mut Endpoint, b: &mut Endpoint, until: impl Fn(&Endpoint, &En
     .await;
     assert!(
         result.is_ok(),
-        "connected {:?}, offers {:?}, PLIs {}, packets {:?}",
+        "connected {:?}, offers {:?}, PLIs {}, received packet counts {:?}",
         (a.rtc.is_connected(), b.rtc.is_connected()),
         (a.offers, b.offers),
         a.plis,
-        b.received
+        (a.received.len(), b.received.len())
     );
 }
 
@@ -487,18 +510,8 @@ async fn all_configured_hosts_are_advertised_for_udp_and_ice_tcp() {
     }
 }
 
-#[tokio::test]
-async fn added_screen_track_switches_simulcast_rids() {
+async fn add_simulcast_screen(a: &mut Endpoint, b: &mut Endpoint) -> (Mid, str0m::media::Pt) {
     use str0m::media::{Simulcast, SimulcastLayer};
-    let engine = bind().await;
-    let mut demand = engine.subscribe_layer_demand();
-    let mut a = Endpoint::new(&engine, "alice", true).await;
-    let mut b = Endpoint::new(&engine, "bob", false).await;
-    drive(&mut a, &mut b, |a, b| a.rtc.is_connected() && b.offers == 2).await;
-    a.send(a.video, Codec::H264, 1, 3000, &[0x65, 1]);
-    drive(&mut a, &mut b, |a, b| a.plis > 0 && !b.received.is_empty()).await;
-    let camera_plis = a.plis;
-    b.received.clear();
     let mut layers = Simulcast::new();
     for id in ["f", "h", "q"] {
         layers.add_send_layer(SimulcastLayer::new(id));
@@ -528,7 +541,7 @@ async fn added_screen_track_switches_simulcast_rids() {
         .sdp_api()
         .accept_answer(pending, SdpAnswer::from_sdp_string(&sdp).unwrap())
         .unwrap();
-    drive(&mut a, &mut b, |_, b| b.offers == 3).await;
+    drive(a, b, |_, b| b.offers == 3).await;
 
     let pt = a
         .rtc
@@ -536,6 +549,21 @@ async fn added_screen_track_switches_simulcast_rids() {
         .find(|p| p.spec().codec == Codec::H264)
         .unwrap()
         .pt();
+    (screen, pt)
+}
+
+#[tokio::test]
+async fn added_screen_track_switches_simulcast_rids() {
+    let engine = bind().await;
+    let mut demand = engine.subscribe_layer_demand();
+    let mut a = Endpoint::new(&engine, "alice", true).await;
+    let mut b = Endpoint::new(&engine, "bob", false).await;
+    drive(&mut a, &mut b, |a, b| a.rtc.is_connected() && b.offers == 2).await;
+    a.send(a.video, Codec::H264, 1, 3000, &[0x65, 1]);
+    drive(&mut a, &mut b, |a, b| a.plis > 0 && !b.received.is_empty()).await;
+    let camera_plis = a.plis;
+    b.received.clear();
+    let (screen, pt) = add_simulcast_screen(&mut a, &mut b).await;
     for (i, (layer, expected)) in [
         (Layer::High, b'f'),
         (Layer::Low, b'q'),
@@ -555,13 +583,13 @@ async fn added_screen_track_switches_simulcast_rids() {
             }
         }
         assert!(found, "no demand for {layer:?}");
-        for rid in ["q", "h", "f"] {
+        for rid in ["f", "h", "q"] {
             let packet = RtpWrite::new(
                 pt,
                 (1 + i as u64).into(),
                 (i as u32 + 1) * 3000,
                 Instant::now(),
-                vec![0x65, rid.as_bytes()[0]],
+                vec![0x67, 0x42, 0xe0, 0x1f, rid.as_bytes()[0]],
             )
             .marker(true)
             .nackable(true);
@@ -581,7 +609,7 @@ async fn added_screen_track_switches_simulcast_rids() {
         drive(&mut a, &mut b, |_, b| b.received.len() >= 2 * (i + 1)).await;
         let video: Vec<_> = b.received.iter().filter(|p| p.0 == Codec::H264).collect();
         assert_eq!(video.len(), i + 1);
-        assert_eq!(video[i].2, [0x65, expected]);
+        assert_eq!(video[i].2, [0x67, 0x42, 0xe0, 0x1f, expected]);
     }
     assert_eq!(
         a.plis, camera_plis,
@@ -937,7 +965,7 @@ fn interop_client(browser_profiles: Option<&[u32]>) -> Rtc {
     if let Some(profiles) = browser_profiles {
         builder = builder.enable_vp8(true);
         for &profile in profiles {
-            let pt: u8 = if profile == 0x42e01f { 102 } else { 104 };
+            let pt: u8 = if profile == 0x42001f { 104 } else { 102 };
             builder
                 .codec_config()
                 .add_h264(pt.into(), Some((pt + 1).into()), true, profile);
@@ -946,7 +974,7 @@ fn interop_client(browser_profiles: Option<&[u32]>) -> Rtc {
         // Match the native client's sole video codec and payload assignments.
         builder
             .codec_config()
-            .add_h264(108.into(), Some(109.into()), true, 0x42e01f);
+            .add_h264(108.into(), Some(109.into()), true, 0x42e033);
     }
     builder.build(Instant::now())
 }
@@ -966,9 +994,35 @@ fn first_video_codec(section: &str) -> &str {
         .unwrap()
 }
 
+// Synthetic IDR fragments with distinct contents for each stream and sequence.
+// Keep one RTP timestamp for the whole NAL and mark only its final fragment.
+fn idr_burst(tag: u8, count: usize) -> Vec<Vec<u8>> {
+    (0..count)
+        .map(|i| {
+            let mut payload = vec![tag; 1200];
+            payload[0] = 0x7c; // FU-A, NRI = 3
+            payload[1] = 5 | if i == 0 {
+                0x80
+            } else if i + 1 == count {
+                0x40
+            } else {
+                0
+            };
+            payload[2] = i as u8;
+            payload
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn vp8_first_browser_sends_camera_and_slides_to_h264_only_native() {
-    for profiles in [&[0x42e01f][..], &[0x42001f, 0x42e01f]] {
+    for profiles in [
+        &[0x42e01f][..],
+        &[0x42001f, 0x42e01f],
+        &[0x42e02a],
+        &[0x42001f, 0x42e02a],
+    ] {
+        let constrained = format!("profile-level-id={:06x}", profiles.last().unwrap());
         let engine = bind().await;
         let mut browser = Endpoint::with_rtc(
             &engine,
@@ -995,7 +1049,7 @@ async fn vp8_first_browser_sends_camera_and_slides_to_h264_only_native() {
                 .collect();
             assert!(offer
                 .lines()
-                .any(|l| l.starts_with("a=fmtp:102 ") && l.contains("profile-level-id=42e01f")));
+                .any(|l| l.starts_with("a=fmtp:102 ") && l.contains(&constrained)));
             if profiles.len() == 2 {
                 assert!(
                     offer
@@ -1005,8 +1059,8 @@ async fn vp8_first_browser_sends_camera_and_slides_to_h264_only_native() {
                 );
                 assert_eq!(&pts[2..], ["104", "105", "102", "103"]);
             }
-            // Level asymmetry preserves the browser's CB PT 102 (Level 3.1)
-            // while the SFU advertises its own receive capability (Level 4.2).
+            // Level asymmetry preserves the browser's CB PT 102 (3.1 or 4.2)
+            // while the SFU advertises its own receive capability (Level 5.1).
             assert_eq!(
                 answer.split_ascii_whitespace().nth(3),
                 Some("102"),
@@ -1015,7 +1069,7 @@ async fn vp8_first_browser_sends_camera_and_slides_to_h264_only_native() {
             assert!(first_video_codec(answer).eq_ignore_ascii_case("H264/90000"));
             assert!(
                 answer.lines().any(|l| l.starts_with("a=fmtp:102 ")
-                    && l.contains("profile-level-id=42e02a")
+                    && l.contains("profile-level-id=42e033")
                     && l.contains("level-asymmetry-allowed=1")),
                 "{answer}"
             );
@@ -1034,9 +1088,9 @@ async fn vp8_first_browser_sends_camera_and_slides_to_h264_only_native() {
         let offer = &native.last_offer;
         assert_eq!(offer.matches("a=content:slides").count(), 1);
         let mut expected = Vec::new();
-        for (stream, mid, value) in [
-            ("browser", browser.video, 1),
-            ("browser-screen", browser.screen.unwrap(), 2),
+        for (stream, mid, fragments) in [
+            ("browser", browser.video, idr_burst(1, 16)),
+            ("browser-screen", browser.screen.unwrap(), idr_burst(2, 96)),
         ] {
             let section = offer
                 .split("\nm=")
@@ -1046,16 +1100,447 @@ async fn vp8_first_browser_sends_camera_and_slides_to_h264_only_native() {
                 first_video_codec(section).eq_ignore_ascii_case("H264/90000"),
                 "{section}"
             );
-            assert_eq!(section.contains("a=content:slides"), value == 2);
-            let mut payload = vec![value; 1200];
-            payload[0] = 0x65;
-            browser.send(mid, Codec::H264, 1, 1500, &payload);
-            expected.push((last_mid(section), payload));
+            assert!(section.contains("profile-level-id=42e033"));
+            assert!(section.contains("level-asymmetry-allowed=1"));
+            assert!(!section.contains("profile-level-id=42001f"));
+            assert_eq!(
+                section.contains("a=content:slides"),
+                stream == "browser-screen"
+            );
+            for (i, payload) in fragments.iter().enumerate() {
+                browser.send_packet(
+                    mid,
+                    Codec::H264,
+                    i as u64 + 1,
+                    1500,
+                    payload,
+                    i + 1 == fragments.len(),
+                );
+            }
+            expected.push((last_mid(section), fragments));
         }
-        drive(&mut browser, &mut native, |_, b| b.received.len() >= 2).await;
-        for (mid, payload) in expected {
-            let index = native.received_mids.iter().position(|m| *m == mid).unwrap();
-            assert_eq!(native.received[index], (Codec::H264, 1500, payload));
+        let total: usize = expected.iter().map(|(_, packets)| packets.len()).sum();
+        drive(&mut browser, &mut native, |_, b| b.received.len() >= total).await;
+        for (mid, fragments) in expected {
+            let mut indices: Vec<_> = native
+                .received_headers
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &(m, _))| (m == mid).then_some(i))
+                .collect();
+            indices.sort_unstable_by_key(|&i| native.sequences[i]);
+            assert_eq!(indices.len(), fragments.len());
+            for (n, i) in indices.into_iter().enumerate() {
+                assert_eq!(native.sequences[i] as usize, n + 1);
+                assert_eq!(native.received_headers[i].1, n + 1 == fragments.len());
+                let (codec, timestamp, payload) = &native.received[i];
+                assert_eq!((*codec, *timestamp), (Codec::H264, 1500));
+                assert_eq!(payload, &fragments[n], "MID {mid} fragment {n}");
+            }
         }
     }
+}
+
+fn symmetric_receiver(asymmetry: Option<bool>) -> Rtc {
+    let mut builder = Rtc::builder()
+        .set_crypto_provider(Arc::new(rind_str0m::default_provider()))
+        .set_rtp_mode(true)
+        .clear_codecs()
+        .enable_pcmu(true, false);
+    builder.codec_config().add_config(
+        102.into(),
+        Some(103.into()),
+        Codec::H264,
+        str0m::media::Frequency::NINETY_KHZ,
+        None,
+        str0m::format::FormatParams {
+            profile_level_id: Some(0x42e01f),
+            packetization_mode: Some(1),
+            level_asymmetry_allowed: asymmetry,
+            ..Default::default()
+        },
+    );
+    builder.build(Instant::now())
+}
+
+#[tokio::test]
+async fn symmetric_receiver_blocks_high_sps_and_resumes_without_renegotiation() {
+    for asymmetry in [None, Some(false)] {
+        let engine = bind().await;
+        let mut publisher =
+            Endpoint::with_rtc(&engine, "source", true, interop_client(None), false).await;
+        assert!(publisher.initial_offer.contains("profile-level-id=42e033"));
+        let mut strict = Endpoint::with_rtc(
+            &engine,
+            "strict",
+            false,
+            symmetric_receiver(asymmetry),
+            false,
+        )
+        .await;
+        assert_eq!(
+            strict.initial_offer.contains("level-asymmetry-allowed=0"),
+            asymmetry.is_some()
+        );
+        assert!(!strict.initial_offer.contains("level-asymmetry-allowed=1"));
+        assert!(strict.answer_sdp.contains("profile-level-id=42e01f"));
+        assert!(!strict.answer_sdp.contains("profile-level-id=42e033"));
+        assert!(!strict.answer_sdp.contains("level-asymmetry-allowed=1"));
+        drive(&mut publisher, &mut strict, |_, b| b.offers == 2).await;
+
+        let mut browser = Endpoint::with_rtc(
+            &engine,
+            "browser",
+            false,
+            interop_client(Some(&[0x42001f, 0x42e01f])),
+            false,
+        )
+        .await;
+        assert!(browser.initial_offer.contains("level-asymmetry-allowed=1"));
+        drive(&mut publisher, &mut browser, |_, b| b.offers == 2).await;
+
+        // Put the SPS after an AUD to exercise the full STAP-A walk.
+        let high = [
+            0x78, 0, 2, 9, 0xf0, 0, 4, 0x67, 0x42, 0xe0, 0x33, 0, 2, 0x68, 1,
+        ];
+        let low = [0x67, 0x42, 0xe0, 0x1f];
+        let mut allowed = Vec::new();
+        for (i, sps) in [high.as_slice(), low.as_slice(), &high, &low]
+            .into_iter()
+            .enumerate()
+        {
+            let idr = [0x65, 0x88, 0x84, i as u8];
+            if sps == low {
+                allowed.push(low.to_vec());
+                allowed.push(idr.to_vec());
+            }
+            let seq = 2 * i as u64 + 1;
+            let ts = (i as u32 + 1) * 3000;
+            publisher.send_packet(publisher.video, Codec::H264, seq, ts, sps, false);
+            publisher.send(publisher.video, Codec::H264, seq + 1, ts, &idr);
+            drive(&mut publisher, &mut browser, |_, b| {
+                b.received.iter().any(|(_, t, p)| *t == ts && p == &idr)
+            })
+            .await;
+            assert!(browser.received.contains(&(Codec::H264, ts, sps.to_vec())));
+
+            // Use an independent encrypted audio packet as a progress barrier
+            // even when the strict subscriber has no video grant.
+            publisher.send(
+                publisher.audio,
+                Codec::PCMU,
+                i as u64 + 1,
+                (i as u32 + 1) * 160,
+                &[i as u8; 160],
+            );
+            drive(&mut publisher, &mut strict, |_, b| {
+                b.received
+                    .iter()
+                    .any(|(c, _, p)| *c == Codec::PCMU && p[0] == i as u8)
+                    && b.received.iter().filter(|p| p.0 == Codec::H264).count() >= allowed.len()
+            })
+            .await;
+            // SequenceMapper rebases timestamps across a suspended grant.
+            // Compare every payload including the frame-specific IDR tag.
+            let video: Vec<_> = strict
+                .received
+                .iter()
+                .filter(|p| p.0 == Codec::H264)
+                .map(|p| p.2.clone())
+                .collect();
+            assert_eq!(video, allowed);
+        }
+        assert_eq!(strict.offers, 2);
+    }
+}
+
+// Hold actual SRTP datagrams after serialization so the publisher's pacer,
+// SRTP index and retransmission cache all see normal, increasing sequences.
+async fn capture_video(
+    a: &mut Endpoint,
+    b: &mut Endpoint,
+    seq: u64,
+    payload: &[u8],
+) -> (SocketAddr, Vec<u8>) {
+    a.held_video = Some(Vec::new());
+    a.send(a.video, Codec::H264, seq, seq as u32 * 3000, payload);
+    drive(a, b, |a, _| !a.held_video.as_ref().unwrap().is_empty()).await;
+    let wire = a.held_video.take().unwrap().pop().unwrap();
+    assert_eq!(u16::from_be_bytes([wire.1[2], wire.1[3]]), seq as u16);
+    wire
+}
+
+async fn strict_pair(engine: &SfuEngine) -> (Endpoint, Endpoint) {
+    let mut a = Endpoint::with_rtc(engine, "alice", true, interop_client(None), false).await;
+    let mut b = Endpoint::with_rtc(engine, "bob", false, symmetric_receiver(None), false).await;
+    drive(&mut a, &mut b, |_, b| b.offers == 2).await;
+    a.send(
+        a.video,
+        Codec::H264,
+        10,
+        30000,
+        &[0x67, 0x42, 0xe0, 0x1f, 10],
+    );
+    drive(&mut a, &mut b, |_, b| b.received.len() == 1).await;
+    (a, b)
+}
+
+#[tokio::test]
+async fn strict_reordered_level_switches_never_forward_high_idr() {
+    for order in [[12, 11, 13], [13, 11, 12]] {
+        let engine = bind().await;
+        let (mut a, mut b) = strict_pair(&engine).await;
+        let high = [0x67, 0x42, 0xe0, 0x33, 11];
+        let idr = [0x65, 12];
+        let low = [0x67, 0x42, 0xe0, 0x1f, 13];
+        let packets = [
+            capture_video(&mut a, &mut b, 11, &high).await,
+            capture_video(&mut a, &mut b, 12, &idr).await,
+            capture_video(&mut a, &mut b, 13, &low).await,
+        ];
+        for seq in order {
+            let (dst, packet) = &packets[seq - 11];
+            a.socket.send_to(packet, *dst).await.unwrap();
+            if seq == 13 {
+                // Confirm the compatible anchor was delivered before a late
+                // SPS can revoke any still-queued packets on its grant.
+                drive(&mut a, &mut b, |_, b| b.received.iter().any(|p| p.2 == low)).await;
+            }
+        }
+        a.send(a.video, Codec::H264, 14, 42000, &[0x65, 14]);
+        let mut expected = vec![vec![0x67, 0x42, 0xe0, 0x1f, 10], low.to_vec()];
+        if order[0] == 13 {
+            // Late high SPS 11 arrived after 13. Neither 12 nor 14 has
+            // a level proof now. Only a fresh, in-order SPS can resume.
+            let fresh = vec![0x67, 0x42, 0xe0, 0x1f, 15];
+            a.send(a.video, Codec::H264, 15, 45000, &fresh);
+            a.send(a.video, Codec::H264, 16, 48000, &[0x65, 16]);
+            expected.extend([fresh, vec![0x65, 16]]);
+        } else {
+            expected.push(vec![0x65, 14]);
+        }
+        drive(&mut a, &mut b, |_, b| {
+            b.received.last().map(|p| &p.2) == expected.last()
+        })
+        .await;
+        let video: Vec<_> = b.received.iter().map(|p| p.2.clone()).collect();
+        assert_eq!(video, expected, "{order:?}");
+    }
+}
+
+#[tokio::test]
+async fn retired_ssrc_cannot_reopen_a_strict_grant_with_a_late_low_sps() {
+    let engine = bind().await;
+    let (mut a, mut b) = strict_pair(&engine).await;
+    let (dst, stale) = capture_video(&mut a, &mut b, 11, &[0x67, 0x42, 0xe0, 0x1f, 11]).await;
+    // Rotate twice: str0m itself may suppress a flip to the *last* SSRC.
+    for seq in [20, 30] {
+        let mut api = a.rtc.direct_api();
+        let ssrc = api.new_ssrc();
+        let rtx = api.new_ssrc();
+        api.reset_stream_tx(a.video, None, ssrc, Some(rtx)).unwrap();
+        let (dst, packet) = capture_video(&mut a, &mut b, seq, &[0x67, 0x42, 0xe0, 0x33]).await;
+        assert_eq!(u32::from_be_bytes(packet[8..12].try_into().unwrap()), *ssrc);
+        a.socket.send_to(&packet, dst).await.unwrap();
+    }
+    a.socket.send_to(&stale, dst).await.unwrap();
+    a.send(a.video, Codec::H264, 31, 93000, &[0x65, 31]);
+    let low = [0x67, 0x42, 0xe0, 0x1f, 32];
+    a.send(a.video, Codec::H264, 32, 96000, &low);
+    drive(&mut a, &mut b, |_, b| b.received.iter().any(|p| p.2 == low)).await;
+    assert_eq!(b.received.len(), 2, "{:?}", b.received);
+}
+
+#[tokio::test]
+async fn over_cap_simulcast_probes_lower_layers_before_forwarding() {
+    let engine = bind().await;
+    let mut demand = engine.subscribe_layer_demand();
+    let mut a = Endpoint::new(&engine, "alice", true).await;
+    let mut b = Endpoint::new(&engine, "bob", false).await;
+    drive(&mut a, &mut b, |a, b| a.rtc.is_connected() && b.offers == 2).await;
+    let (screen, pt) = add_simulcast_screen(&mut a, &mut b).await;
+    for (rid, expected) in [("f", Layer::Medium), ("h", Layer::Low)] {
+        a.rtc
+            .direct_api()
+            .stream_tx_by_mid(screen, Some(rid.into()))
+            .unwrap()
+            .write_rtp(
+                RtpWrite::new(
+                    pt,
+                    1.into(),
+                    3000,
+                    Instant::now(),
+                    vec![0x67, 0x42, 0xe0, 0x33, rid.as_bytes()[0]],
+                )
+                .marker(true),
+            );
+        a.drain().await;
+        timeout(Duration::from_secs(2), async {
+            loop {
+                tokio::select! {
+                    d = demand.recv() => {
+                        let d = d.unwrap();
+                        if d.track_kind == Kind::ScreenShare && d.layers == [expected] {
+                            break;
+                        }
+                    }
+                    msg = a.input() => {
+                        assert!(msg.is_none());
+                        a.drain().await;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+    let low = vec![0x67, 0x42, 0xe0, 0x1f, b'q'];
+    a.rtc
+        .direct_api()
+        .stream_tx_by_mid(screen, Some("q".into()))
+        .unwrap()
+        .write_rtp(RtpWrite::new(pt, 1.into(), 3000, Instant::now(), low.clone()).marker(true));
+    drive(&mut a, &mut b, |_, b| b.received.iter().any(|p| p.2 == low)).await;
+    assert_eq!(b.received, [(Codec::H264, 3000, low)]);
+}
+
+#[tokio::test]
+async fn strict_gap_requests_pli_and_waits_for_fresh_sps() {
+    let engine = bind().await;
+    let (mut a, mut b) = strict_pair(&engine).await;
+    drive(&mut a, &mut b, |a, _| a.plis > 0).await;
+    let before = a.plis;
+    a.send(a.video, Codec::H264, 12, 36000, &[0x65, 12]);
+    drive(&mut a, &mut b, |a, _| a.plis > before).await;
+    a.send(a.video, Codec::H264, 13, 39000, &[0x65, 13]);
+    let low = [0x67, 0x42, 0xe0, 0x1f, 14];
+    a.send(a.video, Codec::H264, 14, 42000, &low);
+    drive(&mut a, &mut b, |_, b| b.received.iter().any(|p| p.2 == low)).await;
+    assert_eq!(b.received.len(), 2, "{:?}", b.received);
+}
+
+#[tokio::test]
+async fn asymmetric_single_stream_keeps_reordered_srtp_without_pli() {
+    for late in [&[0x65, 11][..], &[0x67, 0x42, 0xe0, 0x33, 11]] {
+        let engine = bind().await;
+        let mut a = Endpoint::with_rtc(&engine, "native", true, interop_client(None), false).await;
+        let mut b = Endpoint::with_rtc(
+            &engine,
+            "browser",
+            false,
+            interop_client(Some(&[0x42001f, 0x42e01f])),
+            false,
+        )
+        .await;
+        drive(&mut a, &mut b, |_, b| b.offers == 2).await;
+        assert!(a.initial_offer.contains("profile-level-id=42e033"));
+        assert!(b.initial_offer.contains("profile-level-id=42e01f"));
+        assert!(b.initial_offer.contains("level-asymmetry-allowed=1"));
+
+        let start = [0x67, 0x42, 0xe0, 0x1f, 10];
+        a.send(a.video, Codec::H264, 10, 30000, &start);
+        // Consume the legitimate subscription PLI before opening the gap.
+        drive(&mut a, &mut b, |a, b| a.plis > 0 && b.received.len() == 1).await;
+        let initial_plis = a.plis;
+        let (dst, eleven) = capture_video(&mut a, &mut b, 11, late).await;
+        let (_, twelve) = capture_video(&mut a, &mut b, 12, &[0x65, 12]).await;
+        a.socket.send_to(&twelve, dst).await.unwrap();
+        a.socket.send_to(&eleven, dst).await.unwrap();
+        a.send(a.video, Codec::H264, 13, 39000, &[0x41, 13]);
+        drive(&mut a, &mut b, |_, b| b.received.len() >= 4).await;
+        // The original grant maps 10 to 1. A reset would close the hole
+        // and lose the late packet instead of preserving its sequence.
+        assert_eq!(b.sequences, [1, 3, 2, 4]);
+        assert_eq!(
+            b.received,
+            [
+                (Codec::H264, 30000, start.to_vec()),
+                (Codec::H264, 36000, vec![0x65, 12]),
+                (Codec::H264, 33000, late.to_vec()),
+                (Codec::H264, 39000, vec![0x41, 13]),
+            ]
+        );
+        assert!(timeout(
+            Duration::from_millis(100),
+            drive(&mut a, &mut b, |a, _| a.plis > initial_plis)
+        )
+        .await
+        .is_err());
+        assert_eq!(a.plis, initial_plis);
+    }
+}
+
+#[tokio::test]
+async fn asymmetric_uplink_rtx_repairs_a_real_srtp_hole() {
+    let engine = bind().await;
+    let mut a = Endpoint::with_rtc(&engine, "native", true, interop_client(None), false).await;
+    let mut b = Endpoint::with_rtc(
+        &engine,
+        "browser",
+        false,
+        interop_client(Some(&[0x42e01f])),
+        false,
+    )
+    .await;
+    drive(&mut a, &mut b, |_, b| b.offers == 2).await;
+    a.send(a.video, Codec::H264, 10, 30000, &[0x67, 0x42, 0xe0, 0x33]);
+    drive(&mut a, &mut b, |a, b| a.plis > 0 && b.received.len() == 1).await;
+    let initial_plis = a.plis;
+
+    // Lose the original on the publisher -> SFU hop. Only the publisher
+    // has a copy of 11, so a subscriber-side NACK alone cannot recover it.
+    drop(capture_video(&mut a, &mut b, 11, &[0x65, 11]).await);
+    for seq in 12..=16 {
+        a.send(
+            a.video,
+            Codec::H264,
+            seq,
+            seq as u32 * 3000,
+            &[0x41, seq as u8],
+        );
+    }
+    drive(&mut a, &mut b, |_, b| b.received.len() >= 7).await;
+    let repaired = b.sequences.iter().position(|n| *n == 2).unwrap();
+    assert_eq!(b.received[repaired], (Codec::H264, 33000, vec![0x65, 11]));
+    assert_eq!(a.plis, initial_plis);
+}
+
+#[tokio::test]
+async fn strict_revocation_does_not_interrupt_a_sibling_browser_grant() {
+    let engine = bind().await;
+    let (mut a, mut strict) = strict_pair(&engine).await;
+    let mut browser = Endpoint::with_rtc(
+        &engine,
+        "browser",
+        false,
+        interop_client(Some(&[0x42e01f])),
+        false,
+    )
+    .await;
+    drive(&mut a, &mut browser, |_, b| b.offers == 2).await;
+
+    let low = [0x67, 0x42, 0xe0, 0x1f, 11];
+    a.send(a.video, Codec::H264, 11, 33000, &low);
+    drive(&mut a, &mut browser, |_, b| b.received.len() == 1).await;
+    drive(&mut a, &mut strict, |_, b| b.received.len() == 2).await;
+    let high = [0x67, 0x42, 0xe0, 0x33, 12];
+    let (dst, twelve) = capture_video(&mut a, &mut browser, 12, &high).await;
+    let (_, thirteen) = capture_video(&mut a, &mut browser, 13, &[0x65, 13]).await;
+    a.socket.send_to(&thirteen, dst).await.unwrap();
+    a.socket.send_to(&twelve, dst).await.unwrap();
+    a.send(a.video, Codec::H264, 14, 42000, &[0x41, 14]);
+    drive(&mut a, &mut browser, |_, b| b.received.len() >= 4).await;
+
+    let fresh = [0x67, 0x42, 0xe0, 0x1f, 15];
+    a.send(a.video, Codec::H264, 15, 45000, &fresh);
+    drive(&mut a, &mut strict, |_, b| {
+        b.received.iter().any(|p| p.2 == fresh)
+    })
+    .await;
+    drive(&mut a, &mut browser, |_, b| b.received.len() >= 5).await;
+    assert_eq!(browser.sequences, [1, 3, 2, 4, 5]);
+    assert_eq!(browser.received[2].2, high);
+    assert_eq!(strict.received.len(), 3, "{:?}", strict.received);
+    assert_eq!(strict.received[1].2, low);
+    assert_eq!(strict.received[2].2, fresh);
 }

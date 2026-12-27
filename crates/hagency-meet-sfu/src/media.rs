@@ -1,5 +1,8 @@
 //! Shard-local Hagency signaling adapter. FluxRTC owns ICE, DTLS, RTP,
 //! sequence translation, retransmission history and generational routing.
+mod h264;
+use h264::Observation;
+
 use crate::{
     invalid,
     sdp::{self, TrackInfo},
@@ -17,7 +20,7 @@ use fluxrtc_transport::{
         media::{Direction, KeyframeRequestKind, MediaKind as Media, Mid, Rid},
         Candidate, Event,
     },
-    Inbound, PeerEvent, Shard,
+    Binding, Inbound, PeerEvent, Shard,
 };
 use hagency_meet_proto::{
     ClientSignalMsg as Client, MediaTrackKind as Kind, ServerSignalMsg as Server,
@@ -37,6 +40,7 @@ struct Publication {
     track: TrackKey,
     reader: EdgeReader,
     codec: CodecKind,
+    levels: h264::Levels,
     demand: Option<Vec<Layer>>,
     requests: HashMap<Option<Rid>, KeyframeDemand>,
     waiting: bool,
@@ -45,6 +49,8 @@ struct Publication {
 struct Output {
     mid: Mid,
     link: Option<DownlinkKey>,
+    binding: Option<Binding>,
+    demand: Option<Layer>,
     rid: Option<Rid>,
     active: bool,
     last_ssrc: Option<u32>,
@@ -89,7 +95,7 @@ struct Member {
     signals: mpsc::Sender<Server>,
     choices: Choices,
     connected: bool,
-    video_target: bool,
+    video_target_bps: u64,
     pending: bool,
     retired: HashSet<Mid>,
     rejected: HashSet<Source>,
@@ -225,7 +231,7 @@ impl State {
                     id,
                     signals,
                     connected: false,
-                    video_target: false,
+                    video_target_bps: 0,
                     pending: false,
                     changed: false,
                     retired: HashSet::new(),
@@ -364,6 +370,7 @@ impl State {
                             track,
                             reader: r.reader(track).expect("published track"),
                             codec,
+                            levels: Default::default(),
                             demand: None,
                             requests: HashMap::new(),
                             waiting: false,
@@ -436,11 +443,14 @@ impl State {
                         payload_bytes: input.payload.clone(),
                     });
                 }
-                if t.codec != input.codec {
+                let codec_changed = t.codec != input.codec;
+                if codec_changed {
                     // A negotiated sender can change PT without a new offer.
                     for peer in room.members.values_mut() {
                         peer.rejected.remove(&src);
                         if let Some(o) = peer.outputs.get_mut(&src) {
+                            o.binding = None;
+                            o.pause();
                             o.revoke(r, s);
                         }
                     }
@@ -458,7 +468,39 @@ impl State {
                     t.reader = r.reader(track).expect("published track");
                     t.codec = input.codec;
                     t.early.clear();
+                    t.levels = Default::default();
+                }
+                // Revoke incompatible grants before this very SPS reaches fanout.
+                // Also remove the old encoding's SDP-wait prefix before reconcile
+                // can replay it to a newly compatible receiver.
+                let observation = if input.codec == CodecKind::H264 {
+                    t.levels.observe(
+                        input.rid,
+                        input.header.ssrc,
+                        input.header.seq_no,
+                        &input.payload,
+                    )
+                } else {
+                    Observation::Forward
+                };
+                let changed = matches!(
+                    observation,
+                    Observation::Reconcile | Observation::Invalidate
+                );
+                if observation == Observation::Invalidate {
+                    t.requests.insert(input.rid, KeyframeDemand::Pli);
+                }
+                if changed {
+                    t.early.retain(|packet| packet.rid != input.rid);
+                }
+                // On a gap, only outputs losing a grant should request a
+                // keyframe. Reconcile handles those transitions, leaving
+                // asymmetric single-stream grants and their RTX caches intact.
+                if changed || codec_changed || observation == Observation::StrictGap {
                     room.reconcile(r, s, wire, now, &self.demand);
+                }
+                if matches!(observation, Observation::Drop | Observation::Invalidate) {
+                    return;
                 }
                 room.send(r, s, wire, src, input, now);
             }
@@ -485,6 +527,7 @@ impl Room {
         member.pending = false;
         member.outputs.retain(|src, out| {
             if sending.contains(&out.mid) {
+                out.binding = None;
                 if let Some(link) = out.link.take() {
                     let _ = r.unsubscribe(link, &mut Vec::new());
                 }
@@ -534,17 +577,22 @@ impl Room {
         for t in self.tracks.values_mut() {
             t.waiting = false;
         }
-        let has_video = self.tracks.values().any(|t| t.info.kind != Kind::Audio);
+        // Allow a 12 Mbps 1440p60 presentation alongside a camera. This is
+        // a probing target, so TWCC can still back off under congestion.
+        let target_bps = if self.tracks.values().any(|t| t.info.kind != Kind::Audio) {
+            16_000_000
+        } else {
+            0
+        };
         for (&dst, member) in &mut self.members {
             if !member.connected {
                 continue;
             }
             // Changing the target rearms the pacer. Do this only on room
             // transitions, with no minimum padding demand.
-            if has_video != member.video_target {
-                let target = if has_video { 8_000_000 } else { 0 };
-                match s.with_peer(dst, |peer| peer.bandwidth_target(0, target)) {
-                    Ok(()) => member.video_target = has_video,
+            if member.video_target_bps != target_bps {
+                match s.with_peer(dst, |peer| peer.bandwidth_target(0, target_bps)) {
+                    Ok(()) => member.video_target_bps = target_bps,
                     Err(err) => tracing::warn!(%err, "could not update TWCC target"),
                 }
             }
@@ -562,12 +610,47 @@ impl Room {
                     }
                     continue;
                 };
+                let previous_demand = out.demand.take();
                 let Some(layer) = choice else {
                     out.pause();
                     out.revoke(r, s);
                     continue;
                 };
-                let rid = t.info.rid(layer);
+                // Reuse the negotiated parameters until the next SDP or codec
+                // change, including while an SPS constraint suspends a link.
+                let new_binding = out.binding.is_none();
+                if new_binding {
+                    out.binding = s
+                        .with_peer(dst, |peer| peer.preview_binding_for(out.mid, None, t.codec))
+                        .ok();
+                }
+                let Some(b) = out.binding else {
+                    if member.pending {
+                        t.waiting = true;
+                        out.demand = Some(layer);
+                    }
+                    continue;
+                };
+                let selected = if t.codec == CodecKind::H264 {
+                    t.levels
+                        .select(&t.info, layer, b.h264_level_idc, b.h264_level_asymmetry)
+                } else {
+                    Some(layer)
+                };
+                let Some(selected) = selected else {
+                    // Ask the publisher for an SPS on an unmeasured layer
+                    // without minting a grant until it proves compatible.
+                    let probe = t.levels.probe(&t.info, layer);
+                    out.demand = Some(probe);
+                    if new_binding || previous_demand != Some(probe) || out.active {
+                        t.requests.insert(t.info.rid(probe), KeyframeDemand::Pli);
+                    }
+                    out.pause();
+                    out.revoke(r, s);
+                    continue;
+                };
+                out.demand = Some(selected);
+                let rid = t.info.rid(selected);
                 if out.rid != rid {
                     out.pause();
                 } else if out.link.is_some() {
@@ -575,7 +658,6 @@ impl Room {
                 }
                 out.revoke(r, s);
                 let result = s.with_peer(dst, |peer| {
-                    let b = peer.preview_binding_for(out.mid, None, t.codec)?;
                     let opts = SubscriptionOptions {
                         dst_ssrc: b.ssrc,
                         dst_pt: b.pt,
@@ -637,6 +719,8 @@ impl Room {
                             Output {
                                 mid,
                                 link: None,
+                                binding: None,
+                                demand: member.choices.get((src.0, self.tracks[&src].info.kind)),
                                 rid: None,
                                 active: false,
                                 last_ssrc: None,
@@ -668,16 +752,13 @@ impl Room {
             if t.info.kind != Kind::Audio {
                 let mut layers = Vec::new();
                 for (&key, m) in &self.members {
-                    if key == src.0
-                        || !m.connected
-                        || !m
-                            .outputs
-                            .get(&src)
-                            .is_some_and(|out| out.link.is_some() || m.pending)
-                    {
+                    if key == src.0 || !m.connected {
                         continue;
                     }
-                    if let Some(q) = m.choices.get((src.0, t.info.kind)) {
+                    let Some(out) = m.outputs.get(&src) else {
+                        continue;
+                    };
+                    if let Some(q) = out.demand {
                         if !layers.contains(&q) {
                             layers.push(q)
                         }
@@ -734,6 +815,9 @@ impl Room {
         let Some(t) = self.tracks.get_mut(&src) else {
             return;
         };
+        if let Some(kind) = t.requests.remove(&input.rid) {
+            let _ = s.with_peer(src.0, |p| p.request_keyframe(src.1, input.rid, kind));
+        }
         let edges = t.reader.load_guard();
         if edges.edges.is_empty() {
             // Peer::offer adds a single track at a time. Keep a short bounded
@@ -751,9 +835,6 @@ impl Room {
                 }
             }
             return;
-        }
-        if let Some(kind) = t.requests.remove(&input.rid) {
-            let _ = s.with_peer(src.0, |p| p.request_keyframe(src.1, input.rid, kind));
         }
         let Some(layer) = t.info.quality(input.rid) else {
             return;
@@ -774,6 +855,8 @@ impl Room {
         };
         // Hagency forwards opaque RTP, including IDRs with out-of-band
         // config. Use Router's live edge snapshot without a GOP replay gate.
+        let unproven =
+            t.codec == CodecKind::H264 && !t.levels.proven(input.rid, input.header.seq_no);
         let mut sink = s.fanout(&input.payload);
         for edge in &edges.edges {
             if edge.target_layer != layer || !r.downlink_valid(t.track, edge, now) {
@@ -787,6 +870,11 @@ impl Room {
             else {
                 continue;
             };
+            if unproven
+                && (t.info.simulcast() || !out.binding.is_some_and(|b| b.h264_level_asymmetry))
+            {
+                continue;
+            }
             let rewrite = PacketRewrite {
                 dst_pt: edge.dst_pt,
                 dst_ssrc: edge.dst_ssrc,
@@ -973,6 +1061,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pending_video_offer_never_replays_a_previous_level() {
+        let mux = fluxrtc_transport::Mux::bind("127.0.0.1:0".parse().unwrap(), 1, |_, _, _, _| {})
+            .await
+            .unwrap();
+        let wire = RoomKey::new(0, 1);
+        mux.call(wire, move |s| {
+            let mut state = State::new(broadcast::channel(8).0, broadcast::channel(8).0);
+            let (alice, mid, _, _alice_rx) = publish(&mut state, s, wire, "alice", Media::Video);
+            let (bob, _, _, _bob_rx) = publish(&mut state, s, wire, "bob", Media::Audio);
+            state.event(s, wire, bob, PeerEvent::Rtc(Box::new(Event::Connected)));
+            assert!(state.rooms[&wire].members[&bob].pending);
+            let packet = |seq_no, payload: &[u8]| {
+                PeerEvent::Media(Inbound {
+                    mid,
+                    rid: None,
+                    codec: CodecKind::H264,
+                    header: fluxrtc_proto::RtpHeaderMeta {
+                        ssrc: 1,
+                        seq_no,
+                        ..Default::default()
+                    },
+                    payload: payload.to_vec().into(),
+                    recovered: false,
+                    arrival: Instant::now(),
+                })
+            };
+            state.event(s, wire, alice, packet(1, &[0x67, 0x42, 0xe0, 0x33]));
+            state.event(s, wire, alice, packet(2, &[0x65, 1]));
+            assert_eq!(state.rooms[&wire].tracks[&(alice, mid)].early.len(), 2);
+            state.event(s, wire, alice, packet(3, &[0x67, 0x42, 0xe0, 0x1f]));
+            let queued = &state.rooms[&wire].tracks[&(alice, mid)].early;
+            assert_eq!(queued.len(), 1);
+            assert_eq!(queued[0].header.seq_no, 3);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn audio_only_subscriber_adds_first_camera_after_receiving_video() {
         let mux = fluxrtc_transport::Mux::bind("127.0.0.1:0".parse().unwrap(), 1, |_, _, _, _| {})
             .await
@@ -1032,16 +1159,16 @@ mod tests {
             let mut state = State::new(broadcast::channel(8).0, broadcast::channel(8).0);
             let (a, _, _, _a_rx) = publish(&mut state, s, wire, "alice", Media::Audio);
             state.event(s, wire, a, PeerEvent::Rtc(Box::new(Event::Connected)));
-            assert!(!state.rooms[&wire].members[&a].video_target);
+            assert_eq!(state.rooms[&wire].members[&a].video_target_bps, 0);
             let (b, _, _, _b_rx) = publish(&mut state, s, wire, "bob", Media::Video);
-            assert!(state.rooms[&wire].members[&a].video_target);
-            assert!(!state.rooms[&wire].members[&b].video_target);
+            assert_eq!(state.rooms[&wire].members[&a].video_target_bps, 16_000_000);
+            assert_eq!(state.rooms[&wire].members[&b].video_target_bps, 0);
             state.event(s, wire, b, PeerEvent::Rtc(Box::new(Event::Connected)));
-            assert!(state.rooms[&wire].members[&b].video_target);
+            assert_eq!(state.rooms[&wire].members[&b].video_target_bps, 16_000_000);
             state
                 .command(s, wire, "bob".into(), Command::Leave)
                 .unwrap();
-            assert!(!state.rooms[&wire].members[&a].video_target);
+            assert_eq!(state.rooms[&wire].members[&a].video_target_bps, 0);
         })
         .await
         .unwrap();

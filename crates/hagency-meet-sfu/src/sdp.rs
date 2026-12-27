@@ -87,6 +87,9 @@ pub(super) struct TrackInfo {
     rids: Vec<Rid>,
 }
 impl TrackInfo {
+    pub fn simulcast(&self) -> bool {
+        self.rids.len() > 1
+    }
     pub fn needs_g722(&self) -> bool {
         self.codecs.contains(&Codec::G722) && !self.codecs.contains(&Codec::Opus)
     }
@@ -108,7 +111,7 @@ impl TrackInfo {
             return Some(Quality::AudioOnly);
         }
         if self.rids.is_empty() {
-            return Some(Quality::High);
+            return rid.is_none().then_some(Quality::High);
         }
         [Layer::High, Layer::Medium, Layer::Low]
             .into_iter()
