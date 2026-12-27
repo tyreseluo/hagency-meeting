@@ -2,6 +2,7 @@
 
 mod api;
 mod auth;
+pub mod cascade;
 mod config;
 mod control;
 mod hub;
@@ -78,6 +79,8 @@ fn now_ms() -> i64 {
 
 #[derive(Clone)]
 struct App {
+    mesh: Arc<cascade::Mesh>,
+    shutdown: Arc<tokio::sync::watch::Sender<()>>,
     config: Arc<Config>,
     http: reqwest::Client,
     hub: Arc<Mutex<Hub>>,
@@ -121,7 +124,10 @@ pub async fn router(mut config: Config) -> std::result::Result<Router, Box<dyn s
             }
         }
     });
+    let mesh = hub.lock().unwrap().mesh.clone();
     let app = App {
+        mesh,
+        shutdown: Arc::new(tokio::sync::watch::channel(()).0),
         config: Arc::new(config),
         hub,
         http: reqwest::Client::builder()
@@ -129,5 +135,6 @@ pub async fn router(mut config: Config) -> std::result::Result<Router, Box<dyn s
             .redirect(reqwest::redirect::Policy::none())
             .build()?,
     };
+    cascade::start(&app);
     Ok(api::routes().with_state(app))
 }

@@ -44,6 +44,12 @@ pub(crate) fn routes() -> Router<App> {
             }),
         )
         .route("/healthz", get(health))
+        .route(
+            "/api/v1/regions",
+            get(|State(app): State<App>| async move {
+                Json(app.config.regions().expect("validated at startup"))
+            }),
+        )
         .route("/api/v1/meetings", get(list).post(create))
         .route("/api/v1/meetings/{code}/preview", get(preview))
         .route("/api/v1/meetings/{code}/join", post(join))
@@ -53,6 +59,7 @@ pub(crate) fn routes() -> Router<App> {
         .route("/api/v1/ws", get(ws::upgrade))
         .route("/matrix-rtc/sfu/get", post(matrix_rtc))
         .layer(DefaultBodyLimit::max(16 * 1024))
+        .route("/api/v1/cascade", get(crate::cascade::upgrade))
         .layer(SetResponseHeaderLayer::overriding(
             header::CACHE_CONTROL,
             HeaderValue::from_static("no-store"),
@@ -125,6 +132,7 @@ async fn list(State(app): State<App>) -> Result<Json<Vec<MeetingInfo>>> {
 }
 async fn preview(State(app): State<App>, Path(raw): Path<String>) -> Result<Json<Value>> {
     let code = normalize(&raw)?;
+    app.fetch_room(&code).await?;
     app.run(move|hub,_|{
         let m=hub.rooms.get(&code).ok_or(ApiError::MISSING)?.info();
         Ok(Json(json!({
@@ -151,6 +159,7 @@ async fn join(
     Json(req): Json<JoinMeetingRequest>,
 ) -> Result<Json<JoinMeetingOutcome>> {
     let code = normalize(&raw)?;
+    app.fetch_room(&code).await?;
     let user = app
         .optional_user(req.openid_access_token.as_deref(), &headers)
         .await?;
@@ -175,6 +184,7 @@ async fn guest(
     Json(req): Json<JoinGuestRequest>,
 ) -> Result<Json<JoinMeetingOutcome>> {
     let code = normalize(&raw)?;
+    app.fetch_room(&code).await?;
     let args = Join {
         user: None,
         name: req.display_name,

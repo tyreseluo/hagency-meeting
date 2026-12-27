@@ -27,20 +27,47 @@ impl Hub {
         }
         let host = actor.summary.role == Role::Host;
         let by_peer_id = actor.summary.peer_id.clone();
+        let moderator = actor.moderator();
+        if matches!(cmd, Command::EndMeetingForAll) {
+            let reason = if moderator {
+                "host_ended"
+            } else {
+                "last_participant_left"
+            };
+            room.end(&self.db, reason)?;
+            self.rooms.remove(code);
+            return Ok(());
+        }
+        self.apply_control(cfg, code, cmd, by_peer_id, host, false)
+    }
+
+    // The issuing node authenticates the actor (including REST-only sessions).
+    // The target node checks the current role again before changing a local peer.
+    pub(crate) fn apply_control(
+        &mut self,
+        cfg: &Config,
+        code: &str,
+        cmd: Command,
+        by_peer_id: String,
+        host: bool,
+        inbound: bool,
+    ) -> Result<()> {
+        let room = self.rooms.get_mut(code).ok_or(ApiError::MISSING)?;
         let applied = Event::HostControlApplied {
             command: cmd.clone(),
             by_peer_id: by_peer_id.clone(),
         };
         match cmd {
-            Command::EndMeetingForAll => {
-                let reason = if actor.moderator() {
-                    "host_ended"
-                } else {
-                    "last_participant_left"
-                };
-                room.end(&self.db, reason)?;
-                self.rooms.remove(code);
-                return Ok(());
+            Command::EndMeetingForAll => return Err(ApiError::bad("unexpected_end")),
+            Command::SetLocked { .. }
+            | Command::SetWaitingRoom { .. }
+            | Command::SetGuestScreenShare { .. }
+                if inbound =>
+            {
+                // Versioned room state arrives before its notification.
+                if !room.record.info.guest_screen_share_allowed {
+                    room.revoke_guest_sharing();
+                }
             }
             Command::SetLocked { locked } => room.change(&self.db, |info| info.locked = locked)?,
             Command::SetWaitingRoom { enabled } => room.change(&self.db, |info| {
@@ -57,7 +84,11 @@ impl Hub {
                 }
             }
             Command::MuteAll { allow_self_unmute } => {
-                room.allow_self_unmute = allow_self_unmute;
+                if !inbound {
+                    room.change_record(&self.db, |record| {
+                        record.allow_self_unmute = allow_self_unmute
+                    })?;
+                }
                 room.update_matching(|peer| {
                     if peer.moderator() {
                         return false;
@@ -67,18 +98,62 @@ impl Hub {
                     true
                 });
             }
-            Command::AdmitAllWaiting => room.decide(cfg, &self.db, None, true)?,
-            Command::AdmitWaiting { wait_id } => {
-                room.decide(cfg, &self.db, Some(&wait_id), true)?
+            Command::AdmitAllWaiting => {
+                room.decide(cfg, &self.db, None, true)?;
+                room.remote_waiting.clear();
             }
-            Command::RejectWaiting { wait_id } => {
-                room.decide(cfg, &self.db, Some(&wait_id), false)?
+            Command::AdmitWaiting { ref wait_id } | Command::RejectWaiting { ref wait_id } => {
+                if room.remote_waiting.remove(wait_id).is_none() {
+                    room.decide(
+                        cfg,
+                        &self.db,
+                        Some(wait_id),
+                        matches!(cmd, Command::AdmitWaiting { .. }),
+                    )?;
+                }
             }
             Command::MutePeer { ref peer_id }
             | Command::RequestUnmute { ref peer_id }
             | Command::SetPeerUnmuteAllowed { ref peer_id, .. }
             | Command::KickPeer { ref peer_id, .. }
             | Command::SetCoHost { ref peer_id, .. } => {
+                if let Some(remote) = room.remote_peers.get(peer_id) {
+                    if inbound {
+                        room.local(applied);
+                        return Ok(());
+                    }
+                    if remote.summary.role == Role::Host
+                        || (!host && remote.summary.role == Role::CoHost)
+                        || by_peer_id == *peer_id
+                    {
+                        return Err(ApiError::forbidden("protected_peer"));
+                    }
+                    if !host && matches!(cmd, Command::SetCoHost { .. }) {
+                        return Err(ApiError::forbidden("host_required"));
+                    }
+                    if matches!(
+                        cmd,
+                        Command::KickPeer {
+                            ban_rejoin: true,
+                            ..
+                        }
+                    ) {
+                        self.db
+                            .ban(&room.record.info.meeting_id, &remote.identity)?;
+                        room.publish_ban(&remote.identity);
+                    }
+                    room.notify_control(applied, host, false);
+                    return Ok(());
+                }
+                if inbound
+                    && !room
+                        .sessions
+                        .values()
+                        .any(|p| &p.summary.peer_id == peer_id)
+                {
+                    room.local(applied);
+                    return Ok(());
+                }
                 let (target, p) = room
                     .sessions
                     .iter_mut()
@@ -111,13 +186,16 @@ impl Hub {
                         } else {
                             Role::Guest
                         };
-                        role_event = Some(p.set_role(role, room.allow_self_unmute));
+                        role_event = Some(p.set_role(role, room.record.allow_self_unmute));
                     }
                     Command::KickPeer { ban_rejoin, .. } => {
                         let key = target.clone();
                         let identity = p.identity.clone();
                         if ban_rejoin {
                             self.db.ban(&room.record.info.meeting_id, &identity)?;
+                            if !inbound {
+                                room.publish_ban(&identity);
+                            }
                             for w in room
                                 .waiting
                                 .values_mut()
@@ -136,7 +214,7 @@ impl Hub {
                             .filter(|(k, p)| **k == key || (ban_rejoin && p.identity == identity))
                             .map(|(k, _)| k.clone())
                             .collect();
-                        room.broadcast(applied);
+                        room.notify_control(applied, host, inbound);
                         for t in tickets {
                             self.disconnect(code, &t, "kicked")?;
                         }
@@ -151,7 +229,7 @@ impl Hub {
                 room.broadcast(update);
             }
         }
-        room.broadcast(applied);
+        room.notify_control(applied, host, inbound);
         Ok(())
     }
 }
@@ -185,7 +263,7 @@ impl Room {
             w.created = Instant::now();
             if let Some(ticket) = &session_ticket {
                 p.created = w.created;
-                p.set_unmute_allowed(self.allow_self_unmute);
+                p.set_unmute_allowed(self.record.allow_self_unmute);
                 self.sessions.insert(ticket.clone(), p);
             }
             // A decision can race the browser opening its waiting WebSocket.

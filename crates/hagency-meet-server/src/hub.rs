@@ -1,5 +1,6 @@
 use crate::{
     auth::{random_id, sign, AttemptKey, Attempts},
+    cascade::{Mesh, RemotePeer},
     media::Media,
     now_ms,
     sharing::PendingTakeover,
@@ -14,6 +15,7 @@ use hagency_meet_proto::{
 use std::{
     collections::HashMap,
     net::IpAddr,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, watch};
@@ -119,19 +121,23 @@ impl Waiter {
 }
 
 pub(crate) struct Room {
+    pub mesh: Arc<Mesh>,
+    pub remote_peers: HashMap<String, RemotePeer>,
+    pub remote_waiting: HashMap<String, (String, Event)>,
+    pub reconnecting: Option<Instant>,
     pub record: Stored,
     pub had_active_participant: bool,
     pub created_instant: Instant,
     pub sessions: HashMap<String, Peer>,
     pub waiting: HashMap<String, Waiter>,
     pub media: Media,
-    pub allow_self_unmute: bool,
     pub pending_takeover: Option<PendingTakeover>,
     pub takeover_grant: Option<(String, Instant)>,
     pub recorders: Vec<(String, String)>,
 }
 
 pub(crate) struct Hub {
+    pub mesh: Arc<Mesh>,
     pub db: Store,
     pub rooms: HashMap<String, Room>,
     attempts: Attempts,
@@ -198,12 +204,29 @@ impl Join {
 impl Hub {
     pub fn new(cfg: &Config) -> Result<Self> {
         let db = Store::open(&cfg.database_path)?;
+        let mesh = Mesh::new(cfg);
+        let regional = cfg.meet_node_id != "default"
+            || cfg.meet_peer_cascade_urls.is_some()
+            || cfg.meet_region_edges.is_some();
         let rooms = db
             .load()?
             .into_iter()
-            .map(|r| (r.info.meeting_code.clone(), Room::new(r)))
+            .map(|mut r| {
+                let code = r.info.meeting_code.clone();
+                if regional {
+                    r.info.join_url = cfg.join_url(&code);
+                }
+                let mut room = Room::new(r, mesh.clone());
+                // A restarted regional node has no sockets until the first snapshot.
+                // Don't end the other region's live call while the dialer reconnects.
+                if room.had_active_participant && regional {
+                    room.reconnecting = Some(Instant::now());
+                }
+                (code, room)
+            })
             .collect();
         let mut hub = Self {
+            mesh,
             db,
             rooms,
             attempts: Attempts::default(),
@@ -221,6 +244,10 @@ impl Hub {
         for room in self.rooms.values_mut() {
             room.expire_sharing();
             room.waiting.retain(|_, w| w.valid());
+            room.remote_waiting.retain(|_, (_, event)| {
+                matches!(event,Event::WaitingGuestArrived { joined_at_ms, .. }
+                    if now.saturating_sub(*joined_at_ms) < WAIT_TTL.as_millis() as i64)
+            });
             room.sessions.retain(|_, s| s.valid());
             room.settle(&self.db, now)?;
         }
@@ -279,8 +306,9 @@ impl Hub {
         rtc: bool,
     ) -> Result<MeetingInfo> {
         let (record, info) = self.db.create(cfg, user, req, rtc)?;
-        self.rooms
-            .insert(info.meeting_code.clone(), Room::new(record));
+        let room = Room::new(record, self.mesh.clone());
+        room.publish_state();
+        self.rooms.insert(info.meeting_code.clone(), room);
         Ok(info)
     }
 
@@ -324,13 +352,13 @@ impl Hub {
             .sessions
             .iter_mut()
             .filter(|(key, peer)| *key != ticket && peer.summary.role == Role::Host)
-            .map(|(_, peer)| peer.set_role(Role::CoHost, room.allow_self_unmute))
+            .map(|(_, peer)| peer.set_role(Role::CoHost, room.record.allow_self_unmute))
             .collect();
         for event in demotions {
             room.broadcast(event);
         }
         let caller = room.sessions.get_mut(ticket).expect("validated above");
-        let promotion = caller.set_role(Role::Host, room.allow_self_unmute);
+        let promotion = caller.set_role(Role::Host, room.record.allow_self_unmute);
         caller.send(Event::HostClaimResult {
             approved: true,
             host_passcode: Some(pass.to_owned()),
@@ -399,10 +427,10 @@ impl Hub {
             return Err(ApiError::forbidden("banned"));
         }
         let identity = admitted_identity.unwrap_or(identity);
-        if room.sessions.len() + room.waiting.len() >= 1024 {
+        if room.sessions.len() + room.waiting.len() + room.remote_peers.len() >= 1024 {
             return Err(ApiError::conflict("meeting_full"));
         }
-        let can_unmute = room.allow_self_unmute || matches!(role, Role::Host | Role::CoHost);
+        let can_unmute = room.record.allow_self_unmute || matches!(role, Role::Host | Role::CoHost);
         let summary = ParticipantSummary {
             peer_id: random_id(),
             display_name: name.to_owned(),
@@ -438,6 +466,7 @@ impl Hub {
             for host in room.sessions.values().filter(|p| p.moderator()) {
                 host.send(arrival.clone());
             }
+            room.replicate(&arrival);
             room.waiting.insert(
                 wait_ticket.clone(),
                 Waiter {
@@ -467,8 +496,12 @@ impl Hub {
 }
 
 impl Room {
-    fn new(record: Stored) -> Self {
+    pub(crate) fn new(record: Stored, mesh: Arc<Mesh>) -> Self {
         Self {
+            mesh,
+            remote_peers: HashMap::new(),
+            remote_waiting: HashMap::new(),
+            reconnecting: None,
             // Sockets do not survive a restart. Only a never-joined quick room
             // should receive the grace period for its first connection.
             had_active_participant: record.info.live_started_at_ms.is_some()
@@ -478,23 +511,31 @@ impl Room {
             sessions: HashMap::new(),
             waiting: HashMap::new(),
             media: Media::default(),
-            allow_self_unmute: true,
             pending_takeover: None,
             takeover_grant: None,
             recorders: Vec::new(),
         }
     }
     pub(crate) fn change(&mut self, db: &Store, f: impl FnOnce(&mut MeetingInfo)) -> Result<()> {
-        let old = self.record.info.clone();
-        f(&mut self.record.info);
+        self.change_record(db, |r| f(&mut r.info))
+    }
+
+    pub(crate) fn change_record(&mut self, db: &Store, f: impl FnOnce(&mut Stored)) -> Result<()> {
+        let old = self.record.clone();
+        self.advance_revision();
+        f(&mut self.record);
         if let Err(e) = db.update(&self.record) {
-            self.record.info = old;
+            self.record = old;
             return Err(e);
         }
+        self.publish_state();
         Ok(())
     }
 
     pub fn active_count(&self) -> usize {
+        self.local_active_count() + self.remote_peers.len()
+    }
+    pub fn local_active_count(&self) -> usize {
         self.sessions.values().filter(|p| p.tx.is_some()).count()
     }
     pub fn is_pmi(&self) -> bool {
@@ -519,7 +560,11 @@ impl Room {
         {
             return self.end(db, "scheduled_end");
         }
-        if self.active_count() > 0 {
+        if self.active_count() > 0
+            || self
+                .reconnecting
+                .is_some_and(|since| since.elapsed() < Duration::from_secs(30))
+        {
             return Ok(());
         }
         if self.is_instant() {
@@ -534,18 +579,19 @@ impl Room {
             }
         } else if self.record.info.status == MeetingStatus::Live {
             let pmi = self.is_pmi();
-            self.change(db, |info| {
-                info.status = MeetingStatus::Scheduled;
-                info.live_started_at_ms = None;
+            self.change_record(db, |record| {
+                record.info.status = MeetingStatus::Scheduled;
+                record.info.live_started_at_ms = None;
                 if pmi {
-                    info.locked = false;
+                    record.allow_self_unmute = true;
+                    record.info.locked = false;
                 }
             })?;
             self.media = Media::default();
             if pmi {
                 self.sessions.clear();
                 self.waiting.clear();
-                self.allow_self_unmute = true;
+                self.remote_waiting.clear();
             }
         }
         Ok(())
@@ -581,13 +627,23 @@ impl Room {
     }
 
     pub fn broadcast(&self, msg: Event) {
+        self.replicate(&msg);
+        self.local(msg);
+    }
+    pub fn local(&self, msg: Event) {
         for p in self.sessions.values().filter(|p| p.tx.is_some()) {
             p.send(msg.clone())
         }
     }
     pub fn end(&mut self, db: &Store, reason: &str) -> Result<()> {
         self.change(db, |info| info.status = MeetingStatus::Ended)?;
-        self.broadcast(Event::MeetingEnded {
+        self.publish_end(reason);
+        self.finish(reason);
+        Ok(())
+    }
+    pub fn finish(&mut self, reason: &str) {
+        self.clear_remote();
+        self.local(Event::MeetingEnded {
             reason: reason.into(),
         });
         for w in self.waiting.values() {
@@ -597,7 +653,6 @@ impl Room {
             }));
         }
         self.sessions.clear();
-        Ok(())
     }
     fn disconnect(&mut self, peer: Peer, reason: &str) {
         self.media.leave(&peer.summary.peer_id);
@@ -684,7 +739,7 @@ mod tests {
             })
             .unwrap();
             let record = hub.db.load().unwrap().pop().unwrap();
-            *room = Room::new(record);
+            *room = Room::new(record, hub.mesh.clone());
             hub.sweep().unwrap();
             assert!(hub.rooms.is_empty());
             assert!(hub.db.load().unwrap().is_empty());

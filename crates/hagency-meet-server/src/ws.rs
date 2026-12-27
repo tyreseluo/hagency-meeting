@@ -107,6 +107,7 @@ impl Room {
             .values()
             .filter(|p| p.tx.is_some())
             .map(|p| p.summary.clone())
+            .chain(self.remote_peers.values().map(|p| p.summary.clone()))
             .collect();
         let _ = tx.try_send(Event::Welcome {
             self_peer_id: peer_id.clone(),
@@ -115,6 +116,9 @@ impl Room {
             ice_servers: self.media.ice(cfg, &peer_id),
         });
         if moderator {
+            for (_, arrival) in self.remote_waiting.values() {
+                let _ = tx.try_send(arrival.clone());
+            }
             for w in self
                 .waiting
                 .values()

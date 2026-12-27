@@ -13,6 +13,9 @@ use tokio::{
 };
 use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
 
+#[path = "server/cascade.rs"]
+mod cascade;
+
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const MEET: &str = "/api/v1/meetings";
 const KEY: &str = "test-secret-of-at-least-32-bytes-long";
@@ -33,6 +36,13 @@ impl TestServer {
         Self::start(tempfile::tempdir().unwrap(), None).await
     }
     async fn start(dir: tempfile::TempDir, homeserver: Option<String>) -> Self {
+        Self::configured(dir, homeserver, |_, _| {}).await
+    }
+    async fn configured(
+        dir: tempfile::TempDir,
+        homeserver: Option<String>,
+        configure: impl FnOnce(&mut Config, &str),
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let mut cfg = Config::parse_from([
@@ -62,6 +72,7 @@ impl TestServer {
             std::fs::write(&file, "test-matrix-service").unwrap();
             cfg.matrix_rtc_membership_token_file = Some(file);
         }
+        configure(&mut cfg, &base);
         let app = router(cfg).await.unwrap();
         let task = tokio::spawn(async move {
             axum::serve(

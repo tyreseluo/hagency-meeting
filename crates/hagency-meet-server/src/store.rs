@@ -14,8 +14,12 @@ use std::path::Path;
 
 const COOLDOWN_MS: i64 = 72 * 60 * 60 * 1000;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Stored {
+    #[serde(default)]
+    pub revision: (i64, String),
+    #[serde(default = "default_unmute")]
+    pub allow_self_unmute: bool,
     pub info: MeetingInfo,
     pub rtc: bool,
     pass_digest: String,
@@ -24,6 +28,9 @@ pub(crate) struct Stored {
     token_digest: String,
 }
 
+fn default_unmute() -> bool {
+    true
+}
 pub(crate) fn sanitize(info: &mut MeetingInfo) {
     info.passcode = None;
     info.host_passcode = None;
@@ -241,10 +248,7 @@ impl Store {
             host_passcode: None,
             passcode: None,
             pwd_token: None,
-            join_url: format!(
-                "{}/j/{digits}",
-                cfg.meet_public_base_url.as_str().trim_end_matches('/')
-            ),
+            join_url: cfg.join_url(digits),
             deep_link_url: format!("hagency://meet/{digits}"),
             participant_count: 0,
             scheduled_start_ms: req.scheduled_start_ms,
@@ -252,6 +256,8 @@ impl Store {
             matrix_room_id: req.matrix_room_id,
         };
         let record = Stored {
+            revision: (now_ms(), cfg.meet_node_id.clone()),
+            allow_self_unmute: true,
             info: info.clone(),
             rtc,
             pass_digest,
@@ -268,6 +274,43 @@ impl Store {
         info.host_passcode = Some(host_pass);
         info.pwd_token = Some(token);
         Ok((record, info))
+    }
+    // Never resurrect an ended instance or overwrite an unrelated active code.
+    pub fn upsert_replicated(&self, record: &Stored) -> Result<bool> {
+        if record.rtc {
+            return Ok(true);
+        }
+        let tx = self.0.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM meetings WHERE code=? AND id<>? AND ended_ms IS NOT NULL",
+            params![record.info.meeting_code, record.info.meeting_id],
+        )?;
+        let changed = tx.execute(
+            "INSERT INTO meetings(code,id,data) VALUES(?,?,?)
+            ON CONFLICT(code) DO UPDATE SET data=excluded.data
+            WHERE meetings.id=excluded.id AND meetings.ended_ms IS NULL",
+            params![
+                record.info.meeting_code,
+                record.info.meeting_id,
+                serde_json::to_string(record)?
+            ],
+        )?;
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+    pub fn ended(&self) -> Result<Vec<(String, String)>> {
+        let mut st = self
+            .0
+            .prepare("SELECT code,id FROM meetings WHERE ended_ms>=?")?;
+        let rows = st.query_map([now_ms() - COOLDOWN_MS], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+    pub fn bans(&self, id: &str) -> Result<Vec<String>> {
+        let mut st = self
+            .0
+            .prepare("SELECT identity FROM banned_identities WHERE meeting_id=?")?;
+        let rows = st.query_map([id], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
     pub fn update(&self, record: &Stored) -> Result<()> {
         self.0.execute(
