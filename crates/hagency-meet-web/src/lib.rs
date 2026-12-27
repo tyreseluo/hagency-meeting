@@ -1,4 +1,4 @@
-//! Embedded `<64 KB` (65,536 bytes) zero-framework responsive Web guest frontend for `meet.hagency.org`.
+//! Embedded `<64 KB` (65,536 bytes) zero-framework responsive Web guest frontend for `meeting.hagency.org`.
 //! Edit the assets in `src/`, then run `sh bundle.sh` in this crate to refresh `assets/`.
 //! Building and serving a checkout requires no JavaScript tooling.
 
@@ -17,6 +17,24 @@ mod tests {
     fn embedded_bundle_fits_without_compression() {
         let bytes = INDEX_HTML.len() + STYLES_CSS.len() + APP_JS.len();
         assert!(bytes < 65_536, "guest assets total {bytes} bytes");
+    }
+
+    #[test]
+    fn regional_discovery_and_public_invitations_are_bundled() {
+        for js in [include_str!("app.js"), APP_JS] {
+            for marker in [
+                "/api/v1/regions",
+                "/healthz",
+                "api_base_url",
+                "canonical_base_url",
+                "no-store",
+                "AbortController",
+                "/api/v1/ws",
+                "join_url",
+            ] {
+                assert!(js.contains(marker), "missing {marker}");
+            }
+        }
     }
 
     #[test]

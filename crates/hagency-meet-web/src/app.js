@@ -167,6 +167,38 @@ $('entry').onsubmit = e => {
   if (luhn(n)) location.assign('/j/'+n+($('sim').checked?'?simcam=1':''));
 };
 
+// Only the public origin supplies the routing table. Never navigate to a probe.
+function webBase(value,publicOnly=false) {
+  if (typeof value!=='string') return '';
+  try {
+    const url=new URL(value);
+    if (url.protocol!=='https:' && !(url.protocol==='http:' && location.protocol==='http:')) return '';
+    if (url.username || url.password || url.search || url.hash) return '';
+    if (publicOnly && (/^[\d.]+$/.test(url.hostname) || url.hostname.startsWith('['))) return '';
+    return url.href.replace(/\/+$/,'');
+  } catch { return ''; }
+}
+async function discoverRegions() {
+  const config=await fetchMeeting('/api/v1/regions',2500);
+  canonicalBase=webBase(config.canonical_base_url,true);
+  const edges=[...new Set(config.edges.map(edge=>webBase(edge?.api_base_url)).filter(Boolean))];
+  if (edges.length<2) return edges;
+  const probes=await Promise.all(edges.map(async base=>{
+    const start=performance.now();
+    try {
+      if (await fetchMeeting(base+'/healthz',2500,null,true)) {
+        return {base,rtt:performance.now()-start};
+      }
+    } catch {} // A failed probe excludes only this candidate.
+  }));
+  return probes.filter(Boolean).sort((a,b)=>a.rtt-b.rtt).map(p=>p.base);
+}
+let canonicalBase='', activeEdgeBase='', requestSerial=0;
+const regionReady=discoverRegions().catch(()=>[]).then(edges=>{
+  const candidates=edges.map(base=>base===location.origin?'':base);
+  activeEdgeBase=candidates[0] || '';
+  return candidates;
+});
 const endpoint = '/api/v1/meetings/'+code+'/';
 const network = 'Disconnected|连接中断';
 const locked = 'Meeting locked|会议已锁定';
@@ -193,18 +225,40 @@ function showInfo() {
   $('enter').disabled = !!blocked || joining || !!saved;
   $('enter').textContent = t(saved?'Rejoining…|正在恢复入会…':joining?'Joining…|正在加入…':'Join Meeting|加入会议');
 }
-async function request(route, body) {
+async function fetchMeeting(url,timeout,body,probe=false) {
   const controller = new AbortController();
-  const timer = setTimeout(()=>controller.abort(),15000);
+  const timer = setTimeout(()=>controller.abort(),timeout);
   try {
-    const result = await fetch(endpoint+route,{
-      signal:controller.signal, cache:'no-store',
+    const result = await fetch(url,{
+      signal:controller.signal, cache:'no-store', redirect:'error',
       ...(body && {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
     });
-    const data = await result.json().catch(()=>null);
+    if (probe) return result.ok;
+    const data = await result.json().catch(e=>{
+      if (result.ok && !(e instanceof SyntaxError)) throw e;
+      return null;
+    });
     if (!result.ok || !data) throw {status:result.status, info:JSON.stringify(data)};
     return data;
   } finally { clearTimeout(timer); }
+}
+async function request(route,body) {
+  const serial=++requestSerial;
+  const edges=await regionReady;
+  let failure;
+  for (const base of new Set([activeEdgeBase,...edges,''])) {
+    try {
+      const data=await fetchMeeting(base+endpoint+route,15000,body);
+      // A slow lobby refresh must not move a newer join to a different SFU.
+      if (serial===requestSerial) activeEdgeBase=base;
+      return data;
+    } catch (e) {
+      // Authentication, rate limits and other server decisions are final.
+      if (e.status && e.status!==404) throw e;
+      failure=e;
+    }
+  }
+  throw failure;
 }
 async function refresh(auto=false) {
   if (checking || joining) return;
@@ -846,7 +900,14 @@ function connect(result) {
   disposeSocket();
   let socket;
   try {
-    const url = new URL(result.ws_url || '/api/v1/ws',location.href);
+    const url = new URL(result.ws_url || '/api/v1/ws',activeEdgeBase || location.href);
+    // Older nodes advertise an absolute public WS URL even for regional joins.
+    if (activeEdgeBase && (url.host===location.host ||
+        canonicalBase && url.host===new URL(canonicalBase).host)) {
+      const edge=new URL(activeEdgeBase);
+      url.protocol=edge.protocol;
+      url.host=edge.host;
+    }
     url.protocol=url.protocol.replace('http','ws');
     url.searchParams.delete('ticket');
     socket = ws = new WebSocket(url);
@@ -1920,7 +1981,11 @@ $('compose').onsubmit = e => {
   if (text && send('chat_message',{text})) composer.value = '';
 };
 $('copy').onclick = $('invite').onclick = () => {
-  const link = location.origin+'/j/'+code;
+  const path='/j/'+code;
+  const base=canonicalBase || webBase(location.origin,true);
+  const supplied=webBase(meeting?.join_url,true);
+  const link=supplied.endsWith(path) && (!base || supplied===base+path)
+    ? supplied : (base || 'https://meeting.hagency.org')+path;
   const password=enteredPasscode || meeting.passcode;
   const text=[meeting.title,t('Meeting ID: |会议号：')+format(code),link,
     password?t('Passcode: |会议密码：')+password:''].join('\n').trim();
