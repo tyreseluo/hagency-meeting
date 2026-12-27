@@ -95,6 +95,8 @@ pub use audio::encode_wav_16k_mono;
 ))]
 pub mod desktop;
 pub mod media;
+mod nv12;
+pub use nv12::{convert_rgba_to_nv12_into, rgba_to_nv12_frame};
 pub mod rtp_h264;
 pub mod synthetic;
 pub use api::{MeetApiClient, MeetingPreview};

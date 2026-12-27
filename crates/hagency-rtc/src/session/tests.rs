@@ -631,7 +631,7 @@ async fn ice_tcp_only_srtp() {
 }
 
 #[tokio::test]
-async fn notify_drains_two_per_track_and_decoder_pli_targets_screen_only() {
+async fn notify_drains_four_per_track_and_decoder_pli_targets_screen_only() {
     timeout(Duration::from_secs(5), video_wakes(false))
         .await
         .unwrap();
@@ -684,7 +684,7 @@ async fn video_wakes(overflow: bool) {
                 a.drain_video();
                 continue;
             }
-            for t in 1..=3 {
+            for t in 1..=5 {
                 for screen in [false, true] {
                     let mut frame = pattern(t * 33000);
                     frame.is_screen_share = screen;
