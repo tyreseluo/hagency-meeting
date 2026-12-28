@@ -9,6 +9,7 @@ members = [
     "crates/hagency-rtc",
     "crates/hagency-rtc-mobile",
     "crates/hagency-meet-ui",
+    "crates/hagency-meet-wasm",
     "crates/hagency-meet-agent",
 ]
 default-members = [

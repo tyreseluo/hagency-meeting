@@ -259,8 +259,9 @@ export class MeetTransport {
                     this.url.pathname.match(/^\/j\/([^/]+)/)?.[1] || this.url.searchParams.get("code"),
                 );
                 const saved = readResume(env, code);
-                let name;
+                let name, language;
                 try {
+                    language = env.localStorage.getItem("hm_lang");
                     name = env.localStorage.getItem("hm_name");
                 } catch {}
                 this.emit("init", {
@@ -268,6 +269,7 @@ export class MeetTransport {
                     meeting_code: code,
                     display_name: saved?.n || name || "",
                     resume: !!saved,
+                    language: language || env.navigator.language || "zh-CN",
                     personal_agents: this.agents,
                     canonical_base_url: this.api.canonical,
                 });
@@ -317,7 +319,9 @@ export class MeetTransport {
             case "copy_text": {
                 const text = c.text.replace(
                     /https?:\/\/[^\s/]+\/j\/([\d-]{9,11})(?:[?#][^\s]*)?/gi,
-                    (_, code) => this.api.invite(code),
+                    (_, code) => c.canonical_invite
+                        ? "https://meeting.hagency.org/j/" + validCode(code)
+                        : this.api.invite(code),
                 );
                 return copyText(env, text);
             }
@@ -385,7 +389,7 @@ export class MeetTransport {
         const creator = this.#creator;
         this.#creator = null;
         const token = creator?.code === code && Date.now() < creator.expires && creator.token;
-        const saved = c.resume === false ? null : readResume(this.env, code);
+        const saved = (c.use_resume ?? c.resume) === false ? null : readResume(this.env, code);
         const name = c.display_name || saved?.n;
         const resume = !token && saved?.t;
         const body = { display_name: name };
@@ -607,7 +611,10 @@ export class MeetTransport {
         }
         for (const [key, { audio, track }] of this.remote) {
             if (!audio) continue;
-            audio.play().catch(() => {});
+            audio.play().catch((err) => {
+                if (err.name === "NotAllowedError" && this.remote.get(key)?.audio === audio)
+                    this.emit("audio_state", { audio_blocked_autoplay: true });
+            });
             if (!this.meters.has(key)) this.measure(key, track);
         }
     }
@@ -751,7 +758,10 @@ export class MeetTransport {
             audio.autoplay = true;
             audio.srcObject = new this.env.MediaStream([track]);
             if (this.selected.speaker) audio.setSinkId?.(this.selected.speaker).catch(() => {});
-            audio.play().catch(() => {});
+            audio.play().catch((err) => {
+                if (err.name === "NotAllowedError" && this.remote.get(key)?.audio === audio)
+                    this.emit("audio_state", { audio_blocked_autoplay: true });
+            });
             this.measure(key, track);
         } else this.video(key, track, peer, screen);
     }

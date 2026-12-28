@@ -139,6 +139,10 @@ pub struct UiAgentTaskProposal {
     pub dispatched: bool,
 }
 
+/// The browser owns clipboard permission and user activation.
+#[derive(Clone, Debug)]
+pub struct CopyMeetingInvitation(pub String);
+
 /// Actions emitted by `hagency-meet-ui` widgets for host app coordination.
 #[derive(Clone, Debug, Default)]
 pub enum MeetUiAction {

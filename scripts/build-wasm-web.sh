@@ -24,7 +24,15 @@ for tool in cargo cargo-makepad gzip python3; do
     command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }
 done
 
-cargo makepad wasm --no-threads --production --brotli build -p "$crate"
+# Keep the Web compatibility build distinct from a plain cargo makepad
+# build in the compiler cache. Native builds do not use this wrapper.
+if [[ $crate == hagency-meet-wasm ]]; then
+    export RUSTC_WRAPPER="$root/crates/hagency-meet-wasm/web-rustc.sh"
+    cargo makepad wasm --no-threads --production --brotli build -p "$crate" \
+        --config 'profile.release.package.makepad-platform.opt-level="s"'
+else
+    cargo makepad wasm --no-threads --production --brotli build -p "$crate"
+fi
 
 # Never evaluate the generated inline script. Read the emitted artifact names,
 # including content hashes and (when enabled) Makepad's split-module manifest.
@@ -127,9 +135,9 @@ with tempfile.TemporaryDirectory(prefix=".meet-build-", dir=out.parent) as tmp:
             # Makepad derives /j/<code>/<crate>/resources/... from location.pathname
             # in Rust. Remap only packaged resources, preserving the real deep link
             # for the meeting application and the original base for API requests.
-            hook = "new URL(url, window.location.href)"
-            if hook in text:
-                text = text.replace(hook, "meetResourceURL(url)")
+            hook = re.compile(r"new URL\(url,\s*window\.location\.href\)")
+            if hook.search(text):
+                text = hook.sub("meetResourceURL(url)", text)
                 text += r"""
 function meetResourceURL(raw) {
     const url = new URL(raw, window.location.href);

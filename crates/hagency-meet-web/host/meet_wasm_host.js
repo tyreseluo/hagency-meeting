@@ -50,6 +50,21 @@ export function registerMeetMessages({ FromWasmMsg, ToWasmMsg }) {
 const videoId = (args) => args.video_id_lo + "_" + args.video_id_hi;
 
 export class MeetWasmWebGL extends WasmWebGL {
+    async load_deps() {
+        await super.load_deps();
+        // A password field exposes bullets to the accessibility tree. Rapid
+        // consecutive digits otherwise diff against stale UTF-8 bullet offsets
+        // until the next paint. Feed inserts directly to the focused widget.
+        this.a11y?.layer.addEventListener("beforeinput", event => {
+            if (!event.cancelable || event.isComposing || event.target.type !== "password" ||
+                event.inputType !== "insertText" || !event.data ||
+                this.a11y.elements.get(this.a11y.focus) !== event.target) return;
+            event.preventDefault();
+            this.to_wasm.ToWasmTextInput({ input: event.data, replace_last: false, was_paste: false });
+            this.do_wasm_pump();
+        });
+    }
+
     create_js_message_bridge(wasm_app) {
         super.create_js_message_bridge(wasm_app);
         registerMeetMessages(this.msg_class);
@@ -66,6 +81,16 @@ export class MeetWasmWebGL extends WasmWebGL {
 
     FromWasmMeetCommand(command) {
         // Never defer the command: display capture needs the original user gesture.
+        if (command.cmd === "picture_in_picture" && command.session_gen === this.transport.sessionGen) {
+            const players = [...this.rtcPlayers.values()].filter(p => p.video.readyState >= 2);
+            const player = players.find(p => p.key.endsWith("-screen")) ||
+                players.find(p => p.key !== "local") || players[0];
+            if (document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {});
+            else if (player && document.pictureInPictureEnabled)
+                player.video.requestPictureInPicture().catch(() => this.transport.toast("无法打开画中画"));
+            else this.transport.toast("暂无可用的画中画视频");
+            return;
+        }
         this.transport.command(command);
     }
 

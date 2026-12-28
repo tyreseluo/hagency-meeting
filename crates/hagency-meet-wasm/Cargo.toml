@@ -1,0 +1,19 @@
+[package]
+name = "hagency-meet-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+hagency-meet-proto = { path = "../hagency-meet-proto" }
+hagency-meet-ui = { path = "../hagency-meet-ui" }
+serde_json = "1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+makepad-widgets = { git = "https://github.com/OctoSense-org/makepad.git", rev = "378947cbe0249020bbb4e15503c13db272248452" }
+makepad-wasm-bridge = { git = "https://github.com/OctoSense-org/makepad.git", rev = "378947cbe0249020bbb4e15503c13db272248452" }
+
+# The native revision's remote_schema requires a native-only inspection crate.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+makepad-widgets-web = { package = "makepad-widgets", git = "https://github.com/OctoSense-org/makepad.git", rev = "d051cc3a183dfbeab0130139114f0fa1f8b58e5a" }

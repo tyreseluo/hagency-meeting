@@ -123,6 +123,9 @@ pub fn invite_text(meeting: &MeetingInfo) -> String {
 }
 
 pub fn copy_invite(cx: &mut Cx, meeting: &MeetingInfo) {
+    #[cfg(target_arch = "wasm32")]
+    cx.action(crate::CopyMeetingInvitation(invite_text(meeting)));
+    #[cfg(not(target_arch = "wasm32"))]
     cx.copy_to_clipboard(&invite_text(meeting));
 }
 
