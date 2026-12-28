@@ -255,33 +255,29 @@ canvas.full_canvas:focus-visible {
 .meet_loader_mark {
     width: 56px;
     height: 56px;
-    border-radius: 17px;
-    background: linear-gradient(145deg, #0E8A9E 0%, #09616F 58%, #064B56 100%);
+    border-radius: 14px;
+    background: #0A0A0F;
     box-shadow:
-        0 12px 26px -4px rgba(9, 97, 111, 0.34),
-        0 0 0 4px rgba(9, 97, 111, 0.08),
-        inset 0 1px 1px rgba(255, 255, 255, 0.32);
+        0 14px 28px -6px rgba(10, 10, 15, 0.32),
+        0 0 0 4px rgba(101, 213, 189, 0.14);
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: 4px;
     margin-bottom: 16px;
+    overflow: hidden;
 }
-.meet_loader_mark span {
-    width: 3.2px;
-    border-radius: 99px;
-    background: #FFFFFF;
-    animation: meet_wave 1.15s ease-in-out infinite;
-    transform-origin: center;
+.meet_loader_mark svg {
+    width: 56px;
+    height: 56px;
+    display: block;
 }
-.meet_loader_mark span:nth-child(1) { height: 11px; animation-delay: 0.00s; opacity: 0.76; }
-.meet_loader_mark span:nth-child(2) { height: 20px; animation-delay: 0.13s; }
-.meet_loader_mark span:nth-child(3) { height: 27px; animation-delay: 0.26s; }
-.meet_loader_mark span:nth-child(4) { height: 18px; animation-delay: 0.39s; }
-.meet_loader_mark span:nth-child(5) { height: 11px; animation-delay: 0.52s; opacity: 0.76; }
-@keyframes meet_wave {
-    0%, 100% { transform: scaleY(0.54); }
-    50% { transform: scaleY(1.08); }
+.meet_loader_mark .meet_mark_ring {
+    transform-origin: 20px 20px;
+    animation: meet_ring_pulse 1.6s ease-in-out infinite;
+}
+@keyframes meet_ring_pulse {
+    0%, 100% { transform: scale(0.94); opacity: 0.88; }
+    50% { transform: scale(1.08); opacity: 1; }
 }
 .meet_loader_eyebrow {
     font-size: 10.5px;
@@ -358,7 +354,7 @@ canvas.full_canvas:focus-visible {
 .canvas_loader.has-error .meet_loader_pct {
     display: none;
 }
-.canvas_loader.has-error .meet_loader_mark span {
+.canvas_loader.has-error .meet_loader_mark .meet_mark_ring {
     animation: none;
 }
 .meet_loader_error {
@@ -399,7 +395,7 @@ canvas.full_canvas:focus-visible {
         if name.startswith("/") or ".." in Path(name).parts or not (dist / name).is_file():
             sys.exit(f"Missing or unsafe web asset: {name}")
         url = "/wasm/" + quote(name)
-        return url + ("?v=" + version if name.endswith((".wasm", ".js", ".mjs", ".css", ".ttf", ".otf")) else "")
+        return url + ("?v=" + version if name.endswith((".wasm", ".js", ".mjs", ".css", ".ttf", ".otf", ".svg", ".png", ".ico")) else "")
 
     # Root every local import, including the host's ./makepad_platform alias.
     # Keep API paths, blob URLs and external module specifiers untouched.
@@ -441,6 +437,10 @@ function meetResourceURL(raw) {
     return url;
 }
 """
+            text = text.replace(
+                "document.title=args.title",
+                'document.title=(!args.title||args.title.trim()==="Makepad")?"HAgency Meet":args.title',
+            )
         replace_text(p, text)
 
     options = {}
@@ -480,7 +480,12 @@ await MeetWasmWebGL.boot({{
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <meta name="theme-color" content="#EEF2F7">
 <title>HAgency Meet</title>
-<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2309616F'/%3E%3Cpath d='M8 13v6M12 10v12M16 7v18M20 11v10M24 14v4' stroke='%23fff' stroke-width='2.4' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="icon" type="image/svg+xml" href="{asset('host/icons/hagency-mark.svg')}">
+<link rel="icon" type="image/png" sizes="32x32" href="{asset('host/icons/icon-32.png')}">
+<link rel="icon" type="image/png" sizes="64x64" href="{asset('host/icons/icon-64.png')}">
+<link rel="icon" type="image/png" sizes="128x128" href="{asset('host/icons/icon-128.png')}">
+<link rel="shortcut icon" href="/favicon.ico?v={version}">
+<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v={version}">
 <style>{LOADER_CSS}</style>
 <link rel="preload" href="{asset(wasm)}" as="fetch" type="application/wasm" crossorigin>
 <link rel="modulepreload" href="{host_url}">
@@ -490,7 +495,7 @@ await MeetWasmWebGL.boot({{
 <canvas class="full_canvas"></canvas>
 <div class="canvas_loader" role="status" aria-live="polite">
   <div class="meet_loader_card">
-    <div class="meet_loader_mark" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span></div>
+    <div class="meet_loader_mark" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40" fill="none"><rect width="40" height="40" rx="8" fill="#0a0a0f"/><g stroke="#65d5bd"><path d="M9 9v22M31 9v22M9 20h22M9 9l22 22M31 9 9 31" stroke-width="1.2"/><circle cx="9" cy="9" r="3" fill="#65d5bd"/><circle cx="31" cy="9" r="3" fill="#65d5bd"/><circle cx="9" cy="31" r="3" fill="#65d5bd"/><circle cx="31" cy="31" r="3" fill="#65d5bd"/></g><circle class="meet_mark_ring" cx="20" cy="20" r="4" fill="#0a0a0f" stroke="#ffbd65" stroke-width="1.5"/></svg></div>
     <div class="meet_loader_eyebrow">HAgency · HVox</div>
     <h1 class="meet_loader_title">HAgency Meet</h1>
     <div class="meet_loader_room" hidden></div>

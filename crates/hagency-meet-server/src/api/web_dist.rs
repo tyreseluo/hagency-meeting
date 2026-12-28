@@ -34,6 +34,36 @@ pub(super) async fn shell(State(app): State<App>, method: Method) -> FileResult<
     Ok(response)
 }
 
+pub(super) async fn favicon(State(app): State<App>, method: Method) -> FileResult<Response> {
+    root_icon(app, method, "host/icons/favicon.ico", "ico").await
+}
+
+pub(super) async fn apple_touch_icon(
+    State(app): State<App>,
+    method: Method,
+) -> FileResult<Response> {
+    root_icon(app, method, "host/icons/apple-touch-icon.png", "png").await
+}
+
+async fn root_icon(
+    app: App,
+    method: Method,
+    rel: &'static str,
+    ext: &'static str,
+) -> FileResult<Response> {
+    let root = app
+        .config
+        .meet_web_dist_dir
+        .as_deref()
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let file = resolve(root, rel).await?.ok_or(StatusCode::NOT_FOUND)?;
+    let mut response = serve(file, method, mime(ext)).await?;
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static(SHORT_CACHE));
+    Ok(response)
+}
+
 pub(super) async fn asset(
     State(app): State<App>,
     Path(path): Path<String>,
@@ -188,6 +218,8 @@ fn mime(extension: &str) -> &'static str {
         "woff2" => "font/woff2",
         "svg" => "image/svg+xml",
         "png" => "image/png",
+        "ico" => "image/x-icon",
+        "webmanifest" => "application/manifest+json; charset=utf-8",
         "json" => "application/json; charset=utf-8",
         "html" => "text/html; charset=utf-8",
         _ => "application/octet-stream",

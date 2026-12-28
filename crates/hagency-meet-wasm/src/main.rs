@@ -11,6 +11,7 @@ script_mod! {
     startup() do #(App::script_component(vm)){
         ui: Root{
             main_window := Window{
+                window.title: "HAgency Meet"
                 body +: {
                     flow: Down
                     banner := SolidView{draw_bg.color:#xEEF2F7 visible: false height: Fit padding: 6 spacing: 6 align: Center

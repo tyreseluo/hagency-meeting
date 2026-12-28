@@ -33,6 +33,31 @@ script_mod! {
         }
     }
     let Caption = MeetNote {width: Fit max_lines: 1}
+    let HagencyBrandMark = View {
+        width: 40 height: 40 show_bg: true
+        draw_bg +: {
+            pixel: fn() {
+                let s = self.rect_size
+                let k = min(s.x, s.y) / 40.0
+                let g = Sdf2d.viewport(self.pos * s)
+                g.box(0., 0., s.x, s.y, 4.0 * k)
+                g.fill(#x0A0A0F)
+                g.move_to(9.0 * k, 9.0 * k) g.line_to(9.0 * k, 31.0 * k) g.stroke(#x65D5BD, 1.2 * k)
+                g.move_to(31.0 * k, 9.0 * k) g.line_to(31.0 * k, 31.0 * k) g.stroke(#x65D5BD, 1.2 * k)
+                g.move_to(9.0 * k, 20.0 * k) g.line_to(31.0 * k, 20.0 * k) g.stroke(#x65D5BD, 1.2 * k)
+                g.move_to(9.0 * k, 9.0 * k) g.line_to(31.0 * k, 31.0 * k) g.stroke(#x65D5BD, 1.2 * k)
+                g.move_to(31.0 * k, 9.0 * k) g.line_to(9.0 * k, 31.0 * k) g.stroke(#x65D5BD, 1.2 * k)
+                g.circle(9.0 * k, 9.0 * k, 3.0 * k) g.fill(#x65D5BD)
+                g.circle(31.0 * k, 9.0 * k, 3.0 * k) g.fill(#x65D5BD)
+                g.circle(9.0 * k, 31.0 * k, 3.0 * k) g.fill(#x65D5BD)
+                g.circle(31.0 * k, 31.0 * k, 3.0 * k) g.fill(#x65D5BD)
+                g.circle(20.0 * k, 20.0 * k, 4.0 * k)
+                g.fill_keep(#x0A0A0F)
+                g.stroke(#xFFBD65, 1.5 * k)
+                return g.result
+            }
+        }
+    }
     mod.widgets.MeetFeedItem = MeetPanel {
         state := MeetStatus{}
         subject := MeetTitle{draw_text +: {text_style +: {font_size: 15.5}}}
@@ -50,8 +75,9 @@ script_mod! {
             width: Fill height: Fill flow: Down align: Align{x: 0.5}
             content := View {
                 width: Fill height: Fit flow: Down padding: 16 spacing: 24
-                top_bar := View{height: Fit align: Align{y: 0.5} spacing: 8
-                    View{width: Fill height: Fit flow: Down spacing: 5
+                top_bar := View{height: Fit align: Align{y: 0.5} spacing: 12
+                    HagencyBrandMark{}
+                    View{width: Fill height: Fit flow: Down spacing: 4
                         MeetTitle{text: "会议" draw_text +: {text_style +: {font_size: 22}}}
                         MeetNote{text: "高清低延迟音视频协作"}
                     }

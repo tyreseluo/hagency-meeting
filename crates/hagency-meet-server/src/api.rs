@@ -44,6 +44,12 @@ pub(crate) fn routes() -> Router<App> {
             HeaderValue::from_static("no-store"),
         ))
         // Assets set their own cache policy. Keep the shell and API uncached.
+        .route("/favicon.ico", get(web_dist::favicon))
+        .route("/apple-touch-icon.png", get(web_dist::apple_touch_icon))
+        .route(
+            "/apple-touch-icon-precomposed.png",
+            get(web_dist::apple_touch_icon),
+        )
         .route(
             "/wasm/{*path}",
             get(web_dist::asset).layer(SetResponseHeaderLayer::overriding(
