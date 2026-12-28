@@ -28,9 +28,9 @@ script_mod! {
             pixel: fn(){
                 let size = self.rect_size
                 let g = Sdf2d.viewport(self.pos * size)
-                g.box(0.5,0.5,size.x-1.,size.y-1.,3.)
-                g.fill_keep(#xE3EAF3.mix(#xD7E0EC,self.hover))
-                g.stroke(#xC9D3E0.mix(#x09616F,max(self.hover,self.opened)),1.+self.opened*0.5)
+                g.box(0.5,0.5,size.x-1.,size.y-1.,4.5)
+                g.fill_keep(#xF3F6FA.mix(#xE7EEF6,self.hover))
+                g.stroke(#xD2DCE8.mix(#x09616F,max(self.hover,self.opened)),1.+self.opened*0.5)
                 return g.result
             }
         }
@@ -43,7 +43,7 @@ script_mod! {
             selected: instance(0.)
             pixel: fn(){
                 let g = Sdf2d.viewport(self.pos*self.rect_size)
-                g.box(0.,0.,self.rect_size.x,self.rect_size.y,3.)
+                g.box(0.,0.,self.rect_size.x,self.rect_size.y,4.)
                 g.fill(#fff.mix(#xEEF2F7,self.hover).mix(#xDDF0F2,self.selected))
                 return g.result
             }
@@ -72,7 +72,7 @@ script_mod! {
                         }
                         device_menu := MeetPanel{
                             visible: false width: Fill height: 140 padding: 10 spacing: 6
-                            draw_bg +: {border_radius: 3.0}
+                            draw_bg +: {border_radius: 6.0}
                             View{height: Fit align: Align{y: 0.5}
                                 device_title := MeetTitle{draw_text +: {text_style +: {font_size: 12}}}
                                 close_devices := MeetButton{height: 28 text: "关闭"}
@@ -107,7 +107,7 @@ script_mod! {
                 }
                 form := MeetPanel {
                     width: 340 padding: 22 spacing: 12
-                    draw_bg +: {border_radius: 4.0}
+                    draw_bg +: {border_radius: 7.5}
                     heading := MeetTitle {max_lines: 2 flow: Flow.Right{wrap: true} text: "入会准备" draw_text +: {text_style +: {font_size: 17}}}
                     meeting_code_badge := MeetNote {text: "" visible: false draw_text +: {color: #x09616F}}
                     View{height: Fit flow: Down spacing: 6

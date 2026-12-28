@@ -225,10 +225,9 @@ impl App {
     }
     fn hub(&mut self, cx: &mut Cx) {
         self.page(cx, Page::Hub);
-        self.ui
-            .widget(cx, ids!(hub))
-            .widget(cx, ids!(use_pmi))
-            .set_visible(cx, false);
+        let hub = self.ui.widget(cx, ids!(hub));
+        hub.widget(cx, ids!(use_pmi)).set_visible(cx, false);
+        hub.widget(cx, ids!(pmi_card)).set_visible(cx, false);
         self.send(cx, "list_meetings", json!({}));
     }
     fn reset(&mut self, cx: &mut Cx, forget: bool) {

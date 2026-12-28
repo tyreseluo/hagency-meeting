@@ -95,6 +95,205 @@ with tempfile.TemporaryDirectory(prefix=".meet-build-", dir=out.parent) as tmp:
             sys.exit(f"Cannot identify primary Wasm in {index}")
         wasm = binaries[0]
 
+    LOADER_CSS = """* {
+    box-sizing: border-box;
+    user-select: none;
+    -webkit-user-select: none;
+}
+html, body {
+    margin: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background-color: #EEF2F7;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+}
+body {
+    position: fixed;
+    inset: 0;
+}
+canvas.full_canvas,
+canvas.full_canvas:focus,
+canvas.full_canvas:focus-visible {
+    display: block;
+    width: 100%;
+    height: 100%;
+    outline: none;
+    border: none;
+}
+.canvas_loader {
+    position: fixed;
+    inset: 0;
+    z-index: 20;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    background:
+        radial-gradient(680px 440px at 50% 34%, rgba(11, 114, 130, 0.09) 0%, rgba(255, 255, 255, 0.78) 46%, rgba(238, 242, 247, 0) 100%),
+        linear-gradient(180deg, #F6F9FD 0%, #EAF0F7 100%);
+    color: #1E293B;
+    opacity: 1;
+    transition: opacity 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.canvas_loader.is-ready {
+    opacity: 0;
+    pointer-events: none;
+}
+.meet_loader_card {
+    position: relative;
+    width: min(376px, calc(100vw - 36px));
+    padding: 34px 30px 28px;
+    border-radius: 22px;
+    background: rgba(255, 255, 255, 0.86);
+    border: 1px solid rgba(203, 213, 225, 0.78);
+    box-shadow:
+        0 24px 60px -12px rgba(15, 23, 42, 0.10),
+        0 4px 16px -2px rgba(15, 23, 42, 0.04),
+        inset 0 1px 0 rgba(255, 255, 255, 0.95);
+    backdrop-filter: blur(20px) saturate(160%);
+    -webkit-backdrop-filter: blur(20px) saturate(160%);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+}
+.meet_loader_mark {
+    width: 56px;
+    height: 56px;
+    border-radius: 17px;
+    background: linear-gradient(145deg, #0E8A9E 0%, #09616F 58%, #064B56 100%);
+    box-shadow:
+        0 12px 26px -4px rgba(9, 97, 111, 0.34),
+        0 0 0 4px rgba(9, 97, 111, 0.08),
+        inset 0 1px 1px rgba(255, 255, 255, 0.32);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    margin-bottom: 16px;
+}
+.meet_loader_mark span {
+    width: 3.2px;
+    border-radius: 99px;
+    background: #FFFFFF;
+    animation: meet_wave 1.15s ease-in-out infinite;
+    transform-origin: center;
+}
+.meet_loader_mark span:nth-child(1) { height: 11px; animation-delay: 0.00s; opacity: 0.76; }
+.meet_loader_mark span:nth-child(2) { height: 20px; animation-delay: 0.13s; }
+.meet_loader_mark span:nth-child(3) { height: 27px; animation-delay: 0.26s; }
+.meet_loader_mark span:nth-child(4) { height: 18px; animation-delay: 0.39s; }
+.meet_loader_mark span:nth-child(5) { height: 11px; animation-delay: 0.52s; opacity: 0.76; }
+@keyframes meet_wave {
+    0%, 100% { transform: scaleY(0.54); }
+    50% { transform: scaleY(1.08); }
+}
+.meet_loader_eyebrow {
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: #09616F;
+    opacity: 0.85;
+    margin-bottom: 6px;
+}
+.meet_loader_title {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 650;
+    letter-spacing: -0.015em;
+    color: #0F172A;
+}
+.meet_loader_room {
+    margin-top: 10px;
+    padding: 4px 12px;
+    border-radius: 999px;
+    background: linear-gradient(180deg, #EAF6F7 0%, #E0F0F2 100%);
+    border: 1px solid rgba(9, 97, 111, 0.18);
+    color: #09616F;
+    font-size: 12.5px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0.03em;
+}
+.meet_loader_track {
+    width: 100%;
+    height: 6px;
+    margin-top: 22px;
+    border-radius: 999px;
+    background: #E2E8F0;
+    overflow: hidden;
+    box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.06);
+}
+.meet_loader_bar {
+    width: 100%;
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #09616F 0%, #1098AD 55%, #09616F 100%);
+    transform: scaleX(var(--meet-progress, 0.06));
+    transform-origin: left center;
+    transition: transform 120ms ease-out;
+}
+.meet_loader_meta {
+    width: 100%;
+    margin-top: 11px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 12.5px;
+    color: #64748B;
+}
+.meet_loader_stage {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.meet_loader_pct {
+    padding: 1px 7px;
+    border-radius: 6px;
+    background: rgba(9, 97, 111, 0.08);
+    font-size: 11.5px;
+    font-weight: 650;
+    color: #09616F;
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+}
+.canvas_loader.has-error .meet_loader_track,
+.canvas_loader.has-error .meet_loader_pct {
+    display: none;
+}
+.canvas_loader.has-error .meet_loader_mark span {
+    animation: none;
+}
+.meet_loader_error {
+    margin-top: 12px;
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: #C43245;
+}
+.meet_loader_retry {
+    margin-top: 14px;
+    height: 38px;
+    padding: 0 20px;
+    border: none;
+    border-radius: 10px;
+    background: linear-gradient(180deg, #0B7282 0%, #09616F 100%);
+    box-shadow: 0 6px 16px -4px rgba(9, 97, 111, 0.35);
+    color: #FFFFFF;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+}
+.meet_loader_retry:hover {
+    background: linear-gradient(180deg, #0D8294 0%, #0B7282 100%);
+}
+"""
+    replace_text(dist / "makepad_platform/full_canvas.css", LOADER_CSS)
+
     digest = hashlib.sha256(Path(script).read_bytes())
     for p in files(dist):
         if p.suffix not in (".gz", ".br"):
@@ -158,175 +357,6 @@ function meetResourceURL(raw) {
 
     host_url = asset("host/meet_wasm_host.js")
     wasm_raw_bytes = (dist / wasm).stat().st_size
-    replace_text(dist / "makepad_platform/full_canvas.css", """* {
-    box-sizing: border-box;
-    user-select: none;
-    -webkit-user-select: none;
-}
-html, body {
-    margin: 0;
-    width: 100%;
-    height: 100%;
-    overflow: hidden;
-    background-color: #EEF2F7;
-    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
-    -webkit-font-smoothing: antialiased;
-}
-body {
-    position: fixed;
-    inset: 0;
-}
-canvas.full_canvas {
-    display: block;
-    width: 100%;
-    height: 100%;
-}
-.canvas_loader {
-    position: fixed;
-    inset: 0;
-    z-index: 20;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 24px;
-    background: radial-gradient(circle at 50% 36%, #FFFFFF 0%, #EEF2F7 70%, #E5ECF5 100%);
-    color: #202B3C;
-    opacity: 1;
-    transition: opacity 165ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-.canvas_loader.is-ready {
-    opacity: 0;
-    pointer-events: none;
-}
-.meet_loader_card {
-    width: min(356px, calc(100vw - 36px));
-    padding: 28px 26px 24px;
-    border-radius: 16px;
-    background: rgba(255, 255, 255, 0.88);
-    border: 1px solid rgba(201, 211, 224, 0.85);
-    box-shadow: 0 18px 44px rgba(32, 43, 60, 0.08), 0 2px 6px rgba(32, 43, 60, 0.04);
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    text-align: center;
-}
-.meet_loader_mark {
-    width: 50px;
-    height: 50px;
-    border-radius: 14px;
-    background: linear-gradient(140deg, #0C7C8E 0%, #09616F 100%);
-    box-shadow: 0 8px 20px rgba(9, 97, 111, 0.24);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 3.5px;
-    margin-bottom: 16px;
-}
-.meet_loader_mark span {
-    width: 3px;
-    border-radius: 99px;
-    background: #FFFFFF;
-    animation: meet_wave 1.15s ease-in-out infinite;
-    transform-origin: center;
-}
-.meet_loader_mark span:nth-child(1) { height: 11px; animation-delay: 0.00s; opacity: 0.78; }
-.meet_loader_mark span:nth-child(2) { height: 19px; animation-delay: 0.14s; }
-.meet_loader_mark span:nth-child(3) { height: 25px; animation-delay: 0.28s; }
-.meet_loader_mark span:nth-child(4) { height: 17px; animation-delay: 0.42s; }
-.meet_loader_mark span:nth-child(5) { height: 10px; animation-delay: 0.56s; opacity: 0.78; }
-@keyframes meet_wave {
-    0%, 100% { transform: scaleY(0.58); }
-    50% { transform: scaleY(1.08); }
-}
-.meet_loader_title {
-    margin: 0;
-    font-size: 16px;
-    font-weight: 650;
-    letter-spacing: -0.01em;
-    color: #202B3C;
-}
-.meet_loader_room {
-    margin-top: 7px;
-    padding: 3px 10px;
-    border-radius: 999px;
-    background: #E4F1F3;
-    border: 1px solid rgba(9, 97, 111, 0.18);
-    color: #09616F;
-    font-size: 12px;
-    font-weight: 600;
-    font-variant-numeric: tabular-nums;
-    letter-spacing: 0.03em;
-}
-.meet_loader_track {
-    width: 100%;
-    height: 5px;
-    margin-top: 18px;
-    border-radius: 999px;
-    background: #DCE5F0;
-    overflow: hidden;
-}
-.meet_loader_bar {
-    width: 100%;
-    height: 100%;
-    border-radius: 999px;
-    background: linear-gradient(90deg, #09616F 0%, #118A9E 100%);
-    transform: scaleX(var(--meet-progress, 0.06));
-    transform-origin: left center;
-    transition: transform 120ms ease-out;
-}
-.meet_loader_meta {
-    width: 100%;
-    margin-top: 10px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    font-size: 12px;
-    color: #5A677A;
-}
-.meet_loader_stage {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-}
-.meet_loader_pct {
-    font-weight: 600;
-    color: #09616F;
-    font-variant-numeric: tabular-nums;
-    flex-shrink: 0;
-}
-.canvas_loader.has-error .meet_loader_track,
-.canvas_loader.has-error .meet_loader_pct {
-    display: none;
-}
-.canvas_loader.has-error .meet_loader_mark span {
-    animation: none;
-}
-.meet_loader_error {
-    margin-top: 12px;
-    font-size: 12px;
-    line-height: 1.5;
-    color: #C43245;
-}
-.meet_loader_retry {
-    margin-top: 14px;
-    height: 36px;
-    padding: 0 18px;
-    border: none;
-    border-radius: 8px;
-    background: #09616F;
-    color: #FFFFFF;
-    font-size: 12.5px;
-    font-weight: 600;
-    cursor: pointer;
-}
-.meet_loader_retry:hover {
-    background: #0B7282;
-}
-""")
-    css = asset("makepad_platform/full_canvas.css")
     workers = ""
     for name in ("audio_worklet", "web_worker"):
         path = f"makepad_platform/{name}.js"
@@ -340,6 +370,8 @@ await MeetWasmWebGL.boot({{
     options: {json.dumps(options)},
 }});
 """)
+    # Inline LOADER_CSS directly inside index.html so deep links paint with zero
+    # external stylesheet round-trip and can never collide with stale proxy caches.
     replace_text(dist / "index.html", f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -347,8 +379,8 @@ await MeetWasmWebGL.boot({{
 <base href="/wasm/">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#EEF2F7">
-<title>HAgency Meeting</title>
-<link rel="stylesheet" href="{css}">
+<title>HAgency Meet</title>
+<style>{LOADER_CSS}</style>
 <link rel="preload" href="{asset(wasm)}" as="fetch" type="application/wasm" crossorigin>
 <link rel="modulepreload" href="{host_url}">
 <script type="module" src="{asset('meet_boot.js')}"></script>
@@ -358,11 +390,12 @@ await MeetWasmWebGL.boot({{
 <div class="canvas_loader" role="status" aria-live="polite">
   <div class="meet_loader_card">
     <div class="meet_loader_mark" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span></div>
-    <h1 class="meet_loader_title">HAgency Meeting</h1>
+    <div class="meet_loader_eyebrow">HAgency · HVox</div>
+    <h1 class="meet_loader_title">HAgency Meet</h1>
     <div class="meet_loader_room" hidden></div>
     <div class="meet_loader_track"><div class="meet_loader_bar"></div></div>
     <div class="meet_loader_meta">
-      <span class="meet_loader_stage">正在加载 WebGL2 实时音视频引擎…</span>
+      <span class="meet_loader_stage">正在连接高清音视频通道…</span>
       <span class="meet_loader_pct">6%</span>
     </div>
     <div class="meet_loader_error" hidden></div>

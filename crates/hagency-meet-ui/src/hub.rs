@@ -22,9 +22,9 @@ script_mod! {
                 let s = self.rect_size
                 let p = self.pos * s
                 let bg = Sdf2d.viewport(p)
-                bg.box(0.5,0.5,s.x-1.,s.y-1.,4.)
-                bg.fill_keep(#fff.mix(#xDDF0F2,self.down))
-                bg.stroke(#xC9D3E0.mix(#x09616F,max(self.hover,self.focus)),1.)
+                bg.box(0.5,0.5,s.x-1.,s.y-1.,7.)
+                bg.fill_keep(#fff.mix(#xF6FAFC,self.hover).mix(#xDDF0F2,self.down))
+                bg.stroke(#xDAE3EE.mix(#x09616F,max(self.hover,self.focus)),1.)
                 let g = Sdf2d.viewport(p)
                 g.box(s.x*0.5-22.,12.,44.,44.,6.)
                 g.fill(self.badge)
@@ -57,9 +57,9 @@ script_mod! {
                     }
                     server_badge := RoundedView{
                         width: Fit height: 30 padding: Inset{left: 12 right: 12} spacing: 7 align: Align{y: 0.5}
-                        draw_bg +: {color: #xDDF0F2 border_color: #xC9D3E0 border_size: 1 border_radius: 2.0}
-                        RoundedView{width: 7 height: 7 draw_bg +: {color: #x10B981 border_radius: 1.75}}
-                        server := Caption{text: "meet.hagency.org" text_overflow: TextOverflow.Ellipsis draw_text +: {color: #x09616F}}
+                        draw_bg +: {color: #xE4F3F5 border_color: #xC8E2E6 border_size: 1 border_radius: 7.5}
+                        RoundedView{width: 7 height: 7 draw_bg +: {color: #x10B981 border_radius: 2.0}}
+                        server := Caption{text: "meeting.hagency.org" text_overflow: TextOverflow.Ellipsis draw_text +: {color: #x09616F}}
                     }
                 }
                 columns := View {
@@ -74,7 +74,7 @@ script_mod! {
                             schedule := ActionCard{text: "预定会议" description: "安排时间与入会密码" draw_icon.svg: MeetGlyph.calendar_plus draw_bg +: {badge: #x5746AF}}
                             share := ActionCard{text: "共享屏幕" description: "快速投屏至会议室" draw_icon.svg: MeetGlyph.monitor_up draw_bg +: {badge: #x0E7460}}
                         }
-                        MeetPanel{
+                        pmi_card := MeetPanel{
                             View{height: Fit align: Align{y: 0.5}
                                 View{height: Fit flow: Down spacing: 6
                                     MeetNote{text: "个人固定会议号"}
@@ -92,7 +92,7 @@ script_mod! {
                         empty_card := MeetPanel {
                             height: 226 align: Center spacing: 12
                             RoundedView{width: 52 height: 52 align: Center
-                                draw_bg +: {color: #xEEF3F8 border_radius: 6.0}
+                                draw_bg +: {color: #xEEF3F8 border_radius: 7.0}
                                 Icon{icon_walk: Walk{width: 24 height: 24} draw_icon +: {svg: MeetGlyph.calendar color: #x64748B}}
                             }
                             empty := MeetTitle{width: Fit text: "暂无进行中或预定的会议" draw_text +: {text_style +: {font_size: 12}}}

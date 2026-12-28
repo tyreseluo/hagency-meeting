@@ -54,25 +54,25 @@ export function createMeetLoader(doc = globalThis.document, win = globalThis.win
     const isZh = !win?.navigator?.language || /^zh\b/i.test(win.navigator.language);
     const copy = isZh
         ? {
-              appTitle: "HAgency Meeting",
-              lobbyTitle: "正在进入会议大厅",
+              appTitle: "HAgency Meet",
+              lobbyTitle: "正在进入会议空间",
               roomPrefix: "会议号 ",
-              loading: "正在加载 WebGL2 实时音视频引擎…",
-              init: "正在初始化 GPU 渲染与声学管线…",
+              loading: "正在连接高清音视频通道…",
+              init: "正在准备画面与声场环境…",
               ready: "已就绪",
-              noWebgl2: "当前浏览器未开启 WebGL2，无法启动硬件加速会议界面",
-              failed: "引擎加载中断，请检查网络连接后重试",
+              noWebgl2: "当前浏览器未开启硬件加速（WebGL2），请开启后重试",
+              failed: "连接中断，请检查网络后重新加载",
               retry: "重新加载",
           }
         : {
-              appTitle: "HAgency Meeting",
-              lobbyTitle: "Entering Meeting Lobby",
+              appTitle: "HAgency Meet",
+              lobbyTitle: "Joining Meeting Space",
               roomPrefix: "Room ",
-              loading: "Loading WebGL2 real-time media engine…",
-              init: "Initializing GPU renderer & audio pipeline…",
+              loading: "Connecting HD voice & video…",
+              init: "Preparing stage & audio engine…",
               ready: "Ready",
-              noWebgl2: "WebGL2 is disabled or unavailable in this browser",
-              failed: "Failed to load meeting engine. Check your connection and retry.",
+              noWebgl2: "Hardware acceleration (WebGL2) is unavailable in this browser",
+              failed: "Connection interrupted. Please check your network and reload.",
               retry: "Reload",
           };
     const q = (sel) => root?.querySelector?.(sel) || null;

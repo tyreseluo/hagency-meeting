@@ -17,7 +17,7 @@ script_mod! {
     mod.widgets.MeetToast = View {
         width: Fill height: Fill visible: false align: Align{x: 0.5} padding: Inset{top: 12 left: 12 right: 12}
         RoundedView{width: Fit height: Fit padding: 12 spacing: 8 align: Align{y: 0.5}
-            draw_bg +: {color: #x1B2636F5 border_radius: 3.0 border_size: 1 border_color: #x45546B}
+            draw_bg +: {color: #x172131F5 border_radius: 5.5 border_size: 1 border_color: #x3B4B62}
             success := mod.widgets.Icon{icon_walk: Walk{width: 16 height: 16} draw_icon +: {svg: mod.widgets.MeetGlyph.check color: #x34D399}}
             warning := Label{padding: 0 text: "!" visible: false draw_text +: {color: #xFBBF24}}
             toast_text := Label{padding: 0 max_lines: 3 text_overflow: TextOverflow.Ellipsis draw_text +: {color: #xEDF2FA text_style +: {font_size: 11}}}
@@ -27,16 +27,16 @@ script_mod! {
         height: 48 margin: 0 padding: Inset{left: 8 right: 8}
         draw_text +: {
             text_style +: {font_size: 11}
-            color: #x202B3C color_hover: #x09616F color_focus: #x09616F color_down: #x074E59
+            color: #x1E293B color_hover: #x09616F color_focus: #x09616F color_down: #x074E59
         }
         draw_bg +: {
-            border_radius: 3.0
+            border_radius: 4.5
             pixel: fn() {
                 let s = self.rect_size
                 let g = Sdf2d.viewport(self.pos * s)
                 g.box(0.5,0.5,s.x-1.,s.y-1.,self.border_radius)
-                g.fill_keep(#xE3EAF3.mix(#xD7E0EC,self.hover).mix(#xDDF0F2,self.down))
-                g.stroke(#xC9D3E0.mix(#x09616F,max(self.hover,self.focus)),1.)
+                g.fill_keep(#xF4F7FB.mix(#xE8EEF6,self.hover).mix(#xDCECEF,self.down))
+                g.stroke(#xD2DCE8.mix(#x09616F,max(self.hover,self.focus)),1.)
                 return g.result
             }
         }
@@ -45,8 +45,8 @@ script_mod! {
         height: 48 margin: 0 padding: Inset{left: 10 right: 10}
         draw_text +: {color: #fff color_hover: #fff color_down: #fff color_focus: #fff text_style: theme.font_bold {font_size: 11}}
         draw_bg +: {
-            border_radius: 3.0 border_size: 0
-            color: #x09616F color_default: #x09616F color_hover: #x0B7282 color_down: #x074E59 color_focus: #x074E59
+            border_radius: 4.5 border_size: 0
+            color: #x09616F color_default: #x09616F color_hover: #x0B7687 color_down: #x074E59 color_focus: #x074E59
         }
     }
     mod.widgets.MeetDanger = mod.widgets.MeetPrimary {
@@ -54,44 +54,45 @@ script_mod! {
     }
     mod.widgets.MeetToggle = Toggle {
         margin: 0
-        draw_text +: {color: #x202B3C color_hover: #x09616F color_active: #x09616F color_focus: #x09616F text_style +: {font_size: 11}}
+        draw_text +: {color: #x1E293B color_hover: #x09616F color_active: #x09616F color_focus: #x09616F text_style +: {font_size: 11}}
         draw_bg +: {color_active: #x09616F border_color_active: #x09616F mark_color_active: #fff}
     }
     mod.widgets.MeetInput = TextInputFlat {
+        align: Align{y: 0.5}
         draw_text +: {
-            color: #x202B3C color_hover: #x202B3C color_focus: #x202B3C color_down: #x202B3C
-            color_empty: #x5A677A color_empty_hover: #x5A677A color_empty_focus: #x5A677A
+            color: #x0F172A color_hover: #x0F172A color_focus: #x0F172A color_down: #x0F172A
+            color_empty: #x64748B color_empty_hover: #x64748B color_empty_focus: #x94A3B8
         }
         draw_bg +: {
             pixel: fn() {
                 let s = self.rect_size
                 let g = Sdf2d.viewport(self.pos * s)
-                g.box(0.75,0.75,s.x-1.5,s.y-1.5,3.)
-                g.fill_keep(#xE3EAF3.mix(#xD7E0EC,self.hover).mix(#fff,self.focus))
-                g.stroke(#xC9D3E0.mix(#x09616F,max(self.hover,self.focus)),1.+0.5*self.focus)
+                g.box(0.75,0.75,s.x-1.5,s.y-1.5,4.5)
+                g.fill_keep(#xF8FAFC.mix(#xFFFFFF,max(self.hover,self.focus)))
+                g.stroke(#xCBD5E1.mix(#x09616F,max(self.hover,self.focus)),1.+0.5*self.focus)
                 return g.result
             }
         }
-        width: Fill height: 46 margin: 0
-        padding: Inset{left: 12 right: 12 top: 12 bottom: 8}
+        width: Fill height: 44 margin: 0
+        padding: Inset{left: 13 right: 13 top: 0 bottom: 0}
     }
     mod.widgets.MeetTitle = Label {
         width: Fill padding: 0 max_lines: 1 flow: Right text_overflow: TextOverflow.Ellipsis
-        draw_text +: {color: #x202B3C text_style: theme.font_bold{font_size: 15}}
+        draw_text +: {color: #x0F172A text_style: theme.font_bold{font_size: 15}}
     }
     mod.widgets.MeetNote = Label {
         width: Fill padding: 0
-        draw_text +: {text_style +: {font_size: 10.5} color: #x5A677A}
+        draw_text +: {text_style +: {font_size: 10.5} color: #x64748B}
     }
     mod.widgets.MeetPanel = RoundedView{
         width: Fill height: Fit flow: Down padding: 18 spacing: 10
-        draw_bg +: {color: #fff border_radius: 4.0 border_size: 1 border_color: #xC9D3E0}
+        draw_bg +: {color: #fff border_radius: 7.0 border_size: 1 border_color: #xDAE3EE}
     }
     mod.widgets.MeetStatus = RoundedView {
         width: Fit height: 26 padding: Inset{left: 10 right: 10} spacing: 7
-        draw_bg +: {color: #xDDF0F2 border_radius: 3.0} align: Align{y: 0.5}
-        dot := RoundedView{width: 8 height: 8 draw_bg +: {color: #x3B82F6 border_radius: 2.0}}
-        status := mod.widgets.MeetNote{width: Fit text: "待开始" draw_text +: {color: #x202B3C}}
+        draw_bg +: {color: #xE4F3F5 border_radius: 6.5} align: Align{y: 0.5}
+        dot := RoundedView{width: 7 height: 7 draw_bg +: {color: #x3B82F6 border_radius: 2.0}}
+        status := mod.widgets.MeetNote{width: Fit text: "待开始" draw_text +: {color: #x0F172A}}
     }
 }
 

@@ -41,7 +41,7 @@ script_mod! {
         width: Fill height: Fill flow: Overlay show_bg: true
         draw_bg +: {
             frame_tex: texture_2d(float)
-            corner: instance(4.0) aspect: instance(0.0)
+            corner: instance(6.5) aspect: instance(0.0)
             is_share: instance(0.0)
             level: instance(0.0)
             zoom: instance(1.0)
@@ -49,7 +49,7 @@ script_mod! {
             pixel: fn() {
                 let s = self.rect_size
                 let sdf = Sdf2d.viewport(self.pos * s)
-                let background = #x1B2636.mix(#x101722,self.pos.y)
+                let background = #x172130.mix(#x0D131D,self.pos.y)
                 let mut ink = background
                 if self.aspect > 0.0 {
                     let ratio = s.x / max(s.y,1.) / self.aspect
@@ -81,7 +81,7 @@ script_mod! {
             identity := RoundedView {
                 width: Fit height: Fit padding: Inset{left: 10 right: 10 top: 5 bottom: 5}
                 spacing: 6 align: Align{y: 0.5}
-                draw_bg +: {color: #x101722D9 border_radius: 3.0}
+                draw_bg +: {color: #x0F1722DE border_radius: 4.5}
                 mic_dot := View{
                     width: 8 height: 8 show_bg: true
                     draw_bg +: {
@@ -101,7 +101,7 @@ script_mod! {
         agent_corner := View{width: Fill height: Fill align: Align{x: 1.0 y: 1.0} padding: 9
             agent_badge := RoundedView{
                 visible: false width: Fit height: 24 spacing: 3 align: Align{y: 0.5} padding: Inset{left: 6 right: 6}
-                draw_bg +: {color: #x102A33DD border_radius: 4.0}
+                draw_bg +: {color: #x102A33E0 border_radius: 4.5}
                 mod.widgets.Icon{icon_walk: Walk{width: 13 height: 13} draw_icon +: {svg: mod.widgets.MeetGlyph.sparkles color: #x72D3DF}}
                 agent_count := Label{padding: 0 draw_text +: {color: #x72D3DF text_style: theme.font_bold{font_size: 10}}}
                 agent_suffix := Label{padding: 0 text: "Agent" draw_text +: {color: #x72D3DF text_style +: {font_size: 10}}}

@@ -832,7 +832,7 @@ test("custom Wasm loader formats room deep links, tracks monotonic progress, and
         location: { pathname: "/j/844128025", search: "" },
     };
     const loader = createMeetLoader(doc, win);
-    assert.equal(nodes[".meet_loader_title"].textContent, "正在进入会议大厅");
+    assert.equal(nodes[".meet_loader_title"].textContent, "正在进入会议空间");
     assert.equal(nodes[".meet_loader_room"].textContent, "会议号 844-128-025");
     assert.equal(nodes[".meet_loader_room"].hidden, false);
     assert.equal(nodes[".meet_loader_pct"].textContent, "6%");
