@@ -26,7 +26,10 @@ fn quality(e: &Value) -> UiNetworkQuality {
 impl App {
     pub(super) fn sync_media(&self, cx: &mut Cx) {
         let st = &self.state;
-        self.stage(cx, |s, cx| s.set_media(cx, st.mic, st.camera, st.sharing));
+        self.stage(cx, |s, cx| {
+            s.set_media(cx, st.mic, st.camera, st.sharing);
+            s.set_screen_share_audio(cx, st.share_audio, st.screen_audio);
+        });
         self.lobby(cx, |v, cx| v.set_devices_enabled(cx, st.mic, st.camera));
     }
 
@@ -60,6 +63,8 @@ impl App {
                     })
                     .collect();
                 let code = string(&e["code"]);
+                self.state
+                    .remember_passcode(code, string(&e["saved_passcode"]));
                 if code.is_empty() {
                     self.hub(cx);
                 } else if self.open_lobby(cx, code, None, true) {
@@ -76,7 +81,12 @@ impl App {
                 }
             }
             "meetings_listed" => {
-                if let Ok(list) = serde_json::from_value(e["meetings"].take()) {
+                if let Ok(mut list) =
+                    serde_json::from_value::<Vec<MeetingInfo>>(e["meetings"].take())
+                {
+                    for item in &mut list {
+                        self.state.restore_passcode(item);
+                    }
                     if let Some(mut hub) =
                         self.ui.widget(cx, ids!(hub)).borrow_mut::<MeetingHubView>()
                     {
@@ -90,6 +100,14 @@ impl App {
                     return;
                 };
 
+                if let Some(pin) = &m.passcode {
+                    self.state.remember_passcode(&m.meeting_code, pin);
+                }
+                if let Some(pin) = &m.host_passcode {
+                    self.state
+                        .host_passcodes
+                        .insert(m.meeting_code.clone(), pin.clone());
+                }
                 self.busy_done(cx);
                 if std::mem::take(&mut self.state.quick) {
                     if self.open_lobby(cx, &m.meeting_code, m.passcode.as_deref(), false) {
@@ -164,6 +182,7 @@ impl App {
                 self.state.mic = e["microphone"] == true;
                 self.state.camera = e["camera"] == true;
                 self.state.sharing = e["sharing"] == true;
+                self.state.screen_audio = self.state.sharing && e["screen_audio"] == true;
                 self.sync_media(cx);
             }
             "devices_updated" => self.lobby(cx, |v, cx| {
@@ -222,15 +241,20 @@ impl App {
         match msg {
             Server::Welcome {
                 self_peer_id,
-                meeting,
+                mut meeting,
                 participants,
                 ..
             } => {
                 self.state.own = self_peer_id;
                 self.state.peers = participants;
                 self.page(cx, Page::Stage);
+                self.state.restore_passcode(&mut meeting);
+                let host_pin = self.state.host_passcodes.get(&meeting.meeting_code);
                 self.stage(cx, |s, cx| {
                     s.set_meeting(cx, meeting);
+                    if let Some(pin) = host_pin {
+                        s.set_host_passcode(cx, Some(pin));
+                    }
                     s.set_local_peer(cx, &self.state.own);
                     s.set_personal_agents(cx, self.state.agents.clone());
                 });
@@ -401,5 +425,152 @@ impl App {
             s.set_participants(cx, self.state.peers.clone());
         });
         self.bind_videos(cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use makepad_widgets::test_cx::{checkout_test_cx, on_test_cx};
+
+    fn register(vm: &mut ScriptVm) {
+        makepad_widgets::script_mod(vm);
+        hagency_meet_ui::script_mod(vm);
+    }
+
+    fn test_app(cx: &mut Cx) -> App {
+        let ui = cx.with_vm(|vm| {
+            let view = script_eval!(vm, {use mod.widgets.* View{hub := MeetingHubView{} stage := MeetingStageView{}}});
+            WidgetRef::script_from_value(vm, view)
+        });
+        App {
+            ui,
+            state: Session::default(),
+        }
+    }
+
+    fn click(cx: &mut Cx, view: WidgetRef, id: LiveId) -> Action {
+        let uid = view.button(cx, &[id]).widget_uid();
+        let click = cx.capture_actions(|cx| {
+            cx.widget_action(uid, ButtonAction::Clicked(KeyModifiers::default()))
+        });
+        let actions = cx.capture_actions(|cx| {
+            view.handle_event(cx, &Event::Actions(click), &mut Scope::empty())
+        });
+        actions
+            .iter()
+            .find_map(|a| a.downcast_ref::<Action>())
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn saved_and_entered_guest_pins_stay_scoped_to_their_rooms() {
+        on_test_cx(|| {
+            let mut cx = checkout_test_cx(register);
+            let mut app = test_app(&mut cx);
+            let first = MeetingCode::from_prefix8("12345678").unwrap();
+            let second = MeetingCode::from_prefix8("22345678").unwrap();
+            app.receive(
+                &mut cx,
+                json!({
+                    "v":1, "session_gen":0, "evt":"init", "code":first.formatted(),
+                    "display_name":"Guest", "saved_passcode":"012345"
+                }),
+            );
+            app.reset(&mut cx, false);
+            assert!(app.open_lobby(&mut cx, second.digits(), None, false));
+            app.join(&mut cx, "invalid", false);
+            assert!(!app.state.passcodes.contains_key(second.digits()));
+            app.join(&mut cx, "654321", false);
+            assert_eq!(app.state.passcodes[first.digits()], "012345");
+            assert_eq!(app.state.passcodes[second.digits()], "654321");
+        });
+    }
+
+    #[test]
+    fn share_audio_tracks_capture_feedback_and_resets_between_rooms() {
+        on_test_cx(|| {
+            let mut cx = checkout_test_cx(register);
+            let mut app = test_app(&mut cx);
+            let button = app.ui.widget(&cx, ids!(stage.share_audio_btn));
+            assert!(app.state.share_audio);
+            for (active, label) in [(true, "电脑声音: 开"), (false, "电脑声音: 未采集")]
+            {
+                app.receive(
+                    &mut cx,
+                    json!({
+                        "v":1, "session_gen":0, "evt":"local_media_changed",
+                        "sharing":true, "screen_audio":active
+                    }),
+                );
+                assert_eq!(button.text(), label);
+                assert!(app.state.share_audio);
+            }
+            let actions = cx.capture_actions(|cx| cx.action(Action::SetScreenShareAudio(false)));
+            app.actions(&mut cx, &actions);
+            assert_eq!(button.text(), "电脑声音: 关");
+            assert!(!app.state.share_audio);
+            app.reset(&mut cx, true);
+            assert!(app.state.share_audio && !app.state.screen_audio);
+        });
+    }
+
+    #[test]
+    fn quick_meeting_invite_keeps_only_guest_pin_after_redacted_welcome() {
+        on_test_cx(|| {
+            let mut cx = checkout_test_cx(register);
+            let mut app = test_app(&mut cx);
+            app.state.name = "Alice".into();
+            app.state.quick = true;
+            let code = MeetingCode::from_prefix8("12345678").unwrap();
+            let mut room = json!({
+                "meeting_id":"quick", "meeting_code":code.digits(), "formatted_code":code.formatted(),
+                "title":"Review", "host_display_name":"Alice", "status":"live",
+                "guest_join_policy":"passcode_direct", "locked":false, "guest_screen_share_allowed":true,
+                "has_passcode":true, "passcode":"012345", "has_host_passcode":true, "host_passcode":"987654",
+                "join_url":format!("https://meeting.hagency.org/j/{}", code.digits()),
+                "deep_link_url":"", "participant_count":1
+            });
+            app.receive(
+                &mut cx,
+                json!({"v":1,"session_gen":0,"evt":"meeting_created","meeting":room}),
+            );
+            assert_eq!(app.state.host_passcodes[code.digits()], "987654");
+            room["passcode"] = Value::Null;
+            room["host_passcode"] = Value::Null;
+            app.server(
+                &mut cx,
+                Server::Welcome {
+                    self_peer_id: "alice".into(),
+                    meeting: serde_json::from_value(room.clone()).unwrap(),
+                    participants: vec![],
+                    ice_servers: vec![],
+                },
+            );
+            let stage = app.ui.widget(&cx, ids!(stage));
+            let Action::ShareInviteToMatrixRoom { meeting } = click(&mut cx, stage, id!(invite))
+            else {
+                panic!("missing stage invite");
+            };
+            let text = invitation(&meeting);
+            assert!(text.contains("会议密码：012345"));
+            assert!(text.contains("Passcode: 012345"));
+            assert!(!text.contains("987654"));
+            assert!(meeting.host_passcode.is_none());
+
+            app.reset(&mut cx, true);
+            app.receive(
+                &mut cx,
+                json!({
+                    "v":1, "session_gen":1, "evt":"meetings_listed", "meetings":[room]
+                }),
+            );
+            let hub = app.ui.widget(&cx, ids!(hub));
+            let Action::EnterActiveMeeting(item) = click(&mut cx, hub, id!(join_now)) else {
+                panic!("missing feed meeting");
+            };
+            assert_eq!(invitation(&item), text);
+        });
     }
 }

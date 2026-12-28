@@ -9,7 +9,7 @@ impl App {
         if self.ui.button(cx, ids!(confirm)).clicked(actions) {
             self.ui.widget(cx, ids!(banner)).set_visible(cx, false);
             match std::mem::take(&mut self.state.prompt) {
-                Prompt::Share => self.send(cx, "start_screen_share", json!({})),
+                Prompt::Share => self.start_screen_share(cx),
                 Prompt::Unlock => self.send(cx, "unlock_audio", json!({})),
                 Prompt::Copy(text) => self.send(cx, "copy_text", json!({"text":text})),
                 Prompt::Unmute => self.send(cx, "set_mic", json!({"enabled":true})),
@@ -35,6 +35,13 @@ impl App {
         }
         &self.state.name
     }
+    fn start_screen_share(&self, cx: &mut Cx) {
+        self.send(
+            cx,
+            "start_screen_share",
+            json!({"share_audio": self.state.share_audio}),
+        );
+    }
     fn share(&mut self, cx: &mut Cx) {
         if self
             .state
@@ -46,7 +53,7 @@ impl App {
             self.sync_media(cx);
             self.notice(cx, "已向演示者申请接替共享", false);
         } else {
-            self.send(cx, "start_screen_share", json!({}));
+            self.start_screen_share(cx);
         }
     }
     fn action(&mut self, cx: &mut Cx, action: Action) {
@@ -61,6 +68,7 @@ impl App {
                     .borrow_mut::<JoinMeetingDialogView>()
                 {
                     v.prepare(cx, &self.state.name, share_screen_immediately);
+                    v.set_screen_share_audio(cx, self.state.share_audio);
                 }
             }
             Action::JoinDirect {
@@ -196,6 +204,14 @@ impl App {
                 self.share(cx)
             }
             Action::SetScreenSharing(false) => self.send(cx, "stop_screen_share", json!({})),
+            Action::SetScreenShareAudio(enabled) => {
+                self.state.share_audio = enabled;
+                self.state.screen_audio &= enabled;
+                self.stage(cx, |s, cx| {
+                    s.set_screen_share_audio(cx, enabled, self.state.screen_audio)
+                });
+                self.send(cx, "set_share_audio", json!({"enabled": enabled}));
+            }
             Action::SetScreenShareQuality(mode) => {
                 self.state.quality = mode;
                 let mode = match mode {

@@ -608,6 +608,33 @@ fn timeline_state_is_scoped_and_ended_cards_cannot_join() {
 }
 
 #[test]
+fn dialog_back_arrows_close_from_header_and_submit_spans_content() {
+    on_test_cx(|| {
+        for schedule in [false, true] {
+            let mut s = Scene::new(|vm| {
+                if schedule {
+                    script_eval!(vm,{use mod.widgets.* ScheduleMeetingDialogView{}})
+                } else {
+                    script_eval!(vm,{use mod.widgets.* JoinMeetingDialogView{}})
+                }
+            });
+            s.draw(400., 520.);
+            let back = s.rect(id!(cancel));
+            let title = s.rect(id!(dialog_title));
+            assert_eq!(s.button_icon(id!(cancel)), "arrow-left.svg");
+            assert_eq!(back.size, dvec2(36., 36.));
+            assert!(back.pos.x + back.size.x < title.pos.x);
+            assert!((back.center().y - title.center().y).abs() < 1.);
+            assert_eq!(s.rect(id!(submit)).size, dvec2(352., 42.));
+            assert!(matches!(
+                emitted(&s.pointer_click(back.center())),
+                Some(MeetUiAction::CloseModalDialog)
+            ));
+        }
+    });
+}
+
+#[test]
 fn smart_clipboard_explicit_fill_and_share_join() {
     on_test_cx(|| {
         let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* JoinMeetingDialogView{}}));
@@ -627,6 +654,11 @@ fn smart_clipboard_explicit_fill_and_share_join() {
 
         s.draw(390., 844.);
         assert!(s.root.widget(&s.cx, ids!(hint_row)).visible());
+        assert!(s.root.check_box(&s.cx, ids!(share_audio_on)).active(&s.cx));
+        assert!(matches!(
+            emitted(&s.pointer_click(s.rect(id!(share_audio_on)).center())),
+            Some(MeetUiAction::SetScreenShareAudio(false))
+        ));
         s.draw(400., 520.);
         let camera = s.rect(id!(camera_on));
         assert!(camera.pos.y + camera.size.y <= s.rect(id!(submit)).pos.y);
@@ -1081,9 +1113,11 @@ fn pre_join_studio_centers_and_never_clips_desktop_actions() {
             assert!(
                 preview.size.y <= 340. && (preview.size.x / preview.size.y - 16. / 9.).abs() < 0.01
             );
-            assert_eq!(cancel.size, dvec2(96., 42.));
-            assert_eq!(enter.size.y, 42.);
-            assert!(enter.pos.y + 42. <= h && cancel.pos.y + 42. <= h);
+            assert_eq!(cancel.size, dvec2(36., 36.));
+            assert_eq!(s.button_icon(id!(cancel)), "arrow-left.svg");
+            assert!(cancel.pos.x + cancel.size.x < s.rect(id!(heading)).pos.x);
+            assert_eq!(enter.size, dvec2(form.size.x - 44., 42.));
+            assert!(enter.pos.y + 42. <= h && cancel.pos.y < enter.pos.y);
             if w >= 760. {
                 let heading = s.rect(id!(heading));
                 assert!(
@@ -1103,6 +1137,10 @@ fn pre_join_studio_centers_and_never_clips_desktop_actions() {
             .unwrap()
             .set_meeting_code(&mut s.cx, "");
         assert!(!s.root.widget(&s.cx, ids!(meeting_code_badge)).visible());
+        assert!(matches!(
+            emitted(&s.pointer_click(s.rect(id!(cancel)).center())),
+            Some(MeetUiAction::CancelPreJoin)
+        ));
     });
 }
 
@@ -1252,6 +1290,56 @@ fn solo_host_dissolves_and_multi_host_can_leave_without_ending() {
 fn source(id: &str, display: bool) -> ScreenShareSource {
     ScreenShareSource::new(id, format!("Source {id}"), display)
 }
+#[test]
+fn share_audio_picker_and_banner_follow_capture_feedback() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingStageView{}}));
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_screen_share_sources(
+                &mut s.cx,
+                vec![source("desktop", true), source("editor", false)],
+            );
+        s.click(id!(share));
+        s.draw(1120., 720.);
+        let toggle = s.root.check_box(&s.cx, ids!(share_audio_toggle));
+        assert!(toggle.active(&s.cx));
+        assert!(matches!(
+            emitted(&s.pointer_click(s.rect(id!(share_audio_toggle)).center())),
+            Some(MeetUiAction::SetScreenShareAudio(false))
+        ));
+        assert!(!toggle.active(&s.cx));
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_media(&mut s.cx, false, false, true);
+        s.draw(1120., 720.);
+        let button = s.root.widget(&s.cx, ids!(share_audio_btn));
+        assert_eq!(button.text(), "电脑声音: 关");
+        assert!(matches!(
+            emitted(&s.pointer_click(s.rect(id!(share_audio_btn)).center())),
+            Some(MeetUiAction::SetScreenShareAudio(true))
+        ));
+        assert!(toggle.active(&s.cx));
+        assert_eq!(button.text(), "电脑声音: 未采集");
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_screen_share_audio(&mut s.cx, true, true);
+        assert_eq!(button.text(), "电脑声音: 开");
+        s.draw(320., 760.);
+        assert_eq!(button.text(), "声音开");
+        assert!(s.rect(id!(stop_share_banner_btn)).pos.x + 84. <= 320.);
+        assert!(matches!(
+            emitted(&s.pointer_click(s.rect(id!(share_audio_btn)).center())),
+            Some(MeetUiAction::SetScreenShareAudio(false))
+        ));
+        assert_eq!(button.text(), "声音关");
+        assert!(!toggle.active(&s.cx));
+    });
+}
+
 #[test]
 fn source_picker_selects_exact_target_and_stops_from_banner() {
     on_test_cx(|| {
@@ -2563,7 +2651,10 @@ fn lucide_assets_are_embedded_and_render_on_mobile_and_desktop() {
                 );
                 let svg = std::str::from_utf8(bytes).unwrap();
                 let stroke = match *name {
-                    "layout-grid.svg" | "layout-spotlight.svg" | "picture-in-picture-2.svg" => "2",
+                    "arrow-left.svg"
+                    | "layout-grid.svg"
+                    | "layout-spotlight.svg"
+                    | "picture-in-picture-2.svg" => "2",
                     _ => "1.75",
                 };
                 assert!(svg.contains(r#"viewBox="0 0 24 24""#));
@@ -3320,6 +3411,7 @@ fn source_grid_renders_preview_selects_quality_and_double_clicks() {
                 id!(quality_auto),
                 id!(quality_720p),
                 id!(refresh_sources),
+                id!(share_audio_toggle),
                 id!(close_sources),
                 id!(start_share),
             ] {

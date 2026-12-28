@@ -25,6 +25,7 @@ mod stage_style;
 mod timeline;
 mod video;
 
+pub use common::invite_text;
 pub use dialogs::*;
 pub use hub::*;
 pub use lobby::*;
@@ -217,6 +218,7 @@ pub enum MeetUiAction {
     SetMicrophone(bool),
     SetCamera(bool),
     SetScreenSharing(bool),
+    SetScreenShareAudio(bool),
     RefreshScreenShareSources,
     SetScreenShareQuality(ScreenShareQualityMode),
     SetHandRaised(bool),

@@ -1,4 +1,4 @@
-use hagency_meet_proto::{MeetingInfo, MeetingStatus};
+use hagency_meet_proto::{format_invite_text, InviteLocale, MeetingInfo, MeetingStatus};
 use makepad_widgets::*;
 
 pub const WIDE: f64 = 760.0;
@@ -40,6 +40,16 @@ script_mod! {
                 return g.result
             }
         }
+    }
+    mod.widgets.MeetBackBtn = mod.widgets.MeetButton{
+        width: 36 height: 36 padding: 0 spacing: 0 align: Center text: "" a11y_name: "返回"
+        icon_walk: Walk{width: 18 height: 18}
+        draw_icon +: {svg: mod.widgets.MeetGlyph.arrow_left color: #x1E293B}
+        animator +: {hover +: {
+            off +: {apply +: {draw_icon: {color: #x1E293B}}}
+            on +: {apply +: {draw_icon: {color: #x09616F}}}
+            down +: {apply +: {draw_icon: {color: #x074E59}}}
+        }}
     }
     mod.widgets.MeetPrimary = ButtonPrimary{
         height: 48 margin: 0 padding: Inset{left: 10 right: 10}
@@ -111,16 +121,11 @@ pub fn status(cx: &mut Cx, row: &WidgetRef, state: MeetingStatus, count: usize) 
 }
 
 pub fn invite_text(meeting: &MeetingInfo) -> String {
-    let mut text = format!(
-        "{}\n会议号 {}\n{}",
-        meeting.title,
-        meeting.formatted_code,
-        hagency_meet_proto::strip_pwd_from_join_url(&meeting.join_url)
-    );
-    if let Some(pass) = &meeting.passcode {
-        text.push_str(&format!("\n入会密码 {pass}"));
-    }
-    text
+    format!(
+        "{}\n\n{}",
+        format_invite_text(meeting, InviteLocale::ZhCn),
+        format_invite_text(meeting, InviteLocale::EnUs)
+    )
 }
 
 pub fn copy_invite(cx: &mut Cx, meeting: &MeetingInfo) {

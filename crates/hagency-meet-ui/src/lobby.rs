@@ -108,7 +108,10 @@ script_mod! {
                 form := MeetPanel {
                     width: 340 padding: 22 spacing: 12
                     draw_bg +: {border_radius: 7.5}
-                    heading := MeetTitle {max_lines: 2 flow: Flow.Right{wrap: true} text: "入会准备" draw_text +: {text_style +: {font_size: 17}}}
+                    View{height: Fit align: Align{y: 0.5} spacing: 10
+                        cancel := MeetBackBtn{}
+                        heading := MeetTitle {max_lines: 2 flow: Flow.Right{wrap: true} text: "入会准备" draw_text +: {text_style +: {font_size: 17}}}
+                    }
                     meeting_code_badge := MeetNote {text: "" visible: false draw_text +: {color: #x09616F}}
                     View{height: Fit flow: Down spacing: 6
                         MeetNote{text: "参会昵称"}
@@ -121,10 +124,7 @@ script_mod! {
                     SolidView{width: Fill height: 1 draw_bg +: {color: #xDCE3EC}}
                     audio_on := MeetToggle{text: "入会时开启麦克风"}
                     video_on := MeetToggle{text: "入会时开启摄像头"}
-                    View{height: Fit spacing: 10
-                        cancel := MeetButton{width: 96 height: 42 text: "取消"}
-                        enter := MeetPrimary{width: Fill height: 42 text: "加入会议"}
-                    }
+                    enter := MeetPrimary{width: Fill height: 42 text: "加入会议"}
                 }
             }
         }

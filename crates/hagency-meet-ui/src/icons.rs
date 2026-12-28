@@ -4,6 +4,7 @@ use std::rc::Rc;
 script_mod! {
     use mod.prelude.widgets.*
     mod.widgets.MeetGlyph = {
+        arrow_left: crate_resource("self://resources/icons/arrow-left.svg")
         video: crate_resource("self://resources/icons/video.svg")
         video_off: crate_resource("self://resources/icons/video-off.svg")
         mic: crate_resource("self://resources/icons/mic.svg")
@@ -38,6 +39,10 @@ script_mod! {
 
 // Match the crate-qualified dependency, never a same-named host asset.
 pub(crate) const ICONS: &[(&str, &[u8])] = &[
+    (
+        "arrow-left.svg",
+        include_bytes!("../resources/icons/arrow-left.svg"),
+    ),
     ("video.svg", include_bytes!("../resources/icons/video.svg")),
     (
         "video-off.svg",

@@ -15,7 +15,10 @@ script_mod! {
     mod.widgets.JoinMeetingDialogView = set_type_default() do mod.widgets.JoinMeetingDialogViewBase {
         width: Fill height: Fill flow: Down padding: 24 spacing: 14 show_bg: true
         draw_bg +: {pixel: fn(){return #xFFFFFF}}
-        dialog_title := MeetTitle{text: "加入会议"}
+        View{height: Fit align: Align{y: 0.5} spacing: 10
+            cancel := MeetBackBtn{}
+            dialog_title := MeetTitle{text: "加入会议"}
+        }
         ScrollYView{width: Fill height: Fill flow: Down spacing: 10
             hint_row := RoundedView{visible: false height: Fit padding: 5 align: Align{y: 0.5}
                 draw_bg +: {color: #xDDF0F2 border_radius: 3.0}
@@ -39,20 +42,21 @@ script_mod! {
                 connect_audio := On{text: "自动连接音频"}
                 mic_on := On{text: "入会时开启麦克风"}
                 camera_on := MeetToggle{text: "入会时开启摄像头"}
+                share_audio_on := On{text: "共享电脑声音"}
             }
         }
         error_note := ErrorNote{}
-        View{height: Fit spacing: 10
-            cancel := MeetButton{width: 88 height: 40 text: "取消"}
-            submit := MeetPrimary{width: Fill height: 40 text: "加入会议" enabled: false}
-        }
+        submit := MeetPrimary{width: Fill height: 42 text: "加入会议" enabled: false}
     }
 
     mod.widgets.ScheduleMeetingDialogViewBase = #(ScheduleMeetingDialogView::register_widget(vm))
     mod.widgets.ScheduleMeetingDialogView = set_type_default() do mod.widgets.ScheduleMeetingDialogViewBase {
         width: Fill height: Fill flow: Down padding: 24 spacing: 14 show_bg: true
         draw_bg +: {pixel: fn(){return #xFFFFFF}}
-        MeetTitle{text: "预定会议"}
+        View{height: Fit align: Align{y: 0.5} spacing: 10
+            cancel := MeetBackBtn{}
+            dialog_title := MeetTitle{text: "预定会议"}
+        }
         ScrollYView{width: Fill height: Fill flow: Down spacing: 14
             Field{
                 MeetNote{text: "会议主题"}
@@ -81,10 +85,7 @@ script_mod! {
             matrix := MeetToggle{text: "同时发送到当前聊天室"}
         }
         error_note := ErrorNote{}
-        View{height: Fit spacing: 10
-            cancel := MeetButton{width: 88 height: 40 text: "取消"}
-            submit := MeetPrimary{width: Fill height: 40 text: "预定会议"}
-        }
+        submit := MeetPrimary{width: Fill height: 42 text: "预定会议"}
     }
 }
 
@@ -147,6 +148,10 @@ impl JoinMeetingDialogView {
     pub fn set_error(&mut self, cx: &mut Cx, msg: &str) {
         show_error(&mut self.view, cx, msg);
     }
+    pub fn set_screen_share_audio(&mut self, cx: &mut Cx, enabled: bool) {
+        self.check_box(cx, ids!(share_audio_on))
+            .set_active(cx, enabled, Animate::No);
+    }
     pub fn set_display_name(&mut self, cx: &mut Cx, name: &str) {
         self.widget(cx, ids!(display_name)).set_text(cx, name);
         self.validate(cx);
@@ -200,6 +205,9 @@ impl JoinMeetingDialogView {
         if self.button(cx, ids!(cancel)).clicked(a) {
             cx.action(MeetUiAction::CloseModalDialog);
             return;
+        }
+        if let Some(enabled) = self.check_box(cx, ids!(share_audio_on)).changed(a) {
+            cx.action(MeetUiAction::SetScreenShareAudio(enabled));
         }
         let input = self.text_input(cx, ids!(code));
         if self.button(cx, ids!(fill_code)).clicked(a) {

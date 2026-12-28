@@ -52,8 +52,9 @@ script_mod! {
             share_banner := RoundedView{
                 visible: false width: Fill height: 44 padding: Inset{left: 14 right: 8} align: Align{y: 0.5} spacing: 8
                 draw_bg +: {color: #x064E3B border_color: #x10B981 border_size: 1 border_radius: 5.0}
-                RoundedView{width: 8 height: 8 draw_bg +: {color: #x34D399 border_radius: 2.0}}
+                sharing_dot := RoundedView{width: 8 height: 8 draw_bg +: {color: #x34D399 border_radius: 2.0}}
                 sharing_label := Caption{width: Fill text: "您正在共享屏幕（参会成员均可实时查看）"}
+                share_audio_btn := StageButton{text: "电脑声音: 未采集" padding: Inset{left: 5 right: 5}}
                 share_quality_btn := StageButton{text: "自动 · 1080p60" padding: Inset{left: 8 right: 8} draw_text +: {color: #x72D3DF}}
                 stop_share_banner_btn := EndButton{height: 30 text: "停止共享"}
             }
@@ -322,7 +323,14 @@ script_mod! {
                     }
                 }
                 View{width: Fill height: Fit spacing: 8 align: Align{y: 0.5}
-                    StageNote{width: Fill text: "双击预览可直接共享"}
+                    share_audio_toggle := MeetToggle{
+                        text: "共享电脑声音"
+                        animator +: {active +: {default: @on}}
+                        draw_text +: {color: #xEDF2FA color_active: #x72D3DF color_hover: #fff color_focus: #fff}
+                    }
+                    View{width: Fill height: Fit
+                        source_hint := StageNote{width: Fill text: "双击预览可直接共享"}
+                    }
                     start_share := StagePrimary{width: 114 height: 42 text: "开始共享"}
                 }
             }
@@ -397,6 +405,8 @@ struct Stage {
     selected_source: Option<String>,
     source_click: Option<f64>,
     source_textures: HashMap<String, VideoTexture>,
+    share_audio: bool,
+    share_audio_active: bool,
     share_quality_mode: ScreenShareQualityMode,
     share_quality_tier: ScreenShareQualityTier,
     dock_layout: Option<(bool, bool, bool)>,
@@ -450,6 +460,8 @@ impl Default for Stage {
             selected_source: None,
             source_click: None,
             source_textures: HashMap::new(),
+            share_audio: true,
+            share_audio_active: false,
             share_quality_mode: Default::default(),
             share_quality_tier: Default::default(),
             dock_layout: Default::default(),
@@ -634,6 +646,7 @@ impl MeetingStageView {
                 self.show_drawer(cx, Drawer::Closed);
                 self.state = Stage {
                     flip: self.state.flip,
+                    share_audio: self.state.share_audio,
                     share_quality_mode: self.state.share_quality_mode,
                     share_quality_tier: self.state.share_quality_tier,
                     ..Default::default()
@@ -853,6 +866,9 @@ impl MeetingStageView {
         }
         self.state.camera = camera;
         self.state.sharing = sharing;
+        if !sharing {
+            self.set_screen_share_audio(cx, self.state.share_audio, false);
+        }
         self.widget(cx, ids!(share_banner)).set_visible(cx, sharing);
         if sharing && self.state.drawer == Drawer::Sources {
             self.show_drawer(cx, Drawer::Closed);
@@ -1482,6 +1498,8 @@ impl MeetingStageView {
                 self.state.sharing,
             );
             cx.action(MeetUiAction::SetCamera(self.state.camera));
+        } else if self.state.sharing && clicked(id!(share_audio_btn)) {
+            self.choose_share_audio(cx, !self.state.share_audio);
         } else if self.state.sharing && clicked(id!(share_quality_btn)) {
             self.cycle_quality(cx);
         } else if self.state.sharing && (clicked(id!(share)) || clicked(id!(stop_share_banner_btn)))
@@ -1570,7 +1588,9 @@ impl MeetingStageView {
         let h = size.y - safe.top - safe.bottom;
         self.toast.layout(cx, &self.view, w - 24.);
         self.widget(cx, ids!(sharing_label))
-            .set_visible(cx, w >= 440.);
+            .set_visible(cx, w >= 480.);
+        self.widget(cx, ids!(sharing_dot))
+            .set_visible(cx, w >= 360.);
         if self.is_source_picker_open() {
             self.layout_sources(cx, w, h);
         }
@@ -1578,7 +1598,10 @@ impl MeetingStageView {
             card.walk.width = Size::Fixed((w - 24.).clamp(0., 380.));
         }
         let compact = w < WIDE;
-        self.state.compact = compact;
+        if self.state.compact != compact {
+            self.state.compact = compact;
+            self.update_share_audio_label(cx);
+        }
         self.widget(cx, ids!(route))
             .set_visible(cx, is_mobile_width(w));
         self.widget(cx, ids!(flip)).set_visible(cx, self.state.flip);
