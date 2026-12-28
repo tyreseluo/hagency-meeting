@@ -486,7 +486,7 @@ impl Widget for PreJoinLobbyView {
         let preview = self.view(cx, ids!(preview));
         let camera = (self.camera.is_external() || self.check_box(cx, ids!(video_on)).active(cx))
             .then_some(&self.camera);
-        tile(cx, &preview, None, camera, false, false, Default::default());
+        tile(cx, &preview, None, camera, false, false, false);
         if let Some(v) = preview.borrow() {
             crate::video::set_identity(
                 cx,

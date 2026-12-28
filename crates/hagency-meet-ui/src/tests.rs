@@ -398,7 +398,14 @@ fn stage_layout_safe_areas_gallery_and_drag_zoom() {
                 let r = s.rect(id);
                 assert!(
                     r.size.x >= 48.
-                        && r.size.y >= if id == id!(leave) { 40. } else { 48. }
+                        && r.size.y
+                            >= if id == id!(leave) {
+                                40.
+                            } else if w < 560. {
+                                42.
+                            } else {
+                                48.
+                            }
                         && r.pos.x + r.size.x <= w
                         && r.pos.y + r.size.y <= h - 32.,
                     "{id} {r:?} {footer:?}"
@@ -426,10 +433,26 @@ fn stage_layout_safe_areas_gallery_and_drag_zoom() {
             );
         }
         let mut z = crate::video::Zoom::default();
-        z.change(main, main.center(), 10., dvec2(40., 60.));
-        assert_eq!(z.scale, 8.);
+        z.change(
+            main,
+            16. / 9.,
+            true,
+            false,
+            main.center(),
+            10.,
+            dvec2(40., 60.),
+        );
+        assert_eq!(z.scale, 4.);
         assert_eq!(z.offset, dvec2(40., 60.));
-        z.change(main, main.center(), 0.1, dvec2(0., 0.));
+        z.change(
+            main,
+            16. / 9.,
+            true,
+            false,
+            main.center(),
+            0.1,
+            dvec2(0., 0.),
+        );
         assert_eq!(z.offset, dvec2(0., 0.));
     });
 }
@@ -766,7 +789,7 @@ fn stage_drawer_controls_and_host_confirmation() {
         s.click(id!(members));
         s.draw(390., 844.);
         assert!(!s.root.widget(&s.cx, ids!(canvas)).visible());
-        assert_eq!(s.rect(id!(drawer)).size.x, 366.);
+        assert_eq!(s.rect(id!(drawer)).size.x, 378.);
         let first = s
             .root
             .widget(&s.cx, ids!(waiting_list))
@@ -1046,34 +1069,66 @@ fn shared_screen_pinch_tracks_both_fingers() {
         }
         s.draw(390., 844.);
         let center = s.rect(id!(main_tile)).center();
-        for (time, state, span, dx) in [
-            (1., TouchState::Start, 24., 0.),
-            (1.1, TouchState::Move, 48., 12.),
-        ] {
-            let point = |uid, offset| TouchPoint {
-                state,
-                abs: center + dvec2(dx + offset, 0.),
-                time,
-                uid,
-                rotation_angle: 0.,
-                force: 1.,
-                radius: Vec2d::default(),
-                handled: Cell::new(Area::Empty),
-                sweep_lock: Cell::new(Area::Empty),
-            };
+        let board = s.root.widget(&s.cx, ids!(board));
+        let zoom = || board.borrow::<crate::board::MeetBoard>().unwrap().zoom;
+        let touch = |s: &mut Scene, time, points: &[(u64, f64, TouchState)]| {
+            let touches = points
+                .iter()
+                .map(|&(uid, x, state)| TouchPoint {
+                    state,
+                    abs: center + dvec2(x, 0.),
+                    time,
+                    uid,
+                    rotation_angle: 0.,
+                    force: 1.,
+                    radius: Vec2d::default(),
+                    handled: Cell::new(Area::Empty),
+                    sweep_lock: Cell::new(Area::Empty),
+                })
+                .collect();
             let event = Event::TouchUpdate(TouchUpdateEvent {
                 time,
                 window_id: WindowId(1, 1),
                 modifiers: KeyModifiers::default(),
-                touches: vec![point(1, -span), point(2, span)],
+                touches,
             });
             s.root.handle_event(&mut s.cx, &event, &mut Scope::empty());
-        }
+        };
+        use TouchState::{Move, Start, Stop};
+        touch(&mut s, 0.9, &[(1, -2., Start), (2, 2., Start)]);
+        touch(&mut s, 1., &[(1, -24., Move), (2, 24., Move)]);
+        assert_eq!(zoom().scale, 1.);
+        // A third finger and reordered touches must not disturb the original pair.
+        touch(
+            &mut s,
+            1.1,
+            &[(3, 106., Start), (2, 60., Move), (1, -36., Move)],
+        );
+        assert_eq!(zoom().scale, 1.25);
+        assert_eq!(zoom().offset, dvec2(12., 0.));
+        touch(
+            &mut s,
+            1.2,
+            &[(1, -36., Stop), (2, 60., Move), (3, 106., Move)],
+        );
+        touch(&mut s, 1.3, &[(2, 60., Stop), (3, 106., Move)]);
+        touch(&mut s, 1.4, &[(3, -110., Move)]);
+        touch(&mut s, 1.5, &[(3, -110., Stop)]);
+        assert_eq!(zoom().scale, 1.25);
+        assert_eq!(zoom().offset, dvec2(12., 0.));
         s.draw(390., 844.);
-        let board = s.root.widget(&s.cx, ids!(board));
-        let zoom = board.borrow::<crate::board::MeetBoard>().unwrap().zoom;
-        assert_eq!(zoom.scale, 2.);
-        assert_eq!(zoom.offset, dvec2(12., 0.));
+        assert!(s.root.widget(&s.cx, ids!(zoom_reset_btn)).visible());
+        s.pointer_click(s.rect(id!(zoom_reset_btn)).center());
+        assert_eq!(zoom().scale, 1.);
+        touch(&mut s, 2., &[(1, -36., Start), (2, 36., Start)]);
+        touch(&mut s, 2.1, &[(1, -40., Move), (2, 40., Move)]);
+        touch(&mut s, 2.2, &[(1, -40., Stop), (2, 40., Stop)]);
+        assert!(zoom().scale > 1.);
+        s.pointer_click(center);
+        s.pointer_click(center);
+        assert_eq!(zoom().scale, 1.);
+        s.draw(390., 844.);
+        assert!(!s.root.widget(&s.cx, ids!(zoom_reset_btn)).visible());
     });
 }
 
@@ -1184,9 +1239,12 @@ fn stage_pills_and_dock_are_compact_and_centered() {
             let mode = s.rect(id!(mode));
             let copy = s.rect(id!(copy));
             let mini = s.rect(id!(mini));
-            assert!(mode.size.x < 130. && mini.size.x < 90. && mini.pos.x + mini.size.x <= w);
+            assert_eq!(s.root.widget(&s.cx, ids!(mini)).visible(), w >= 600.);
+            if w >= 600. {
+                assert_eq!(mini.size, dvec2(32., 28.));
+                assert!(mini.pos.x + mini.size.x <= w);
+            }
             assert_eq!(mode.size, dvec2(32., 28.));
-            assert_eq!(mini.size, dvec2(32., 28.));
             assert_eq!(copy.size.y, 28.);
             assert!(
                 copy.pos.x + copy.size.x <= header.pos.x + header.size.x,
@@ -1210,7 +1268,7 @@ fn stage_pills_and_dock_are_compact_and_centered() {
                     } else {
                         68.
                     },
-                    50.
+                    if w < 560. { 42. } else { 50. }
                 )
             );
             assert_eq!(
@@ -2019,7 +2077,6 @@ fn recording_toast_clean_invite_and_modal_takeover() {
             for id in [
                 id!(record_btn),
                 id!(copy),
-                id!(mini),
                 id!(rec_pill),
                 id!(hand),
                 id!(leave),
@@ -3308,7 +3365,7 @@ fn board_cards_fit_aspect_and_center_each_row() {
         for gallery in [false, true] {
             for n in 2..=if gallery { 9 } else { 6 } {
                 let cells: Vec<_> = (usize::from(!gallery)..n)
-                    .map(|i| crate::board::position(bounds, n, i, gallery))
+                    .map(|i| crate::board::position(bounds, n, i, gallery, false, false))
                     .collect();
                 for cell in &cells {
                     assert!((cell.size.x / cell.size.y - 16. / 9.).abs() < 0.02);
@@ -3558,7 +3615,7 @@ fn tiny_board_bounds_contain_every_card() {
         for gallery in [true, false] {
             for n in 1..=9 {
                 for i in 0..n {
-                    let cell = crate::board::position(bounds, n, i, gallery);
+                    let cell = crate::board::position(bounds, n, i, gallery, false, false);
                     assert!(cell.pos.x >= bounds.pos.x && cell.pos.y >= bounds.pos.y);
                     assert!(cell.size.x >= 0. && cell.size.y >= 0.);
                     assert!(
@@ -3640,13 +3697,16 @@ fn integrated_header_icons_and_drag_regions() {
             );
             assert!(title.pos.x + title.size.x <= w, "{w} {title:?}");
             assert_eq!(mode.size, dvec2(32., 28.));
-            assert_eq!(mini.size, mode.size);
+            assert_eq!(s.root.widget(&s.cx, ids!(mini)).visible(), w >= 600.);
+            if w >= 600. {
+                assert_eq!(mini.size, mode.size);
+                assert!(
+                    mode.pos.x + mode.size.x <= mini.pos.x && mini.pos.x + mini.size.x <= w,
+                    "{w}: {mode:?} {mini:?}"
+                );
+            }
             assert!(
-                mode.pos.x + mode.size.x <= mini.pos.x && mini.pos.x + mini.size.x <= w,
-                "{w}: {mode:?} {mini:?}"
-            );
-            assert!(
-                copy.pos.x + copy.size.x <= mode.pos.x || copy.pos.y + copy.size.y <= mode.pos.y,
+                copy.pos.x + copy.size.x <= mode.pos.x || mode.pos.y + mode.size.y <= copy.pos.y,
                 "{w}: {copy:?} {mode:?}"
             );
             if w >= 760. {
@@ -4034,5 +4094,280 @@ fn stage_external_video_routes_local_and_remote_screen_independently() {
             .set_media(&mut s.cx, false, false, false);
         stage.set_external_video_frame(&mut s.cx, "local", Some((camera, 480, 640)));
         s.assert_video(id!(main_tile), None, 0., false);
+    });
+}
+
+#[test]
+fn share_zoom_respects_letterbox_and_rotated_pan_bounds() {
+    use crate::video::Zoom;
+    let portrait = Rect {
+        pos: dvec2(6., 72.),
+        size: dvec2(366., 460.),
+    };
+    let aspect = 16. / 9.;
+    let mut zoom = Zoom::default();
+    zoom.change(
+        portrait,
+        aspect,
+        true,
+        false,
+        portrait.pos,
+        1.5,
+        dvec2(0., 10000.),
+    );
+    assert_eq!(zoom.offset.y, 0.);
+    for sign in [1., -1.] {
+        let corner = portrait.center() + portrait.size * (0.5 * sign);
+        zoom.change(
+            portrait,
+            aspect,
+            true,
+            false,
+            corner,
+            20.,
+            dvec2(sign, sign) * 10000.,
+        );
+        assert_eq!(zoom.scale, 4.);
+        let fit_y = portrait.size.y * aspect / portrait.size.x;
+        for (offset, size, fit) in [
+            (zoom.offset.x, portrait.size.x, 1.),
+            (zoom.offset.y, portrait.size.y, fit_y),
+        ] {
+            let uv = |p: f64| (p - 0.5 - offset / size) * fit / zoom.scale + 0.5;
+            assert!(uv(0.) >= -1e-9 && uv(1.) <= 1. + 1e-9);
+            assert!((uv(0.5) - 0.5).abs() < 0.5);
+        }
+    }
+    let glass = Rect {
+        pos: Vec2d::default(),
+        size: dvec2(390., 844.),
+    };
+    zoom.clamp_to(glass, aspect, true, true);
+    zoom.change(
+        glass,
+        aspect,
+        true,
+        true,
+        glass.center(),
+        0.1,
+        Vec2d::default(),
+    );
+    assert_eq!(zoom.scale, 1.);
+    assert_eq!(zoom.offset, Vec2d::default());
+    let drag = dvec2(26., -17.);
+    zoom.change(glass, aspect, true, true, glass.center(), 2., drag);
+    assert_eq!(zoom.offset, drag);
+    zoom.change(
+        glass,
+        aspect,
+        true,
+        true,
+        glass.center(),
+        10.,
+        dvec2(10000., -10000.),
+    );
+    assert_eq!(zoom.scale, 4.);
+    assert_eq!(zoom.offset.x, 585.);
+    assert!((zoom.offset.y + (4. * aspect * 390. - 844.) / 2.).abs() < 1e-8);
+    zoom.clamp_to(portrait, aspect, true, false);
+    assert!(zoom.offset.y.abs() < portrait.size.y / 2.);
+    zoom.change(glass, 0., true, true, glass.center(), 2., drag);
+    assert_eq!(zoom.scale, 1.);
+    assert_eq!(zoom.offset, Vec2d::default());
+}
+
+fn presentation_scene() -> Scene {
+    let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingStageView{}}));
+    let mut presenter = peer(1);
+    presenter.screen_sharing = true;
+    let texture = Texture::new_with_format(&mut s.cx, TextureFormat::VideoExternal);
+    {
+        let mut v = s.root.borrow_mut::<MeetingStageView>().unwrap();
+        let mut info = meeting(MeetingStatus::Live, "12345678");
+        info.title = "超长会议标题测试".repeat(10);
+        v.set_meeting(&mut s.cx, info);
+        v.set_security(&mut s.cx, MeetingSecurity::Tls);
+        v.set_supports_camera_flip(&mut s.cx, true);
+        v.set_participants(&mut s.cx, vec![presenter, peer(2)]);
+        v.set_external_video_frame(&mut s.cx, "1-screen", Some((texture, 1920, 1080)));
+    }
+    s
+}
+
+#[test]
+fn landscape_presentation_rotates_only_on_portrait_glass_and_exits_on_stop() {
+    on_test_cx(|| {
+        let mut s = presentation_scene();
+        s.cx.display_context.safe_area_insets.bottom = 34.;
+        s.cx.display_context.safe_area_insets.right = 18.;
+        s.draw(390., 844.);
+        let button = s.root.widget(&s.cx, ids!(landscape_btn));
+        assert_eq!(button.text(), "横屏全屏");
+        assert!(matches!(
+            emitted(&s.pointer_click(s.rect(id!(landscape_btn)).center())),
+            Some(MeetUiAction::SetLandscapeFullscreen(true))
+        ));
+        for (w, h, rotated) in [
+            (390., 844., true),
+            (844., 390., false),
+            (1280., 800., false),
+        ] {
+            s.draw(w, h);
+            assert!(s
+                .root
+                .borrow::<MeetingStageView>()
+                .unwrap()
+                .is_landscape_fullscreen());
+            let board = s.root.widget(&s.cx, ids!(board));
+            let board = board.borrow::<crate::board::MeetBoard>().unwrap();
+            assert_eq!(board.rotate_90, rotated);
+            assert!(board.immersive);
+            assert_eq!(board.main_aspect, 16. / 9.);
+            let main = s.rect(id!(main_tile));
+            assert_eq!(main.pos, Vec2d::default());
+            assert_eq!(main.size, dvec2(w, h));
+            let tile = s.root.view(&s.cx, ids!(main_tile));
+            let tile = tile.borrow().unwrap();
+            for (field, expected) in [(id!(rotate_90), f32::from(rotated)), (id!(corner), 0.)] {
+                let mut value = [-1.];
+                tile.draw_bg.get_instance(&mut s.cx, field, &mut value);
+                assert_eq!(value[0], expected);
+            }
+            for id in [
+                id!(header),
+                id!(footer),
+                id!(dock),
+                id!(share_banner),
+                id!(pager),
+                id!(drawer),
+                id!(tile_1),
+                id!(caption),
+                id!(agent_corner),
+            ] {
+                assert!(!s.root.widget(&s.cx, &[id]).visible(), "{id}");
+            }
+            let exit = s.rect(id!(landscape_btn));
+            assert!(
+                exit.pos.x + exit.size.x <= w - 18. && exit.pos.y + exit.size.y <= h - 34.,
+                "{exit:?}"
+            );
+        }
+        assert_eq!(button.text(), "退出全屏");
+        assert!(matches!(
+            emitted(&s.pointer_click(s.rect(id!(immersive_mic_btn)).center())),
+            Some(MeetUiAction::SetMicrophone(true))
+        ));
+        let actions = s.cx.capture_actions(|cx| {
+            s.root.handle_event(
+                cx,
+                &Event::KeyDown(KeyEvent {
+                    key_code: KeyCode::Escape,
+                    ..Default::default()
+                }),
+                &mut Scope::empty(),
+            );
+        });
+        assert!(matches!(
+            emitted(&actions),
+            Some(MeetUiAction::SetLandscapeFullscreen(false))
+        ));
+        s.draw(390., 844.);
+        assert!(s.root.widget(&s.cx, ids!(header)).visible());
+        s.click(id!(landscape_btn));
+        let actions = s.cx.capture_actions(|cx| {
+            s.root
+                .borrow_mut::<MeetingStageView>()
+                .unwrap()
+                .set_participants(cx, vec![peer(1), peer(2)]);
+        });
+        assert!(matches!(
+            emitted(&actions),
+            Some(MeetUiAction::SetLandscapeFullscreen(false))
+        ));
+        s.draw(390., 844.);
+        assert!(!s
+            .root
+            .borrow::<MeetingStageView>()
+            .unwrap()
+            .is_landscape_fullscreen());
+        assert!(!s.root.widget(&s.cx, ids!(stage_hud)).visible());
+        assert!(s.root.widget(&s.cx, ids!(dock)).visible());
+    });
+}
+
+#[test]
+fn phone_stage_chrome_fits_both_orientations() {
+    on_test_cx(|| {
+        let mut s = presentation_scene();
+        configure_companion(&mut s);
+        s.root
+            .borrow_mut::<MeetingStageView>()
+            .unwrap()
+            .set_recording_state(&mut s.cx, false, true, Some("Alice"));
+        for (w, h) in [
+            (390., 844.),
+            (320., 700.),
+            (844., 390.),
+            (667., 375.),
+            (560., 360.),
+        ] {
+            s.draw(w, h);
+            let header = s.rect(id!(header));
+            let dock = s.rect(id!(dock));
+            let main = s.rect(id!(main_tile));
+            let tools = s.rect(id!(tools));
+            let title = s.rect(id!(title_group));
+            let meta = s.rect(id!(metadata));
+            assert_eq!(header.pos, dvec2(6., 6.));
+            assert!(!s.root.widget(&s.cx, ids!(mini)).visible());
+            let recording = s.rect(id!(rec_pill));
+            assert!(
+                recording.pos.x + recording.size.x <= tools.pos.x,
+                "{w} {recording:?} {tools:?}"
+            );
+            assert!(
+                title.pos.x + title.size.x <= tools.pos.x,
+                "{w} {title:?} {tools:?}"
+            );
+            assert!(
+                tools.pos.x + tools.size.x <= w - 6. && meta.pos.x + meta.size.x <= w - 6.,
+                "{w} {meta:?} {tools:?}"
+            );
+            assert!(
+                header.pos.y + header.size.y <= main.pos.y
+                    && main.pos.y + main.size.y <= dock.pos.y
+            );
+            assert!(
+                dock.pos.x >= 6. && dock.pos.x + dock.size.x <= w - 6.,
+                "{w} {dock:?}"
+            );
+            if w < h {
+                assert_eq!(header.size.y, 72.);
+                assert!(
+                    tools.pos.y + tools.size.y <= meta.pos.y,
+                    "{tools:?} {meta:?}"
+                );
+                assert_eq!(dock.size.y, 98.);
+                let strip = s.rect(id!(tile_1));
+                assert!(strip.pos.y >= main.pos.y + main.size.y && strip.size.y <= 56.);
+                assert!(s.rect(id!(media)).pos.y + 42. <= s.rect(id!(session)).pos.y);
+            } else {
+                assert_eq!(header.size.y, 40.);
+                assert_eq!(dock.size.y, 54.);
+                assert!(
+                    title.pos.x + title.size.x <= meta.pos.x
+                        && meta.pos.x + meta.size.x <= tools.pos.x,
+                    "{w} {title:?} {meta:?} {tools:?}"
+                );
+                assert!(!s.root.widget(&s.cx, ids!(tile_1)).visible());
+                assert_eq!(s.rect(id!(media)).pos.y, s.rect(id!(session)).pos.y);
+            }
+            let hud = s.rect(id!(landscape_btn));
+            let caption = s.rect(id!(main_tile.identity));
+            assert!(
+                main.contains(hud.center()) && caption.pos.x + caption.size.x <= hud.pos.x,
+                "{w} {main:?} {caption:?} {hud:?}"
+            );
+        }
     });
 }

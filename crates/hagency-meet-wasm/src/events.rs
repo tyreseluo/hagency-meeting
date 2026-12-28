@@ -178,6 +178,9 @@ impl App {
                     self.server(cx, msg);
                 }
             }
+            "fullscreen_changed" if e["active"] == false => {
+                self.stage(cx, |s, cx| s.set_landscape_fullscreen(cx, false));
+            }
             "local_media_changed" => {
                 self.state.mic = e["microphone"] == true;
                 self.state.camera = e["camera"] == true;
@@ -462,6 +465,42 @@ mod tests {
             .find_map(|a| a.downcast_ref::<Action>())
             .unwrap()
             .clone()
+    }
+
+    #[test]
+    fn fullscreen_exit_from_host_restores_stage_without_echo() {
+        on_test_cx(|| {
+            let mut cx = checkout_test_cx(register);
+            let mut app = test_app(&mut cx);
+            let stage = app.ui.widget(&cx, ids!(stage));
+            let peer = serde_json::from_value(json!({
+                "peer_id":"1", "display_name":"Alice", "role":"host", "audio_muted":false,
+                "video_muted":true, "screen_sharing":true, "hand_raised":false, "speaking_level":0
+            }))
+            .unwrap();
+            stage
+                .borrow_mut::<MeetingStageView>()
+                .unwrap()
+                .set_participants(&mut cx, vec![peer]);
+            assert!(matches!(
+                click(&mut cx, stage.clone(), id!(landscape_btn)),
+                Action::SetLandscapeFullscreen(true)
+            ));
+            let changes = cx.capture_actions(|cx| {
+                app.receive(
+                    cx,
+                    json!({"v":1,"session_gen":0,"evt":"fullscreen_changed","active":false}),
+                );
+            });
+            assert!(!stage
+                .borrow::<MeetingStageView>()
+                .unwrap()
+                .is_landscape_fullscreen());
+            assert!(!changes.iter().any(|a| matches!(
+                a.downcast_ref::<Action>(),
+                Some(Action::SetLandscapeFullscreen(_))
+            )));
+        });
     }
 
     #[test]

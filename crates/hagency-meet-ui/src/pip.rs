@@ -233,7 +233,7 @@ impl Widget for MeetingMiniPipView {
             Some(&self.camera),
             false,
             false,
-            Default::default(),
+            false,
         );
         let width = cx.peek_walk_turtle(walk).size.x;
         if let Some(speaker) = speaker.borrow() {

@@ -217,6 +217,7 @@ pub enum MeetUiAction {
     SelectDevice(DeviceKind),
     SetMicrophone(bool),
     SetCamera(bool),
+    SetLandscapeFullscreen(bool),
     SetScreenSharing(bool),
     SetScreenShareAudio(bool),
     RefreshScreenShareSources,

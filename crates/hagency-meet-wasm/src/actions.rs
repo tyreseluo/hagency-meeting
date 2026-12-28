@@ -204,6 +204,9 @@ impl App {
                 self.share(cx)
             }
             Action::SetScreenSharing(false) => self.send(cx, "stop_screen_share", json!({})),
+            Action::SetLandscapeFullscreen(enabled) => {
+                self.send(cx, "set_landscape_fullscreen", json!({"enabled": enabled}));
+            }
             Action::SetScreenShareAudio(enabled) => {
                 self.state.share_audio = enabled;
                 self.state.screen_audio &= enabled;
