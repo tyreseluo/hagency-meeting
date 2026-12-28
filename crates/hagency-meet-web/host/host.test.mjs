@@ -939,6 +939,122 @@ test("default Makepad captions never replace the mobile meeting title", (t) => {
     assert.equal(document.title, "设计评审");
 });
 
+function mobileHost(t) {
+    const doc = new EventTarget();
+    const canvas = new EventTarget();
+    doc.documentElement = {};
+    canvas.ownerDocument = doc;
+    const orientation = {};
+    for (const [key, value] of Object.entries({ document: doc, screen: { orientation } })) {
+        const original = Object.getOwnPropertyDescriptor(globalThis, key);
+        Object.defineProperty(globalThis, key, { configurable: true, value });
+        t.after(() => {
+            if (original) Object.defineProperty(globalThis, key, original);
+            else delete globalThis[key];
+        });
+    }
+    const host = new MeetWasmWebGL({}, {}, canvas);
+    const events = [];
+    host.transport = {
+        sessionGen: 3,
+        emit: (evt, fields) => events.push({ evt, ...fields }),
+        command: assert.fail,
+        toast: assert.fail,
+    };
+    const toggle = (enabled, session_gen = 3) =>
+        host.FromWasmMeetCommand({ v: 1, cmd: "set_landscape_fullscreen", session_gen, enabled });
+    return { doc, canvas, orientation, toggle, events };
+}
+
+test("mobile viewport cancels native pinch but still delivers canvas touches to Makepad", (t) => {
+    const { doc, canvas } = mobileHost(t);
+    for (const type of ["gesturestart", "gesturechange", "gestureend"]) {
+        const event = new Event(type, { cancelable: true });
+        doc.dispatchEvent(event);
+        assert(event.defaultPrevented);
+    }
+    const received = [];
+    canvas.addEventListener("touchmove", (e) => received.push(e.touches.length));
+    for (const count of [1, 2, 3]) {
+        const event = new Event("touchmove", { cancelable: true });
+        event.touches = Array(count);
+        canvas.dispatchEvent(event);
+        assert.equal(event.defaultPrevented, count > 1);
+    }
+    assert.deepEqual(received, [1, 2, 3]);
+});
+
+test("landscape fullscreen uses the current gesture and reports native Back or Escape once", (t) => {
+    const { doc, orientation, toggle, events } = mobileHost(t);
+    const calls = [];
+    doc.documentElement.requestFullscreen = function () {
+        assert.equal(this, doc.documentElement);
+        calls.push("request");
+    };
+    doc.documentElement.webkitRequestFullscreen = assert.fail;
+    doc.exitFullscreen = () => calls.push("exit");
+    orientation.lock = (mode) => calls.push(mode);
+    orientation.unlock = () => calls.push("unlock");
+    toggle(true, 2);
+    assert.deepEqual(calls, []);
+    toggle(true);
+    assert.deepEqual(calls, ["request", "landscape"]);
+    doc.fullscreenElement = doc.documentElement;
+    doc.dispatchEvent(new Event("fullscreenchange"));
+    toggle(true);
+    assert.deepEqual(calls, ["request", "landscape", "landscape"]);
+    assert.deepEqual(events, []);
+    doc.fullscreenElement = null;
+    doc.dispatchEvent(new Event("fullscreenchange"));
+    doc.dispatchEvent(new Event("webkitfullscreenchange"));
+    assert.deepEqual(events, [{ evt: "fullscreen_changed", active: false }]);
+    toggle(false);
+    assert.equal(calls.at(-1), "unlock");
+    doc.fullscreenElement = doc.documentElement;
+    doc.dispatchEvent(new Event("fullscreenchange"));
+    toggle(false);
+    assert.deepEqual(calls.slice(-2), ["unlock", "exit"]);
+});
+
+test("WebKit-prefixed fullscreen and orientation unlock work without the standard API", (t) => {
+    const { doc, orientation, toggle, events } = mobileHost(t);
+    const calls = [];
+    doc.documentElement.webkitRequestFullscreen = () => {
+        calls.push("enter");
+        doc.webkitFullscreenElement = doc.documentElement;
+        doc.dispatchEvent(new Event("webkitfullscreenchange"));
+    };
+    doc.webkitExitFullscreen = () => {
+        calls.push("exit");
+        doc.webkitFullscreenElement = null;
+        doc.dispatchEvent(new Event("webkitfullscreenchange"));
+    };
+    orientation.unlock = () => calls.push("unlock");
+    toggle(true);
+    toggle(false);
+    assert.deepEqual(calls, ["enter", "unlock", "exit"]);
+    assert.deepEqual(events, [{ evt: "fullscreen_changed", active: false }]);
+});
+
+test("unsupported, throwing and rejected display APIs leave Wasm landscape fallback alone", async (t) => {
+    const { doc, orientation, toggle, events } = mobileHost(t);
+    toggle(true);
+    toggle(false);
+    for (const deny of [
+        () => { throw new Error("unsupported"); },
+        () => Promise.reject(new Error("denied")),
+    ]) {
+        doc.documentElement.requestFullscreen = orientation.lock = deny;
+        doc.exitFullscreen = orientation.unlock = deny;
+        toggle(true);
+        doc.fullscreenElement = doc.documentElement;
+        toggle(false);
+        doc.fullscreenElement = null;
+    }
+    await tick();
+    assert.deepEqual(events, []);
+});
+
 test("unnamed devices use the saved language or WebView locale without changing hardware names", async () => {
     const env = environment();
     const events = [];

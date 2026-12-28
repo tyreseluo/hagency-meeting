@@ -184,6 +184,13 @@ with tempfile.TemporaryDirectory(prefix=".meet-build-", dir=out.parent) as tmp:
     user-select: none;
     -webkit-user-select: none;
 }
+html, body, canvas.full_canvas {
+    touch-action: none;
+    overscroll-behavior: none;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+}
 html, body {
     margin: 0;
     width: 100%;
@@ -468,7 +475,7 @@ await MeetWasmWebGL.boot({{
 <head>
 <meta charset="utf-8">
 <base href="/wasm/">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <meta name="theme-color" content="#EEF2F7">
 <title>HAgency Meet</title>
 <style>{LOADER_CSS}</style>

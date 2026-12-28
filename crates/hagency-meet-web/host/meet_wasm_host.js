@@ -177,7 +177,61 @@ async function fetchFont(env, font, progress) {
     }
 }
 
+const inFullscreen = (doc) => Boolean(doc?.fullscreenElement || doc?.webkitFullscreenElement);
+
+// Invoke immediately to retain user activation. WebViews may throw or reject
+// either API independently. Wasm can still rotate the stage in the canvas.
+function tryDisplayAction(action) {
+    try {
+        Promise.resolve(action()).catch(() => {});
+    } catch {}
+}
+
+function setLandscapeFullscreen(enabled) {
+    const doc = globalThis.document;
+    if (enabled) {
+        if (!inFullscreen(doc)) {
+            tryDisplayAction(() => {
+                const root = doc?.documentElement;
+                const request = root?.requestFullscreen ?? root?.webkitRequestFullscreen;
+                return request?.call(root);
+            });
+        }
+        tryDisplayAction(() => globalThis.screen?.orientation?.lock?.("landscape"));
+    } else {
+        tryDisplayAction(() => globalThis.screen?.orientation?.unlock?.());
+        if (inFullscreen(doc)) {
+            tryDisplayAction(() => (doc.exitFullscreen ?? doc.webkitExitFullscreen)?.call(doc));
+        }
+    }
+}
+
 export class MeetWasmWebGL extends WasmWebGL {
+    constructor(wasm, dispatch, canvas) {
+        super(wasm, dispatch, canvas);
+        const doc = canvas?.ownerDocument ?? globalThis.document;
+        if (!canvas || !doc) return;
+
+        // Install once per host, independently of meeting/session changes.
+        // Cancel browser zoom without stopping delivery of touches to Makepad.
+        const preventZoom = (event) => event.preventDefault();
+        for (const type of ["gesturestart", "gesturechange", "gestureend"]) {
+            doc.addEventListener(type, preventZoom, { passive: false });
+        }
+        canvas.addEventListener("touchmove", (event) => {
+            if (event.touches?.length > 1) event.preventDefault();
+        }, { passive: false });
+
+        let active = inFullscreen(doc);
+        const syncFullscreen = () => {
+            const wasActive = active;
+            active = inFullscreen(doc);
+            if (wasActive && !active) this.transport.emit("fullscreen_changed", { active: false });
+        };
+        doc.addEventListener("fullscreenchange", syncFullscreen);
+        doc.addEventListener("webkitfullscreenchange", syncFullscreen);
+    }
+
     static async boot({ wasmUrl, wasmBytes = 0, preloadFonts = [], options = {}, env = globalThis } = {}) {
         const fontDeadline = performance.now() + 6000;
         const doc = env.document;
@@ -411,7 +465,13 @@ export class MeetWasmWebGL extends WasmWebGL {
     }
 
     FromWasmMeetCommand(command) {
-        // Never defer the command: display capture needs the original user gesture.
+        // Never defer the command: capture and fullscreen need the original user gesture.
+        if (command.cmd === "set_landscape_fullscreen") {
+            if (command.session_gen === this.transport.sessionGen) {
+                setLandscapeFullscreen(Boolean(command.enabled));
+            }
+            return;
+        }
         if (command.cmd === "picture_in_picture" && command.session_gen === this.transport.sessionGen) {
             const players = [...this.rtcPlayers.values()].filter(p => p.video.readyState >= 2);
             const player = players.find(p => p.key.endsWith("-screen")) ||
