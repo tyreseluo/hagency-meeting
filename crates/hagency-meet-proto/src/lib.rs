@@ -15,6 +15,7 @@ pub use invite::*;
 pub use links::*;
 pub use matrix::*;
 
+#[cfg(not(target_arch = "wasm32"))]
 use rand::{rngs::OsRng, Rng};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -61,6 +62,7 @@ impl From<MeetingCode> for String {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl MeetingCode {
     /// Random disposable code. The allocator must retry collisions against active meetings.
     pub fn generate_random() -> Self {
@@ -82,7 +84,9 @@ impl MeetingCode {
         digits[8] = check_digit(&digits[..8]);
         Self(digits)
     }
+}
 
+impl MeetingCode {
     /// Accept compact digits or three groups separated by hyphens or spaces.
     pub fn parse(raw: &str) -> Result<Self, MeetingProtoError> {
         let raw = raw.trim().as_bytes();
@@ -183,6 +187,7 @@ pub fn validate_luhn9(digits9: &str) -> bool {
 /// String-valued passcodes preserve leading zeroes in the wire protocol.
 pub struct Passcode;
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Passcode {
     pub fn generate_6digit() -> String {
         format!("{:06}", OsRng.gen_range(0..1_000_000u32))

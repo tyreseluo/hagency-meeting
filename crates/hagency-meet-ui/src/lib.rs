@@ -1,9 +1,13 @@
-//! 6-platform adaptive Makepad native UI kit for Hagency Meet.
+//! Adaptive Makepad UI kit for Hagency Meet.
 //!
 //! Exports `script_mod(vm)` and high-level actions/widgets consumed by `hagency-desktop`
-//! across macOS, Windows, Linux, iOS, Android, and OpenHarmony (`ohos`).
+//! across macOS, Windows, Linux, iOS, Android, OpenHarmony and WebAssembly.
 
 #![forbid(unsafe_code)]
+
+#[cfg(target_arch = "wasm32")]
+/// Browser hosts can import the same Makepad types as the meeting widgets.
+pub extern crate makepad_widgets_web as makepad_widgets;
 
 use hagency_meet_proto::{GuestJoinPolicy, HostControlCommand, MeetingInfo};
 use hagency_rtc::AudioOutputRoute;

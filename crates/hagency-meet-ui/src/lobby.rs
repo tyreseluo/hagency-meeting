@@ -155,6 +155,8 @@ pub struct PreJoinLobbyView {
     #[rust]
     camera: VideoTexture,
     #[rust]
+    camera_disabled: bool,
+    #[rust]
     level: f32,
     #[rust]
     target: f32,
@@ -165,6 +167,14 @@ pub struct PreJoinLobbyView {
     #[rust]
     toast: ToastState,
 }
+impl PreJoinLobbyViewRef {
+    pub fn set_local_external_video(&self, cx: &mut Cx, frame: Option<(Texture, u32, u32)>) {
+        if let Some(mut lobby) = self.borrow_mut() {
+            lobby.set_local_external_video(cx, frame);
+        }
+    }
+}
+
 impl PreJoinLobbyView {
     pub fn show_toast(&mut self, cx: &mut Cx, message: &str, is_error: bool) {
         self.toast.show(cx, &mut self.view, message, is_error);
@@ -287,7 +297,8 @@ impl PreJoinLobbyView {
         }
     }
     pub fn set_devices_enabled(&mut self, cx: &mut Cx, microphone: bool, camera: bool) {
-        if !camera && self.check_box(cx, ids!(video_on)).active(cx) {
+        self.camera_disabled = !camera;
+        if !camera && (self.camera.is_external() || self.check_box(cx, ids!(video_on)).active(cx)) {
             self.camera = VideoTexture::default();
         }
         self.sync_preview_tool(cx, id!(preview_mic), microphone);
@@ -334,6 +345,16 @@ impl PreJoinLobbyView {
             .set_text(cx, &name.chars().next().unwrap_or('我').to_string());
         self.widget(cx, ids!(name)).set_text(cx, name);
     }
+    /// Bind the host's live video texture. No pixel data crosses into Wasm.
+    pub fn set_local_external_video(&mut self, cx: &mut Cx, frame: Option<(Texture, u32, u32)>) {
+        // Late callbacks must not restore a camera the user just disabled.
+        self.camera = frame
+            .filter(|_| !self.camera_disabled)
+            .and_then(VideoTexture::external)
+            .unwrap_or_default();
+        self.redraw(cx);
+    }
+
     pub fn set_frame(&mut self, cx: &mut Cx, frame: &DecodedVideoFrame) -> Result<(), FrameError> {
         self.camera.upload_nv12(cx, frame)?;
         self.redraw(cx);
@@ -388,6 +409,7 @@ impl Widget for PreJoinLobbyView {
                 };
                 self.sync_preview_tool(cx, tool, on);
                 if tool == id!(preview_cam) {
+                    self.camera_disabled = !on;
                     if !on {
                         self.camera = VideoTexture::default();
                     }
@@ -462,9 +484,7 @@ impl Widget for PreJoinLobbyView {
             };
         }
         let preview = self.view(cx, ids!(preview));
-        let camera = self
-            .check_box(cx, ids!(video_on))
-            .active(cx)
+        let camera = (self.camera.is_external() || self.check_box(cx, ids!(video_on)).active(cx))
             .then_some(&self.camera);
         tile(cx, &preview, None, camera, false, false, Default::default());
         if let Some(v) = preview.borrow() {

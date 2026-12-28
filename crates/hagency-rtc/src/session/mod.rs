@@ -2,9 +2,9 @@ mod engine;
 mod quality;
 mod transport;
 
+use crate::NetworkQualitySnapshot;
 use arc_swap::ArcSwap;
 use engine::Engine;
-pub use quality::NetworkQualitySnapshot;
 use quality::QualityReport;
 use transport::Transport;
 

@@ -1,29 +1,17 @@
+use crate::{MeetingPreview, RegionEdgeEndpoint, ResolvedMeetRegion};
 use futures_util::future::join_all;
 use hagency_meet_proto::{
-    CreateMeetingRequest, GuestJoinPolicy, HostControlCommand, JoinGuestRequest,
-    JoinMeetingOutcome, JoinMeetingRequest, MeetingCode, MeetingInfo, MeetingStatus,
+    CreateMeetingRequest, HostControlCommand, JoinGuestRequest, JoinMeetingOutcome,
+    JoinMeetingRequest, MeetingCode, MeetingInfo,
 };
 use reqwest::{Client, RequestBuilder, StatusCode, Url};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize};
 use std::{
     collections::HashSet,
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::sync::OnceCell;
-
-#[derive(Debug, Clone, Deserialize, PartialEq)]
-pub struct MeetingPreview {
-    pub meeting_code: String,
-    pub formatted_code: String,
-    pub title: String,
-    pub host_display_name: String,
-    pub status: MeetingStatus,
-    pub has_passcode: bool,
-    pub guest_join_policy: GuestJoinPolicy,
-    pub locked: bool,
-    pub participant_count: usize,
-}
 
 pub(crate) fn tls() -> Result<rustls::ClientConfig, String> {
     #[cfg(not(target_env = "ohos"))]
@@ -36,24 +24,6 @@ pub(crate) fn tls() -> Result<rustls::ClientConfig, String> {
         .map_err(|e| e.to_string())?
         .with_root_certificates(roots)
         .with_no_client_auth())
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RegionEdgeEndpoint {
-    pub id: String,
-    pub label: String,
-    pub api_base_url: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ResolvedMeetRegion {
-    /// Public entry for links. Edge addresses are for routing only.
-    pub canonical_base_url: String,
-    pub node_id: Option<String>,
-    pub node_label: Option<String>,
-    pub active_api_base_url: String,
-    pub rtt_ms: Option<u64>,
-    pub fallback_api_bases: Vec<String>,
 }
 
 impl ResolvedMeetRegion {

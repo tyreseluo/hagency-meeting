@@ -112,11 +112,11 @@ impl MeetingStageView {
                 && self
                     .state
                     .source_click
-                    .is_some_and(|at| at.elapsed().as_millis() < 400)
+                    .is_some_and(|at| Cx::monotonic_now() - at < 0.4)
             {
                 self.request_share(cx, true, Some(id.clone()));
             } else {
-                self.state.source_click = Some(Instant::now());
+                self.state.source_click = Some(Cx::monotonic_now());
                 self.state.selected_source = Some(id.clone());
                 self.highlight_source(cx);
             }

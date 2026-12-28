@@ -12,10 +12,7 @@ use hagency_meet_proto::{
 };
 use hagency_rtc::{AudioOutputRoute, DecodedVideoFrame};
 use makepad_widgets::*;
-use std::{
-    collections::{HashMap, VecDeque},
-    time::Instant,
-};
+use std::collections::{HashMap, VecDeque};
 
 script_mod! {
     use mod.prelude.widgets.*
@@ -368,8 +365,8 @@ struct Stage {
     meeting: Option<MeetingInfo>,
     security: MeetingSecurity,
     participants: Vec<ParticipantSummary>,
-    early_share: Option<(ParticipantSummary, Instant)>,
-    early_cameras: HashMap<String, Instant>,
+    early_share: Option<(ParticipantSummary, f64)>,
+    early_cameras: HashMap<String, f64>,
     waiting: Vec<(String, String)>,
     local_peer: Option<String>,
     local_role: ParticipantRole,
@@ -383,6 +380,7 @@ struct Stage {
     whispering: bool,
     whisper_key: bool,
     whisper_count: usize,
+    local_media_set: bool,
     camera: bool,
     sharing: bool,
     flip: bool,
@@ -397,20 +395,20 @@ struct Stage {
     sources: Vec<ScreenShareSource>,
     source_rows: Vec<(String, WidgetRef)>,
     selected_source: Option<String>,
-    source_click: Option<Instant>,
+    source_click: Option<f64>,
     source_textures: HashMap<String, VideoTexture>,
     share_quality_mode: ScreenShareQualityMode,
     share_quality_tier: ScreenShareQualityTier,
     dock_layout: Option<(bool, bool, bool)>,
     member_views: HashMap<String, WidgetRef>,
     waiting_views: HashMap<String, WidgetRef>,
-    start: Option<Instant>,
+    start: Option<f64>,
     elapsed: u64,
     timer: Timer,
     frames: HashMap<(String, bool), VideoTexture>,
     levels: HashMap<String, f32>,
     animation: NextFrame,
-    connecting_since: Option<Instant>,
+    connecting_since: Option<f64>,
     spotlight: Option<(String, bool)>,
 }
 
@@ -435,6 +433,7 @@ impl Default for Stage {
             whispering: false,
             whisper_key: false,
             whisper_count: 0,
+            local_media_set: false,
             camera: Default::default(),
             sharing: Default::default(),
             flip: Default::default(),
@@ -486,6 +485,25 @@ pub struct MeetingStageView {
     local_recording: bool,
     #[rust]
     recording: Option<String>,
+}
+
+impl MeetingStageViewRef {
+    pub fn set_external_video_frame(
+        &self,
+        cx: &mut Cx,
+        stream_key: &str,
+        frame: Option<(Texture, u32, u32)>,
+    ) {
+        if let Some(mut stage) = self.borrow_mut() {
+            stage.set_external_video_frame(cx, stream_key, frame);
+        }
+    }
+
+    pub fn clear_video_frame(&self, cx: &mut Cx, stream_key: &str) {
+        if let Some(mut stage) = self.borrow_mut() {
+            stage.clear_video_frame(cx, stream_key);
+        }
+    }
 }
 
 impl MeetingStageView {
@@ -686,7 +704,7 @@ impl MeetingStageView {
         }
     }
     pub fn set_elapsed(&mut self, cx: &mut Cx, seconds: u64) {
-        self.state.start = Some(Instant::now());
+        self.state.start = Some(Cx::monotonic_now());
         self.state.elapsed = seconds;
         self.redraw(cx);
     }
@@ -821,6 +839,18 @@ impl MeetingStageView {
             script_apply_eval!(cx,share,{draw_icon +: {svg: mod.widgets.MeetGlyph.monitor_up color: #xEDF2FA}});
         }
         self.state.microphone = microphone;
+        self.state.local_media_set = true;
+        for (stream, enabled) in [("local", camera), ("local-screen", sharing)] {
+            if !enabled
+                && self
+                    .state
+                    .frames
+                    .get(&self.stream_key(stream))
+                    .is_some_and(VideoTexture::is_external)
+            {
+                self.clear_video_frame(cx, stream);
+            }
+        }
         self.state.camera = camera;
         self.state.sharing = sharing;
         self.widget(cx, ids!(share_banner)).set_visible(cx, sharing);
@@ -979,10 +1009,10 @@ impl MeetingStageView {
             self.refresh_members(cx);
         }
     }
-    pub(super) fn expire_early_cameras(&mut self, now: Instant) {
+    pub(super) fn expire_early_cameras(&mut self, now: f64) {
         let frames = &mut self.state.frames;
         self.state.early_cameras.retain(|id, last| {
-            if now.saturating_duration_since(*last).as_secs() >= 3 {
+            if now - *last >= 3. {
                 frames.remove(&(id.clone(), false));
                 return false;
             }
@@ -992,7 +1022,7 @@ impl MeetingStageView {
 
     pub fn set_participants(&mut self, cx: &mut Cx, peers: Vec<ParticipantSummary>) {
         // An unmute arriving before the next draw must not revive expired pixels.
-        self.expire_early_cameras(Instant::now());
+        self.expire_early_cameras(Cx::monotonic_now());
         let previous = &self.state.participants;
         let changed = previous.len() != peers.len()
             || previous
@@ -1057,6 +1087,110 @@ impl MeetingStageView {
         self.redraw(cx);
     }
 
+    fn begin_early_share(&mut self, peer_id: &str) {
+        let peer = self
+            .state
+            .participants
+            .iter()
+            .find(|p| p.peer_id == peer_id)
+            .cloned()
+            .unwrap_or_else(|| ParticipantSummary {
+                peer_id: peer_id.to_owned(),
+                user_id: None,
+                display_name: "参会者".into(),
+                avatar_url: None,
+                role: Default::default(),
+                audio_muted: true,
+                unmute_blocked: false,
+                video_muted: true,
+                screen_sharing: true,
+                hand_raised: false,
+                speaking_level: 0.,
+                personal_agent_count: 0,
+                personal_agents: Vec::new(),
+            });
+        self.state.early_share = Some((peer, Cx::monotonic_now()));
+        self.state.gallery = false;
+        self.state.page = 0;
+    }
+
+    fn stream_key(&self, stream: &str) -> (String, bool) {
+        let (peer, share) = stream
+            .strip_suffix("-screen")
+            .map_or((stream, false), |id| (id, true));
+        let peer = if peer == "local" {
+            self.state.local_peer.as_deref().unwrap_or(peer)
+        } else {
+            peer
+        };
+        (peer.to_owned(), share)
+    }
+
+    /// Attach a host-owned texture for local or remote camera / screen video.
+    /// A stable handle can stay bound while the host refreshes its contents.
+    pub fn set_external_video_frame(
+        &mut self,
+        cx: &mut Cx,
+        stream_key: &str,
+        frame: Option<(Texture, u32, u32)>,
+    ) {
+        let Some(texture) = frame.and_then(VideoTexture::external) else {
+            self.clear_video_frame(cx, stream_key);
+            return;
+        };
+        let key = self.stream_key(stream_key);
+        let local = self.state.local_peer.as_deref().unwrap_or("local");
+        if self.state.local_media_set && key.0 == local {
+            let enabled = if key.1 {
+                self.state.sharing
+            } else {
+                self.state.camera
+            };
+            if !enabled {
+                return;
+            }
+        }
+        if key.1 {
+            if !self.state.participants.iter().any(|p| p.screen_sharing) {
+                if let Some((_, last)) = self
+                    .state
+                    .early_share
+                    .as_mut()
+                    .filter(|(p, _)| p.peer_id == key.0)
+                {
+                    *last = Cx::monotonic_now();
+                } else {
+                    self.begin_early_share(&key.0);
+                }
+            }
+        } else if self
+            .state
+            .participants
+            .iter()
+            .any(|p| p.peer_id == key.0 && p.video_muted)
+        {
+            return;
+        }
+        self.state.frames.insert(key, texture);
+        self.redraw(cx);
+    }
+
+    pub fn clear_video_frame(&mut self, cx: &mut Cx, stream_key: &str) {
+        let key = self.stream_key(stream_key);
+        self.state.frames.remove(&key);
+        if !key.1 {
+            self.state.early_cameras.remove(&key.0);
+        } else if self
+            .state
+            .early_share
+            .as_ref()
+            .is_some_and(|(p, _)| p.peer_id == key.0)
+        {
+            self.state.early_share = None;
+        }
+        self.redraw(cx);
+    }
+
     pub fn set_frame(&mut self, cx: &mut Cx, frame: &DecodedVideoFrame) -> Result<(), FrameError> {
         let key = (frame.peer_id.clone(), frame.is_screen_share);
         // The first decoded share may arrive ahead of the signaling update.
@@ -1070,36 +1204,13 @@ impl MeetingStageView {
             if first {
                 let mut texture = VideoTexture::default();
                 texture.upload_nv12(cx, frame)?;
-                let peer = self
-                    .state
-                    .participants
-                    .iter()
-                    .find(|p| p.peer_id == frame.peer_id)
-                    .cloned()
-                    .unwrap_or_else(|| ParticipantSummary {
-                        peer_id: frame.peer_id.clone(),
-                        user_id: None,
-                        display_name: "参会者".into(),
-                        avatar_url: None,
-                        role: Default::default(),
-                        audio_muted: true,
-                        unmute_blocked: false,
-                        video_muted: true,
-                        screen_sharing: true,
-                        hand_raised: false,
-                        speaking_level: 0.,
-                        personal_agent_count: 0,
-                        personal_agents: Vec::new(),
-                    });
-                self.state.early_share = Some((peer, Instant::now()));
-                self.state.gallery = false;
-                self.state.page = 0;
+                self.begin_early_share(&frame.peer_id);
                 self.state.frames.insert(key, texture);
                 self.redraw(cx);
                 return Ok(());
             }
             if let Some((_, last)) = &mut self.state.early_share {
-                *last = Instant::now();
+                *last = Cx::monotonic_now();
             }
         }
         // An IDR can beat PeerMediaUpdated. Cache it for a visible slot
@@ -1118,7 +1229,7 @@ impl MeetingStageView {
             if early {
                 self.state
                     .early_cameras
-                    .insert(frame.peer_id.clone(), Instant::now());
+                    .insert(frame.peer_id.clone(), Cx::monotonic_now());
             }
             self.redraw(cx);
         }
@@ -1712,7 +1823,11 @@ impl MeetingStageView {
             return;
         };
         let tracks = self.visible_tracks();
-        self.state.frames.retain(|key, _| tracks.contains(key));
+        // The host may bind an external texture once for the track lifetime.
+        // Keep it across page switches. Participant updates release muted/left tracks.
+        self.state
+            .frames
+            .retain(|key, frame| frame.is_external() || tracks.contains(key));
         self.state
             .early_cameras
             .retain(|id, _| tracks.iter().any(|(peer, share)| !share && peer == id));
@@ -1833,18 +1948,23 @@ impl Widget for MeetingStageView {
             .state
             .early_share
             .as_ref()
-            .is_some_and(|(_, last)| last.elapsed().as_secs() >= 3)
+            .is_some_and(|(_, last)| Cx::monotonic_now() - *last >= 3.)
         {
-            self.state.early_share = None;
+            if let Some((peer, _)) = self.state.early_share.take() {
+                self.state.frames.remove(&(peer.peer_id, true));
+            }
         }
-        self.expire_early_cameras(Instant::now());
+        self.expire_early_cameras(Cx::monotonic_now());
         if (self.state.early_share.is_some() || !self.state.early_cameras.is_empty())
             && self.state.timer.0 == 0
         {
             self.state.timer = cx.start_timeout(1.);
         }
         if let Some(start) = self.state.start {
-            let seconds = self.state.elapsed.saturating_add(start.elapsed().as_secs());
+            let seconds = self
+                .state
+                .elapsed
+                .saturating_add((Cx::monotonic_now() - start) as u64);
             self.widget(cx, ids!(clock))
                 .set_text(cx, &format!("{:02}:{:02}", seconds / 60, seconds % 60));
             if self.state.timer.0 == 0 {

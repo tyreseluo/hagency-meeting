@@ -199,6 +199,7 @@ pub enum FrameError {
 #[derive(Default)]
 pub struct VideoTexture {
     texture: Option<Texture>,
+    external: bool,
     size: (usize, usize),
 }
 
@@ -228,6 +229,20 @@ fn bgra(y: u8, cr: i32, cg: i32, cb: i32) -> u32 {
 }
 
 impl VideoTexture {
+    /// Retain a host's `TextureFormat::VideoExternal` handle without copying
+    /// its pixels. CPU uploads must never reuse that storage.
+    pub(crate) fn external((texture, w, h): (Texture, u32, u32)) -> Option<Self> {
+        (w > 0 && h > 0).then_some(Self {
+            texture: Some(texture),
+            external: true,
+            size: (w as usize, h as usize),
+        })
+    }
+
+    pub(crate) fn is_external(&self) -> bool {
+        self.external
+    }
+
     pub fn texture(&self) -> Option<&Texture> {
         self.texture.as_ref()
     }
@@ -236,6 +251,9 @@ impl VideoTexture {
     }
 
     fn upload(&mut self, cx: &mut Cx, w: usize, h: usize, write: impl FnOnce(&mut [u32])) {
+        if self.external {
+            *self = Self::default();
+        }
         let mut data = self
             .texture
             .as_ref()

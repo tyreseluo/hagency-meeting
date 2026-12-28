@@ -22,7 +22,9 @@ fn loss(pct: f32) -> String {
 impl MeetingStageView {
     pub fn set_connecting_state(&mut self, cx: &mut Cx, connecting: bool, detail: &str) {
         if connecting {
-            self.state.connecting_since.get_or_insert_with(Instant::now);
+            self.state
+                .connecting_since
+                .get_or_insert_with(Cx::monotonic_now);
         } else {
             self.state.connecting_since = None;
         }
@@ -128,9 +130,11 @@ impl MeetingStageView {
             }
         }
         if let Some(mut spinner) = self.view(cx, ids!(spinner)).borrow_mut() {
-            spinner
-                .draw_bg
-                .set_dyn_instance(cx, id!(phase), &[start.elapsed().as_secs_f32() * 5.]);
+            spinner.draw_bg.set_dyn_instance(
+                cx,
+                id!(phase),
+                &[(Cx::monotonic_now() - start) as f32 * 5.],
+            );
         }
         if !cx.next_frame_is_pending(self.state.animation) {
             self.state.animation = cx.new_next_frame();

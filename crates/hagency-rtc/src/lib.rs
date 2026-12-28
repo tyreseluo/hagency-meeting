@@ -16,6 +16,17 @@ pub struct DecodedVideoFrame {
     pub pts_us: u64,
 }
 
+impl DecodedVideoFrame {
+    pub fn valid_nv12(&self) -> bool {
+        let pixels = u64::from(self.width) * u64::from(self.height);
+        pixels > 0
+            && self.width.is_multiple_of(2)
+            && self.height.is_multiple_of(2)
+            && self.y_plane.len() as u64 == pixels
+            && self.uv_plane.len() as u64 == pixels / 2
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AudioOutputRoute {
     #[default]
@@ -80,13 +91,22 @@ pub fn describe_join_outcome(outcome: &JoinMeetingOutcome) -> &'static str {
     }
 }
 
-pub use fluxrtc_client;
+mod shared;
 pub use fluxrtc_proto;
+pub use shared::{MeetingPreview, NetworkQualitySnapshot, RegionEdgeEndpoint, ResolvedMeetRegion};
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use fluxrtc_client;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod flux_media;
+#[cfg(not(target_arch = "wasm32"))]
 pub use flux_media::FluxAudioResilience;
 
+#[cfg(not(target_arch = "wasm32"))]
 mod api;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod audio;
+#[cfg(not(target_arch = "wasm32"))]
 pub use audio::encode_wav_16k_mono;
 #[cfg(any(
     target_os = "macos",
@@ -94,11 +114,19 @@ pub use audio::encode_wav_16k_mono;
     all(target_os = "linux", not(target_env = "ohos"))
 ))]
 pub mod desktop;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod media;
+#[cfg(not(target_arch = "wasm32"))]
 mod nv12;
+#[cfg(not(target_arch = "wasm32"))]
 pub use nv12::{convert_rgba_to_nv12_into, rgba_to_nv12_frame};
+#[cfg(not(target_arch = "wasm32"))]
 pub mod rtp_h264;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod synthetic;
-pub use api::{MeetApiClient, MeetingPreview, RegionEdgeEndpoint, ResolvedMeetRegion};
+#[cfg(not(target_arch = "wasm32"))]
+pub use api::MeetApiClient;
+#[cfg(not(target_arch = "wasm32"))]
 mod session;
-pub use session::{NetworkQualitySnapshot, RtcSessionController};
+#[cfg(not(target_arch = "wasm32"))]
+pub use session::RtcSessionController;

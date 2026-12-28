@@ -5,7 +5,7 @@ use std::collections::HashSet;
 #[derive(Default)]
 pub(super) struct Advisor {
     state: UiAdvisorState,
-    thinking_since: Option<Instant>,
+    thinking_since: Option<f64>,
     replies: VecDeque<WidgetRef>,
     pub(super) personal: Vec<(UiPersonalAgentOption, WidgetRef)>,
     cards: Vec<(UiAgentTaskProposal, WidgetRef)>,
@@ -80,7 +80,7 @@ impl MeetingStageView {
     pub fn set_advisor_state(&mut self, cx: &mut Cx, listening: bool, thinking: bool, topic: &str) {
         let advisor = &mut self.state.advisor;
         if thinking != advisor.state.thinking {
-            advisor.thinking_since = thinking.then(Instant::now);
+            advisor.thinking_since = thinking.then(Cx::monotonic_now);
         }
         advisor.state = UiAdvisorState {
             listening,
@@ -113,7 +113,7 @@ impl MeetingStageView {
             if !cx.next_frame_is_pending(self.state.animation) {
                 self.state.animation = cx.new_next_frame();
             }
-            0.7 + 0.3 * (start.elapsed().as_secs_f32() * 5.).sin()
+            0.7 + 0.3 * ((Cx::monotonic_now() - start) as f32 * 5.).sin()
         } else {
             0.
         };

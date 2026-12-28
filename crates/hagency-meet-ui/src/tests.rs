@@ -326,7 +326,6 @@ fn camera_keyframe_before_unmute_survives_draw_but_not_a_later_mute() {
 
 #[test]
 fn early_camera_expires_or_is_removed_when_a_peer_leaves() {
-    use std::time::{Duration, Instant};
     on_test_cx(|| {
         let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingStageView{}}));
         for leave in [false, true] {
@@ -339,10 +338,10 @@ fn early_camera_expires_or_is_removed_when_a_peer_leaves() {
                 if leave {
                     stage.set_participants(&mut s.cx, vec![]);
                 } else {
-                    let now = Instant::now();
-                    stage.expire_early_cameras(now + Duration::from_secs(2));
+                    let now = Cx::monotonic_now();
+                    stage.expire_early_cameras(now + 2.);
                     assert_eq!(stage.visible_tracks().len(), 1);
-                    stage.expire_early_cameras(now + Duration::from_secs(3));
+                    stage.expire_early_cameras(now + 3.);
                 }
                 assert!(stage.visible_tracks().is_empty());
                 p.video_muted = false;
@@ -3785,5 +3784,163 @@ fn header_drag_only_yields_to_the_network_popover_where_it_overlaps() {
         );
         s.click(id!(net_close));
         assert_eq!(s.header_drag(title.center()), Some(true));
+    });
+}
+
+impl Scene {
+    fn assert_video(&mut self, id: LiveId, texture: Option<&Texture>, aspect: f32, share: bool) {
+        self.draw(1120., 720.);
+        let view = self.root.view(&self.cx, &[id]);
+        let tile = view.borrow().unwrap();
+        let slot = tile.draw_bg.texture_slots[0].as_ref();
+        assert_eq!(
+            slot.map(Texture::texture_id),
+            texture.map(Texture::texture_id)
+        );
+        assert_eq!(
+            tile.widget(&self.cx, ids!(avatar)).visible(),
+            texture.is_none()
+        );
+        for (field, expected) in [(id!(aspect), aspect), (id!(is_share), f32::from(share))] {
+            let mut value = [-1.];
+            tile.draw_bg.get_instance(&mut self.cx, field, &mut value);
+            assert_eq!(value[0], expected);
+        }
+    }
+}
+
+#[test]
+fn lobby_external_video_binds_clears_and_switches_to_cpu() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* PreJoinLobbyView{}}));
+        let lobby = s.root.as_pre_join_lobby_view();
+        let video = Texture::new_with_format(&mut s.cx, TextureFormat::VideoExternal);
+        let external = || Some((video.clone(), 1920, 1080));
+        lobby.set_local_external_video(&mut s.cx, external());
+        s.assert_video(id!(preview), Some(&video), 16. / 9., false);
+        lobby.set_local_external_video(&mut s.cx, None);
+        s.assert_video(id!(preview), None, 0., false);
+        lobby.set_local_external_video(&mut s.cx, external());
+        lobby
+            .borrow_mut()
+            .unwrap()
+            .set_devices_enabled(&mut s.cx, true, false);
+        lobby.set_local_external_video(&mut s.cx, external());
+        s.assert_video(id!(preview), None, 0., false);
+        lobby
+            .borrow_mut()
+            .unwrap()
+            .set_devices_enabled(&mut s.cx, true, true);
+        lobby.set_local_external_video(&mut s.cx, external());
+        lobby
+            .borrow_mut()
+            .unwrap()
+            .set_frame(&mut s.cx, &frame())
+            .unwrap();
+        s.draw(1120., 720.);
+        let preview = s.root.view(&s.cx, ids!(preview));
+        let cpu = preview.borrow().unwrap().draw_bg.texture_slots[0]
+            .clone()
+            .unwrap();
+        assert_ne!(cpu.texture_id(), video.texture_id());
+        assert!(video.get_format(&mut s.cx).is_video_external());
+        s.assert_video(id!(preview), Some(&cpu), 1., false);
+        lobby.set_local_external_video(&mut s.cx, Some((video, 0, 1)));
+        s.assert_video(id!(preview), None, 0., false);
+    });
+}
+
+#[test]
+fn stage_external_video_clears_on_mute_leave_and_replacement() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingStageView{}}));
+        let stage = s.root.as_meeting_stage_view();
+        let video = Texture::new_with_format(&mut s.cx, TextureFormat::VideoExternal);
+        let external = || Some((video.clone(), 640, 480));
+        let camera = |cx: &mut Cx, muted| {
+            stage.borrow_mut().unwrap().set_participants(
+                cx,
+                vec![ParticipantSummary {
+                    video_muted: muted,
+                    ..peer(1)
+                }],
+            )
+        };
+        camera(&mut s.cx, false);
+        stage.set_external_video_frame(&mut s.cx, "1", external());
+        s.assert_video(id!(main_tile), Some(&video), 4. / 3., false);
+        camera(&mut s.cx, true);
+        s.assert_video(id!(main_tile), None, 0., false);
+        camera(&mut s.cx, false);
+        s.assert_video(id!(main_tile), None, 0., false);
+        stage.set_external_video_frame(&mut s.cx, "1", external());
+        stage
+            .borrow_mut()
+            .unwrap()
+            .set_participants(&mut s.cx, vec![]);
+        s.draw(1120., 720.);
+        assert!(s
+            .root
+            .view(&s.cx, ids!(main_tile))
+            .borrow()
+            .unwrap()
+            .draw_bg
+            .texture_slots[0]
+            .is_none());
+        camera(&mut s.cx, false);
+        s.assert_video(id!(main_tile), None, 0., false);
+        stage.set_external_video_frame(&mut s.cx, "1", external());
+        stage.set_external_video_frame(&mut s.cx, "1", Some((video, 640, 0)));
+        s.assert_video(id!(main_tile), None, 0., false);
+    });
+}
+
+#[test]
+fn stage_external_video_routes_local_and_remote_screen_independently() {
+    on_test_cx(|| {
+        let mut s = Scene::new(|vm| script_eval!(vm,{use mod.widgets.* MeetingStageView{}}));
+        let stage = s.root.as_meeting_stage_view();
+        let camera = Texture::new_with_format(&mut s.cx, TextureFormat::VideoExternal);
+        let screen = Texture::new_with_format(&mut s.cx, TextureFormat::VideoExternal);
+        stage.borrow_mut().unwrap().set_local_peer(&mut s.cx, "1");
+        stage
+            .borrow_mut()
+            .unwrap()
+            .set_participants(&mut s.cx, vec![peer(1), peer(2)]);
+        stage.set_external_video_frame(&mut s.cx, "local", Some((camera.clone(), 480, 640)));
+        s.assert_video(id!(main_tile), Some(&camera), 0.75, false);
+        stage.set_external_video_frame(
+            &mut s.cx,
+            "local-screen",
+            Some((screen.clone(), 2560, 1600)),
+        );
+        s.assert_video(id!(main_tile), Some(&screen), 1.6, true);
+        stage.clear_video_frame(&mut s.cx, "local-screen");
+        s.assert_video(id!(main_tile), Some(&camera), 0.75, false);
+        stage.borrow_mut().unwrap().set_participants(
+            &mut s.cx,
+            vec![
+                peer(1),
+                ParticipantSummary {
+                    screen_sharing: true,
+                    ..peer(2)
+                },
+            ],
+        );
+        stage.set_external_video_frame(&mut s.cx, "2-screen", Some((screen.clone(), 1280, 720)));
+        s.assert_video(id!(main_tile), Some(&screen), 16. / 9., true);
+        stage.set_external_video_frame(&mut s.cx, "2-screen", None);
+        s.assert_video(id!(main_tile), None, 0., true);
+        stage
+            .borrow_mut()
+            .unwrap()
+            .set_participants(&mut s.cx, vec![peer(1)]);
+        s.assert_video(id!(main_tile), Some(&camera), 0.75, false);
+        stage
+            .borrow_mut()
+            .unwrap()
+            .set_media(&mut s.cx, false, false, false);
+        stage.set_external_video_frame(&mut s.cx, "local", Some((camera, 480, 640)));
+        s.assert_video(id!(main_tile), None, 0., false);
     });
 }

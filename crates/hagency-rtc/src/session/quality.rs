@@ -1,5 +1,6 @@
 //! One stats cycle starts with PeerStats and ends at the next poll timeout.
 //! RTP payload rates exclude signaling, IP headers and encryption overhead.
+use crate::NetworkQualitySnapshot;
 use std::{
     collections::HashMap,
     time::{Duration, Instant},
@@ -9,20 +10,6 @@ use str0m::{
     net::Protocol,
     stats::{MediaEgressStats, MediaIngressStats, PeerStats},
 };
-
-/// Latest connection-to-SFU measurements. Zero bars means still measuring or
-/// disconnected. Loss is expressed in percent, and defaults to zero if absent.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct NetworkQualitySnapshot {
-    pub bars: u8,
-    pub rtt_ms: Option<u32>,
-    pub jitter_ms: Option<u32>,
-    pub loss_up_pct: f32,
-    pub loss_down_pct: f32,
-    pub bitrate_up_kbps: u32,
-    pub bitrate_down_kbps: u32,
-    pub transport: String,
-}
 
 /// Publish both metrics together, without changing the public snapshot layout.
 #[derive(Default)]

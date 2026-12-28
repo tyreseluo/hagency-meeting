@@ -1,6 +1,4 @@
-//! Run simulated guests in a test meeting. See the crate README for usage.
-#![forbid(unsafe_code)]
-#[path = "simulate_multiparty/scene.rs"]
+#[path = "scene.rs"]
 mod scene;
 
 use hagency_meet_proto::{
@@ -419,7 +417,7 @@ async fn shutdown_signal() -> std::io::Result<()> {
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), String> {
+pub(super) async fn run() -> Result<(), String> {
     if env::args()
         .skip(1)
         .any(|arg| matches!(arg.as_str(), "-h" | "--help"))

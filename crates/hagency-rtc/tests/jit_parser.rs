@@ -1,4 +1,5 @@
 //! Exercise the vendored parser paths used by str0m's SDP parser.
+#![cfg(not(target_arch = "wasm32"))]
 use combine::{parser::char::char, stream::RangeStreamOnce, Parser};
 
 #[test]

@@ -1,7 +1,6 @@
 use crate::{common::*, MeetUiAction};
 use hagency_meet_proto::{MeetingCode, MeetingInfo, MeetingStatus, ParsedInviteClipboard};
 use makepad_widgets::*;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 script_mod! {
     use mod.prelude.widgets.*
@@ -126,10 +125,8 @@ pub struct MeetingHubView {
 }
 
 pub(crate) fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64
+    // Makepad supplies Unix seconds on native and through Date.now on web.
+    (Cx::time_now() * 1000.) as i64
 }
 
 impl MeetingHubView {

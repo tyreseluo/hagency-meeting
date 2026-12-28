@@ -24,17 +24,6 @@ pub trait HardwareVideoCodec: Send + Sync {
     fn decode(&self, frame: &VideoAccessUnit) -> Option<DecodedVideoFrame>;
 }
 
-impl DecodedVideoFrame {
-    pub fn valid_nv12(&self) -> bool {
-        let pixels = u64::from(self.width) * u64::from(self.height);
-        pixels > 0
-            && self.width.is_multiple_of(2)
-            && self.height.is_multiple_of(2)
-            && self.y_plane.len() as u64 == pixels
-            && self.uv_plane.len() as u64 == pixels / 2
-    }
-}
-
 struct Wake(Arc<dyn Fn() + Send + Sync>);
 
 #[derive(Default)]

@@ -106,6 +106,7 @@ fn deserialize_requires_a_valid_meeting_code() {
     assert!(serde_json::from_value::<MeetingCode>(json!("")).is_err());
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn generated_codes_stay_in_their_own_ranges() {
     for _ in 0..256 {
@@ -121,6 +122,7 @@ fn generated_codes_stay_in_their_own_ranges() {
 
 #[test]
 fn passcodes_are_six_ascii_digits_including_leading_zeros() {
+    #[cfg(not(target_arch = "wasm32"))]
     for _ in 0..256 {
         assert!(validate_passcode(&Passcode::generate_6digit()));
     }
