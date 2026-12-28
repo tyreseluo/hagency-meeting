@@ -593,26 +593,79 @@ test("polite glare rollback and trickle ICE stay serialized across restart gener
     assert.deepEqual(session.pc.added, ["old", "new"]);
 });
 
+test("a creator's participant passcode survives reload and ticket rotation in this tab only", async (t) => {
+    const env = environment(), events = [];
+    const key = "hm_s_" + code;
+    env.RTCPeerConnection = FakePC;
+    env.location.search = "?pwd=111111";
+    env.localStorage = { getItem: () => null, setItem: assert.fail };
+    env.fetch = async (url, options) => {
+        if (url === "/api/v1/regions") return response({}, 404);
+        if (url.endsWith("/meetings"))
+            return response({
+                meeting_code: code,
+                passcode: "012345",
+                host_passcode: "987654",
+                pwd_token: "creator-only",
+            });
+        if (url.endsWith("/guest-join")) {
+            assert.deepEqual(JSON.parse(options.body), { display_name: "A", resume_ticket: "first" });
+            return response({ state: "joined", session_ticket: "second" });
+        }
+        return response({ state: "joined", session_ticket: "first" });
+    };
+    const host = new MeetTransport(env, () => {});
+    t.after(() => host.reset(false));
+    const welcome = () => env.sockets.at(-1).onmessage({
+        data: JSON.stringify({ type: "welcome", self_peer_id: "alice" }),
+    });
+    const join = { cmd: "join_meeting", code, display_name: "A" };
+    await host.execute({ cmd: "create_meeting", title: "Quick meeting" });
+    await host.execute(join);
+    assert.equal(env.stored.size, 0);
+    welcome();
+    assert.deepEqual(JSON.parse(env.stored.get(key)), { t: "first", n: "A", p: "012345" });
+    host.reset(false);
+
+    const reloaded = new MeetTransport(env, (event) => events.push(event));
+    t.after(() => reloaded.reset(true));
+    await reloaded.execute({ cmd: "boot" });
+    assert.equal(events[0].saved_passcode, "012345");
+    await reloaded.execute({ ...join, passcode: "222222" });
+    welcome();
+    assert.deepEqual(JSON.parse(env.stored.get(key)), { t: "second", n: "A", p: "012345" });
+    reloaded.execute({ cmd: "leave_meeting" });
+    assert.equal(env.stored.size, 0);
+});
+
 test("waiting admission uses the new ticket, persists only after welcome, and clears on explicit leave", async (t) => {
     const env = environment(),
         events = [];
     env.RTCPeerConnection = FakePC;
     const host = new MeetTransport(env, (e) => events.push(e));
     t.after(() => host.reset(true));
-    host.name = "A";
-    host.code = code;
-    host.connect({ state: "waiting", wait_ticket: "wait" }, "");
+    host.api.request = async () => ({ data: { state: "waiting", wait_ticket: "wait" }, base: "" });
+    const join = { cmd: "join_meeting", code, display_name: "A", passcode: "003456" };
+    await host.execute(join);
     env.sockets[0].onopen();
     assert.equal(env.stored.size, 0);
     const receive = (msg) => env.sockets.at(-1).onmessage({ data: JSON.stringify(msg) });
     receive({ type: "waiting_room_decision", admitted: true, session_ticket: "approved" });
     env.sockets[1].onopen();
     assert.equal(env.sockets[1].messages[0].session_ticket, "approved");
+    assert.equal(env.stored.size, 0);
     receive({ type: "welcome", self_peer_id: "alice", participants: [] });
-    assert.equal(JSON.parse(env.stored.get("hm_s_" + code)).t, "approved");
+    assert.deepEqual(JSON.parse(env.stored.get("hm_s_" + code)), { t: "approved", n: "A", p: "003456" });
     host.execute({ cmd: "leave_meeting" });
     assert.equal(env.stored.size, 0);
     assert(!JSON.stringify(events).includes("approved"));
+    // A failed admission and a malformed PIN cannot repopulate the forgotten password.
+    await host.execute(join);
+    receive({ type: "waiting_room_decision", admitted: false });
+    await host.execute({ ...join, passcode: "１２３４５６" });
+    receive({ type: "waiting_room_decision", admitted: true, session_ticket: "new" });
+    receive({ type: "welcome", self_peer_id: "alice" });
+    assert.deepEqual(JSON.parse(env.stored.get("hm_s_" + code)), { t: "new", n: "A" });
 });
 
 test("screen ABR requires fresh matching reports and scales both axes", () => {
@@ -787,6 +840,7 @@ test("boot strips URL tokens before routing, and legacy clipboard stays synchron
     await host.execute({ cmd: "boot" });
     assert.equal(events[0].meeting_code, code);
     assert.equal(events[0].evt, "init");
+    assert.equal(events[0].saved_passcode, "");
     assert(events.some((e) => e.evt === "regions_resolved"));
     host.execute({ cmd: "set_route", code });
     assert.equal(env.location.href, origin + "/j/" + code);

@@ -139,10 +139,14 @@ export class RegionalApi {
     }
 }
 
+function isPasscode(value) {
+    return typeof value === "string" && /^[0-9]{6}$/.test(value);
+}
+
 function readResume(env, code) {
     try {
         const value = JSON.parse(env.sessionStorage.getItem("hm_s_" + code));
-        if (value?.n && value.t) return value;
+        if (value?.n && value.t) return { ...value, p: isPasscode(value.p) ? value.p : undefined };
     } catch {
         /* Storage can be unavailable in private windows. */
     }
@@ -224,6 +228,7 @@ function stopTrack(track) {
 
 export class MeetTransport {
     #creator = null;
+    #passcodes = new Map();
 
     constructor(env, onEvent, onStream = () => {}, onReset = () => {}) {
         this.env = env;
@@ -303,6 +308,7 @@ export class MeetTransport {
                     code,
                     meeting_code: code,
                     display_name: saved?.n || name || "",
+                    saved_passcode: saved?.p || "",
                     resume: !!saved,
                     language: language || env.navigator.language || "zh-CN",
                     personal_agents: this.agents,
@@ -414,6 +420,7 @@ export class MeetTransport {
                 scheduled_end_ms,
             });
             if (!current()) return;
+            if (isPasscode(data.passcode)) this.#passcodes.set(data.meeting_code, data.passcode);
             this.#creator = {
                 code: data.meeting_code,
                 token: data.pwd_token,
@@ -451,7 +458,9 @@ export class MeetTransport {
             if (!current() || this.joinAttempt !== attempt) return;
             this.code = code;
             this.name = name;
-            this.connect(data, base);
+            // Only a passcode actually submitted for admission can be verified.
+            // Creator and resume requests authenticate with separate credentials.
+            this.connect(data, base, body.passcode);
         } catch (error) {
             if (!current() || this.joinAttempt !== attempt) return;
             if (resume && [401, 403, 404].includes(error.status)) this.forget(code);
@@ -460,6 +469,7 @@ export class MeetTransport {
     }
 
     forget(code) {
+        this.#passcodes.delete(code);
         try {
             this.env.sessionStorage.removeItem("hm_s_" + code);
         } catch {}
@@ -469,7 +479,7 @@ export class MeetTransport {
         if (this.ws?.readyState === 1) this.ws.send(JSON.stringify(signal));
     }
 
-    connect(result, base) {
+    connect(result, base, passcode) {
         this.closeSocket();
         const waiting = result.state === "waiting";
         const ticket = waiting ? result.wait_ticket : result.session_ticket;
@@ -511,6 +521,7 @@ export class MeetTransport {
                 return this.connect(
                     { ...result, state: "joined", session_ticket: message.session_ticket },
                     base,
+                    passcode,
                 );
             }
             if (message.type === "welcome") {
@@ -528,10 +539,16 @@ export class MeetTransport {
                     this.toast("WebRTC unavailable");
                     return fail();
                 }
+                if (isPasscode(passcode)) this.#passcodes.set(meeting_code, passcode);
+                const saved = readResume(this.env, meeting_code);
                 try {
                     this.env.sessionStorage.setItem(
-                        "hm_s_" + this.code,
-                        JSON.stringify({ t: ticket, n: this.name }),
+                        "hm_s_" + meeting_code,
+                        JSON.stringify({
+                            t: ticket,
+                            n: this.name,
+                            p: this.#passcodes.get(meeting_code) || saved?.p || undefined,
+                        }),
                     );
                 } catch {}
                 state("connected");
