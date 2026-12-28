@@ -132,7 +132,22 @@ const code = "839204518";
 const cn = "https://8.137.186.63",
     us = "https://us-west.meeting.hagency.org";
 const response = (json, status = 200) => new Response(JSON.stringify(json), { status });
-const stream = (track) => ({ getTracks: () => [track], getVideoTracks: () => [track] });
+const stream = (...tracks) => ({
+    getTracks: () => tracks,
+    getVideoTracks: () => tracks.filter((t) => t.kind === "video"),
+    getAudioTracks: () => tracks.filter((t) => t.kind === "audio"),
+    addTrack: (track) => tracks.push(track),
+});
+function mediaTrack(kind) {
+    return {
+        kind,
+        enabled: true,
+        readyState: "live",
+        stop() {
+            this.readyState = "ended";
+        },
+    };
+}
 function environment() {
     const location = new URL(origin + "/j/" + code + "?pwd=attacker&lang=zh#pwd=second");
     const stored = new Map();
@@ -846,4 +861,325 @@ test("custom Wasm loader formats room deep links, tracks monotonic progress, and
     loader.complete();
     assert.equal(nodes[".meet_loader_pct"].textContent, "100%");
     assert(classes.has("is-ready"));
+});
+
+test("display audio uses unprocessed capture, toggles live and stays independent of the mic", async (t) => {
+    const env = environment(),
+        events = [],
+        replaced = [],
+        calls = [];
+    const mic = mediaTrack("audio"),
+        video = mediaTrack("video"),
+        sound = mediaTrack("audio");
+    env.navigator.mediaDevices.getDisplayMedia = async (options) => {
+        calls.push(options);
+        return stream(video, sound);
+    };
+    const host = new MeetTransport(env, (event) => events.push(event));
+    t.after(() => host.reset(true));
+    host.rtc = { replace: (kind) => replaced.push(kind), close() {} };
+    host.replace("audio", mic);
+    const pending = host.execute({ cmd: "start_screen_share" });
+    assert.deepEqual(calls[0].audio, {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+        suppressLocalAudioPlayback: false,
+    });
+    assert.equal(calls[0].systemAudio, "include");
+    await pending;
+    assert.equal(host.local.screen_audio, sound);
+    assert.equal(events.at(-1).screen_audio, true);
+    assert.deepEqual(replaced, ["audio", "screen", "screen_audio"]);
+    assert.deepEqual(
+        events.filter((e) => e.evt === "video_stream_ready").map((e) => e.stream_key),
+        ["local-screen"],
+    );
+    for (const enabled of [false, true]) {
+        host.execute({ cmd: "set_share_audio", enabled });
+        assert.equal(sound.enabled, enabled);
+        assert.equal(events.at(-1).evt, "local_media_changed");
+        assert.equal(events.at(-1).screen_audio, enabled);
+        assert.equal(mic.readyState, "live");
+    }
+    await host.execute({ cmd: "set_mic", enabled: false });
+    assert.equal(mic.readyState, "ended");
+    assert.equal(sound.readyState, "live");
+    assert.equal(events.at(-1).screen_audio, true);
+    await host.execute({ cmd: "stop_screen_share" });
+    assert.equal(video.readyState, "ended");
+    assert.equal(sound.readyState, "ended");
+    assert.equal(host.local.screen_audio, null);
+    assert.equal(events.at(-1).screen_audio, false);
+    assert.deepEqual(replaced.slice(-2), ["screen", "screen_audio"]);
+});
+
+test("fallback constraints preserve audio preference and the picker may return only video", async (t) => {
+    const env = environment(),
+        calls = [],
+        events = [];
+    const host = new MeetTransport(env, (e) => events.push(e));
+    t.after(() => host.reset(true));
+    const video = mediaTrack("video"),
+        extra = mediaTrack("audio");
+    env.navigator.mediaDevices.getDisplayMedia = async (options) => {
+        calls.push(options);
+        if (calls.length === 1) throw new TypeError("unsupported");
+        return stream(video);
+    };
+    await host.execute({ cmd: "start_screen_share" });
+    assert.deepEqual(calls[1], { video: true, audio: true });
+    assert.equal(host.local.screen, video);
+    assert.equal(events.at(-1).screen_audio, false);
+    host.execute({ cmd: "set_share_audio", enabled: false });
+    host.reset(true);
+    env.navigator.mediaDevices.getDisplayMedia = async (options) => {
+        calls.push(options);
+        return stream(mediaTrack("video"), extra);
+    };
+    await host.execute({ cmd: "start_screen_share" });
+    assert.equal(calls.at(-1).audio, false);
+    assert.equal(calls.at(-1).systemAudio, "exclude");
+    assert.equal(extra.readyState, "ended");
+    assert.equal(host.local.screen_audio, null);
+    await host.execute({ cmd: "start_screen_share", share_audio: true });
+    assert.equal(calls.at(-1).systemAudio, "include");
+    assert.equal(host.local.screen_audio, null);
+});
+
+test("audio ending alone, replacing a display and the native Stop button release the right tracks", async (t) => {
+    const env = environment(),
+        events = [],
+        replaced = [];
+    const host = new MeetTransport(env, (e) => events.push(e));
+    t.after(() => host.reset(true));
+    host.rtc = { replace: (k) => replaced.push(k), close() {} };
+    const start = async () => {
+        const video = mediaTrack("video"),
+            audio = mediaTrack("audio");
+        env.navigator.mediaDevices.getDisplayMedia = async () => stream(video, audio);
+        await host.execute({ cmd: "start_screen_share" });
+        return { video, audio };
+    };
+    const first = await start();
+    first.audio.onended();
+    assert.equal(host.local.screen, first.video);
+    assert.equal(host.local.screen_audio, null);
+    assert.equal(replaced.at(-1), "screen_audio");
+    assert.equal(events.at(-1).screen_audio, false);
+    const second = await start();
+    const stale = second.audio.onended;
+    const third = await start();
+    stale();
+    assert.equal(second.audio.readyState, "ended");
+    assert.equal(host.local.screen_audio, third.audio);
+    third.video.onended();
+    assert.equal(third.audio.readyState, "ended");
+    assert.equal(host.local.screen_audio, null);
+    assert.equal(host.local.screen, null);
+    const fourth = await start();
+    host.execute({ cmd: "leave_meeting" });
+    assert.equal(fourth.video.readyState, "ended");
+    assert.equal(fourth.audio.readyState, "ended");
+});
+
+test("pending screen permissions cannot override newer mute or leave commands", async () => {
+    const env = environment(),
+        host = new MeetTransport(env, () => {});
+    let allow;
+    env.navigator.mediaDevices.getDisplayMedia = () => new Promise((resolve) => (allow = resolve));
+    const sound = mediaTrack("audio");
+    const pending = host.execute({ cmd: "start_screen_share" });
+    host.execute({ cmd: "set_share_audio", enabled: false });
+    allow(stream(mediaTrack("video"), sound));
+    await pending;
+    assert.equal(sound.enabled, false);
+    const stale = host.execute({ cmd: "start_screen_share", share_audio: true });
+    host.execute({ cmd: "leave_meeting" });
+    const video = mediaTrack("video"),
+        audio = mediaTrack("audio");
+    allow(stream(video, audio));
+    await stale;
+    for (const track of [audio, video, sound]) assert.equal(track.readyState, "ended");
+    assert.equal(host.local.screen_audio, null);
+});
+
+test("dedicated sendonly presentation audio and video share a stream and screen MSID", (t) => {
+    const env = environment(),
+        slots = [];
+    env.RTCPeerConnection = class extends FakePC {
+        addTransceiver(kind, options) {
+            slots.push({ kind, ...options });
+            return { mid: String(slots.length - 1), sender: { track: null } };
+        }
+    };
+    const host = new MeetTransport(env, () => {});
+    const rtc = new RtcSession(host, []);
+    t.after(() => rtc.close());
+    assert.deepEqual(
+        slots.map((s) => s.kind),
+        ["audio", "video", "video", "audio"],
+    );
+    assert(slots.every((s) => s.direction === "sendonly"));
+    assert.equal(slots[2].streams[0], slots[3].streams[0]);
+    assert.notEqual(slots[0].streams[0], slots[3].streams[0]);
+    const original =
+        "v=0\r\n" +
+        slots
+            .map(
+                ({ kind }, i) =>
+                    "m=" +
+                    kind +
+                    " 9 RTP/AVP 0\r\na=mid:" +
+                    i +
+                    "\r\na=msid:old track" +
+                    i +
+                    "\r\na=ssrc:123 msid:old track" +
+                    i +
+                    "\r\n",
+            )
+            .join("");
+    const sections = labelSdp(original, rtc.slots, "alice").split("\nm=").slice(1);
+    for (const [i, section] of sections.entries()) {
+        const name = i < 2 ? "alice" : "alice-screen";
+        assert(section.includes("a=msid:" + name + " track" + i));
+        assert(section.includes("a=ssrc:123 msid:" + name + " track" + i));
+        assert.equal(section.includes("a=content:slides"), i === 2);
+    }
+});
+
+test("remote mic and screen sound have independent playback, speaker routing and mic-only metering", async (t) => {
+    const env = environment(),
+        events = [];
+    env.document = {
+        createElement(tag) {
+            assert.equal(tag, "audio");
+            return {
+                plays: 0,
+                async play() {
+                    this.plays++;
+                },
+                pause() {
+                    this.paused = true;
+                },
+                async setSinkId(id) {
+                    this.sink = id;
+                },
+            };
+        },
+    };
+    env.AudioContext = class {
+        async resume() {}
+        async close() {}
+        createAnalyser() {
+            return {
+                getFloatTimeDomainData(samples) {
+                    samples.fill(0.05);
+                },
+            };
+        }
+        createMediaStreamSource() {
+            return { connect() {}, disconnect() {} };
+        }
+    };
+    const host = new MeetTransport(env, (e) => events.push(e));
+    t.after(() => host.reset(true));
+    host.selected.speaker = "initial";
+    const mic = mediaTrack("audio"),
+        sound = mediaTrack("audio");
+    host.receive(mic, "alice", false);
+    host.receive(sound, "alice", true);
+    const a = host.remote.get("audio:alice").audio,
+        b = host.remote.get("audio:alice-screen").audio;
+    assert.notEqual(a, b);
+    assert.equal(a.srcObject.tracks[0], mic);
+    assert.equal(b.srcObject.tracks[0], sound);
+    assert.deepEqual([a.sink, b.sink], ["initial", "initial"]);
+    host.execute({ cmd: "unlock_audio" });
+    assert.deepEqual([a.plays, b.plays], [2, 2]);
+    assert.deepEqual([...host.meters.keys()], ["audio:alice"]);
+    host.devices.speaker = [{ deviceId: "new" }];
+    await host.execute({ cmd: "pick_device", kind: "speaker", index: 0 });
+    assert.deepEqual([a.sink, b.sink], ["new", "new"]);
+    await new Promise((resolve) => setTimeout(resolve, 145));
+    assert.deepEqual(Object.keys(events.find((e) => e.evt === "speaking_levels").levels), ["alice"]);
+    sound.onended();
+    assert(b.paused);
+    assert.equal(b.srcObject, null);
+    assert.equal(host.remote.get("audio:alice").audio, a);
+    assert(!a.paused);
+    host.dropPeer("alice");
+    assert(a.paused);
+    assert.equal(host.meters.size, 0);
+});
+
+test("moderation separates public mic mute from guest screen revocation", async (t) => {
+    const env = environment();
+    const host = new MeetTransport(env, () => {});
+    t.after(() => host.reset(true));
+    host.connect({ state: "joined", session_ticket: "test" }, "");
+    host.self = "alice";
+    host.role = "guest";
+    const signal = (message) => env.sockets[0].onmessage({ data: JSON.stringify(message) });
+    const control = (command) => signal({ type: "host_control_applied", by_peer_id: "host", command });
+    for (const action of ["mute_peer", "mute_all"]) {
+        const mic = mediaTrack("audio"),
+            sound = mediaTrack("audio"),
+            video = mediaTrack("video");
+        host.replace("audio", mic);
+        host.replace("screen", video, sound);
+        control({ action, peer_id: "alice" });
+        assert.equal(mic.readyState, "ended");
+        assert.equal(sound.readyState, "live");
+        if (action === "mute_peer") control({ action: "set_guest_screen_share", allowed: false });
+        else signal({ type: "peer_media_updated", peer_id: "alice", screen_sharing: false });
+        assert.equal(sound.readyState, "ended");
+        assert.equal(video.readyState, "ended");
+    }
+});
+
+test("simulated screen capture releases its Web Audio context and tone on stop", async (t) => {
+    const env = environment(),
+        audio = mediaTrack("audio"),
+        video = mediaTrack("video");
+    env.location.search = "?simscreen=1&simscreenaudio=1";
+    env.document = {
+        createElement: () => ({
+            getContext: () => ({ fillRect() {}, fillText() {} }),
+            captureStream: () => stream(video),
+        }),
+    };
+    const calls = [];
+    env.AudioContext = class {
+        createMediaStreamDestination() {
+            return { stream: stream(audio) };
+        }
+        createGain() {
+            return { gain: {}, connect() {}, disconnect() {} };
+        }
+        createOscillator() {
+            return {
+                connect() {},
+                disconnect() {},
+                start() {
+                    calls.push("start");
+                },
+                stop() {
+                    calls.push("stop");
+                },
+            };
+        }
+        async resume() {}
+        async close() {
+            calls.push("close");
+        }
+    };
+    const host = new MeetTransport(env, () => {});
+    t.after(() => host.reset(true));
+    await host.execute({ cmd: "start_screen_share" });
+    assert.equal(host.local.screen_audio, audio);
+    await host.execute({ cmd: "stop_screen_share" });
+    assert.deepEqual(calls, ["start", "stop", "close"]);
+    assert.equal(audio.readyState, "ended");
+    assert.equal(video.readyState, "ended");
 });

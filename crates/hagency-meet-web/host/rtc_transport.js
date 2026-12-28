@@ -162,7 +162,40 @@ function copyText(env, text) {
     }
 }
 
-function syntheticVideo(env, screen) {
+// Route the test tone only to the captured stream, never to local speakers.
+function addTestAudio(env, stream) {
+    const Audio = env.AudioContext || env.webkitAudioContext;
+    if (!Audio) return;
+    let context, oscillator, destination, gain;
+    let started = false;
+    const release = () => {
+        if (started) oscillator.stop();
+        oscillator?.disconnect();
+        gain?.disconnect();
+        context?.close().catch(() => {});
+    };
+    try {
+        context = new Audio();
+        destination = context.createMediaStreamDestination();
+        oscillator = context.createOscillator();
+        gain = context.createGain();
+        gain.gain.value = 0.02;
+        oscillator.connect(gain);
+        gain.connect(destination);
+        oscillator.start();
+        started = true;
+        context.resume().catch(() => {});
+        const track = destination.stream.getAudioTracks()[0];
+        track.stopSimulation = release;
+        stream.addTrack(track);
+    } catch {
+        // A simulated screen remains usable on browsers without Web Audio.
+        destination?.stream.getAudioTracks()[0]?.stop();
+        release();
+    }
+}
+
+function syntheticVideo(env, screen, wantAudio) {
     const canvas = env.document.createElement("canvas");
     canvas.width = screen ? 1280 : 640;
     canvas.height = (canvas.width * 9) / 16;
@@ -178,6 +211,7 @@ function syntheticVideo(env, screen) {
     const stream = canvas.captureStream(15);
     const timer = setInterval(draw, 1000 / 15);
     stream.getVideoTracks()[0].stopSimulation = () => clearInterval(timer);
+    if (wantAudio) addTestAudio(env, stream);
     return stream;
 }
 
@@ -201,8 +235,9 @@ export class MeetTransport {
         this.sessionGen = 0;
         this.sequence = 0;
         this.epoch = 0;
-        this.mediaSeq = { audio: 0, video: 0, screen: 0 };
-        this.local = {};
+        this.mediaSeq = { audio: 0, video: 0, screen: 0, screen_audio: 0 };
+        this.local = { screen_audio: null };
+        this.shareAudio = true;
         this.remote = new Map();
         this.peers = new Set();
         this.meters = new Map();
@@ -301,7 +336,15 @@ export class MeetTransport {
                 return this.capture("audio", enabled);
             case "set_camera":
                 return this.capture("video", enabled);
+            case "set_share_audio":
+                this.shareAudio = Boolean(enabled);
+                if (this.local.screen_audio) {
+                    this.local.screen_audio.enabled = this.shareAudio;
+                    this.mediaChanged();
+                }
+                return;
             case "start_screen_share":
+                if (typeof c.share_audio === "boolean") this.shareAudio = c.share_audio;
                 return this.capture("screen", true);
             case "stop_screen_share":
                 return this.capture("screen", false);
@@ -620,6 +663,8 @@ export class MeetTransport {
     }
 
     measure(key, track) {
+        // A presentation soundtrack must never trigger a user's speaking ring.
+        if (this.remote.get(key)?.screen) return;
         const prev = this.meters.get(key);
         if (prev) {
             prev.source.disconnect();
@@ -660,6 +705,7 @@ export class MeetTransport {
         if (kind === "audio" && this.recognition) throw Error("private_whisper_active");
         const md = this.env.navigator.mediaDevices;
         const display = kind === "screen";
+        const wantAudio = display && Boolean(this.shareAudio);
         if (!display) this.unlock();
         const simulated =
             kind !== "audio" && this.url.searchParams.get(display ? "simscreen" : "simcam") === "1";
@@ -672,7 +718,7 @@ export class MeetTransport {
         try {
             // Both permission APIs are entered in the synchronous command stack.
             stream = simulated
-                ? syntheticVideo(this.env, display)
+                ? syntheticVideo(this.env, display, wantAudio)
                 : display
                   ? await md.getDisplayMedia({
                         video: {
@@ -681,14 +727,22 @@ export class MeetTransport {
                             height: { ideal: 1440, max: 1600 },
                             frameRate: { ideal: 60, max: 60 },
                         },
-                        audio: false,
+                        audio: wantAudio
+                            ? {
+                                  echoCancellation: false,
+                                  noiseSuppression: false,
+                                  autoGainControl: false,
+                                  suppressLocalAudioPlayback: false,
+                              }
+                            : false,
+                        systemAudio: wantAudio ? "include" : "exclude",
                     })
                   : await md.getUserMedia({ [kind]: options });
         } catch (error) {
             if (seq !== this.mediaSeq[kind]) return;
             if (!display || !["OverconstrainedError", "TypeError", "NotSupportedError"].includes(error.name))
                 throw error;
-            stream = await md.getDisplayMedia({ video: true, audio: false });
+            stream = await md.getDisplayMedia({ video: true, audio: wantAudio });
             await stream
                 .getVideoTracks()[0]
                 ?.applyConstraints?.({
@@ -698,17 +752,33 @@ export class MeetTransport {
                 })
                 .catch(() => {});
         }
-        const track = stream.getTracks().find((t) => t.kind === (display ? "video" : kind));
-        for (const t of stream.getTracks()) if (t !== track || seq !== this.mediaSeq[kind]) stopTrack(t);
-        if (seq !== this.mediaSeq[kind]) return;
-        if (!track || track.readyState === "ended") throw Error("capture_ended");
-        this.replace(kind, track);
+        const track = display ? stream.getVideoTracks()[0] : stream.getTracks().find((t) => t.kind === kind);
+        if (seq !== this.mediaSeq[kind] || !track || track.readyState === "ended") {
+            for (const t of stream.getTracks()) stopTrack(t);
+            if (seq !== this.mediaSeq[kind]) return;
+            throw Error("capture_ended");
+        }
+        // The picker can return video only. Recheck the preference in case
+        // audio was disabled while permission was pending.
+        let audio = wantAudio ? stream.getAudioTracks()[0] || null : null;
+        if (audio?.readyState === "ended") audio = null;
+        if (audio) audio.enabled = this.shareAudio;
+        for (const t of stream.getTracks()) if (t !== track && t !== audio) stopTrack(t);
+        this.replace(kind, track, audio);
         if (!display) this.listDevices();
     }
 
-    replace(kind, track) {
+    replace(kind, track, screenAudio = null) {
+        // Install/tear down both halves before publishing one coherent state.
+        // An independent audio end never tears down the presentation video.
+        const changed = this.bindTrack(kind, track);
+        const audioChanged = kind === "screen" && this.bindTrack("screen_audio", screenAudio);
+        if (changed || audioChanged) this.mediaChanged();
+    }
+
+    bindTrack(kind, track) {
         const prev = this.local[kind];
-        if (!prev && !track) return;
+        if ((!prev && !track) || prev === track) return false;
         stopTrack(prev);
         this.local[kind] = track;
         if (track)
@@ -716,9 +786,10 @@ export class MeetTransport {
                 if (track === this.local[kind]) this.capture(kind, false);
             };
         if (kind === "audio") this.measure("local", track);
-        else this.video(kind === "screen" ? "local-screen" : "local", track, "local", kind === "screen");
+        else if (kind !== "screen_audio")
+            this.video(kind === "screen" ? "local-screen" : "local", track, "local", kind === "screen");
         this.rtc?.replace(kind);
-        this.mediaChanged();
+        return true;
     }
 
     mediaChanged() {
@@ -733,6 +804,7 @@ export class MeetTransport {
             microphone: !state.audio_muted,
             camera: !state.video_muted,
             sharing: state.screen_sharing,
+            screen_audio: Boolean(this.local.screen_audio?.enabled),
         });
     }
 
@@ -748,7 +820,7 @@ export class MeetTransport {
 
     receive(track, peer, screen) {
         const audio = track.kind === "audio" ? this.env.document.createElement("audio") : null;
-        const key = audio ? "audio:" + peer : peer + (screen ? "-screen" : "");
+        const key = (audio ? "audio:" : "") + peer + (screen ? "-screen" : "");
         this.removeRemote(key);
         this.remote.set(key, { peer, track, screen, audio });
         track.onended = () => {
@@ -938,7 +1010,7 @@ export function labelSdp(sdp, slots, peer) {
             const mid = part.match(/^a=mid:(\S+)/m)?.[1];
             const kind = Object.keys(slots).find((k) => slots[k].mid === mid);
             if (!kind) return part;
-            const stream = peer + (kind === "screen" ? "-screen" : "");
+            const stream = peer + (kind === "screen" || kind === "screen_audio" ? "-screen" : "");
             let lines = "";
             if (kind === "screen" && !part.includes("a=content:slides")) lines += "a=content:slides\r\n";
             if (!part.includes("a=msid:") && slots[kind].sender.track) {
@@ -973,13 +1045,17 @@ export class RtcSession {
         this.pending = [];
         this.chain = Promise.resolve();
         this.setQuality();
-        for (const kind of ["audio", "video", "screen"]) {
-            const transceiver = this.pc.addTransceiver(
-                host.local[kind] || (kind === "audio" ? "audio" : "video"),
-                { direction: "sendonly", streams: [new host.env.MediaStream()] },
-            );
+        const participant = new host.env.MediaStream();
+        const presentation = new host.env.MediaStream();
+        for (const kind of ["audio", "video", "screen", "screen_audio"]) {
+            const audio = kind === "audio" || kind === "screen_audio";
+            const stream = kind === "screen" || kind === "screen_audio" ? presentation : participant;
+            const transceiver = this.pc.addTransceiver(host.local[kind] || (audio ? "audio" : "video"), {
+                direction: "sendonly",
+                streams: [stream],
+            });
             this.slots[kind] = transceiver;
-            if (kind !== "audio") preferH264(transceiver, host.env);
+            if (!audio) preferH264(transceiver, host.env);
         }
         this.pc.onnegotiationneeded = () =>
             this.enqueue(async () => {
@@ -1101,7 +1177,7 @@ export class RtcSession {
             const slot = this.slots[kind];
             try {
                 await slot.sender.replaceTrack(track);
-                if (track && kind !== "audio") await this.tune(kind);
+                if (track?.kind === "video") await this.tune(kind);
             } catch (error) {
                 if (!this.closed && track && track === this.host.local[kind]) this.host.replace(kind, null);
                 throw error;
