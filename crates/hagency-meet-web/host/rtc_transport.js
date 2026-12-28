@@ -633,6 +633,15 @@ export class MeetTransport {
         const epoch = this.epoch;
         const devices = (await this.env.navigator.mediaDevices?.enumerateDevices?.().catch(() => [])) || [];
         if (epoch !== this.epoch) return;
+        let language;
+        try {
+            language = this.env.localStorage?.getItem?.("hm_lang");
+        } catch {
+            // WebViews may deny storage before permission is granted.
+        }
+        const labels = /^zh\b/i.test(language || this.env.navigator?.language || "zh-CN")
+            ? { audio: "麦克风", video: "摄像头", speaker: "扬声器" }
+            : { audio: "Microphone", video: "Camera", speaker: "Speaker" };
         const groups = {};
         for (const [kind, type] of Object.entries({
             audio: "audioinput",
@@ -640,7 +649,7 @@ export class MeetTransport {
             speaker: "audiooutput",
         })) {
             this.devices[kind] = devices.filter((d) => d.kind === type);
-            groups[kind] = this.devices[kind].map((d, i) => d.label || kind + " " + (i + 1));
+            groups[kind] = this.devices[kind].map((d, i) => d.label?.trim() || labels[kind] + " " + (i + 1));
         }
         this.emit("devices_updated", {
             devices: groups,

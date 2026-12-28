@@ -16,6 +16,12 @@ import {
 // its base class for tests, without evaluating generated function bodies.
 const source = readFileSync(new URL("./meet_wasm_host.js", import.meta.url), "utf8");
 const shim = class WasmWebGL {
+    network_http_dispatch(entry) {
+        this.networkRequest = entry;
+    }
+    network_http_finish(entry) {
+        entry.state = "done";
+    }
     create_js_message_bridge() {
         this.msg_class = { FromWasmMsg: class {}, ToWasmMsg: class {} };
     }
@@ -915,6 +921,137 @@ test("custom Wasm loader formats room deep links, tracks monotonic progress, and
     loader.complete();
     assert.equal(nodes[".meet_loader_pct"].textContent, "100%");
     assert(classes.has("is-ready"));
+});
+
+test("default Makepad captions never replace the mobile meeting title", (t) => {
+    const doc = globalThis.document;
+    t.after(() => {
+        if (doc) globalThis.document = doc;
+        else delete globalThis.document;
+    });
+    globalThis.document = {};
+    const host = new MeetWasmWebGL();
+    for (const title of ["Makepad", "  Makepad ", "", null]) {
+        host.FromWasmSetDocumentTitle({ title });
+        assert.equal(document.title, "HAgency Meet");
+    }
+    host.FromWasmSetDocumentTitle({ title: " 设计评审 " });
+    assert.equal(document.title, "设计评审");
+});
+
+test("unnamed devices use the saved language or WebView locale without changing hardware names", async () => {
+    const env = environment();
+    const events = [];
+    env.navigator.language = "en-US";
+    env.localStorage = { getItem: () => "zh-CN" };
+    env.navigator.mediaDevices.enumerateDevices = async () => [
+        { kind: "audioinput", label: "" },
+        { kind: "audioinput", label: "AirPods" },
+        { kind: "audiooutput" },
+        { kind: "videoinput", label: " " },
+    ];
+    const host = new MeetTransport(env, (e) => events.push(e));
+    await host.listDevices();
+    assert.deepEqual(events.at(-1).devices, {
+        audio: ["麦克风 1", "AirPods"], video: ["摄像头 1"], speaker: ["扬声器 1"],
+    });
+    env.localStorage.getItem = () => { throw new Error("Storage denied"); };
+    await host.listDevices();
+    assert.deepEqual(events.at(-1).microphones, ["Microphone 1", "AirPods"]);
+});
+
+test("parallel Wasm and CJK preload reuses bytes and holds the loader through two redraw frames", async (t) => {
+    const frames = [], calls = [], delivered = [], steps = [];
+    const original = globalThis.requestAnimationFrame;
+    t.after(() => {
+        if (original) globalThis.requestAnimationFrame = original;
+        else delete globalThis.requestAnimationFrame;
+    });
+    globalThis.requestAnimationFrame = (callback) => frames.push(callback);
+    class Host extends MeetWasmWebGL {
+        static async instantiate_wasm() { return {}; }
+        do_wasm_pump() { steps.push("pump"); }
+        string_to_u8(text) {
+            assert.match(text, /content-type: font\/ttf\r\n/);
+            return { ptr: 12, len: text.length };
+        }
+        array_to_u8(bytes) {
+            assert.deepEqual([...bytes], [9, 8, 7, 6]);
+            return { ptr: 64, len: bytes.length };
+        }
+    }
+    const font = "/wasm/makepad_widgets/resources/LXGWWenKaiRegular.ttf";
+    const wasm = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+    let releaseFont;
+    const env = {
+        fetch(url) {
+            calls.push(url);
+            if (url === "main.wasm") return Promise.resolve(new Response(wasm));
+            return new Promise((resolve) => (releaseFont = resolve));
+        },
+    };
+    const boot = Host.boot({
+        wasmUrl: "main.wasm", wasmBytes: wasm.length, preloadFonts: [{ url: font + "?v=2", bytes: 4 }], env,
+    });
+    assert.deepEqual(calls.sort(), [font + "?v=2", "main.wasm"]);
+    const { webgl: host, loader } = await boot;
+    t.after(() => clearTimeout(host._meetLoaderTimer));
+    host.exports = { wasm_network_http_response: (...args) => delivered.push(args) };
+    host.to_wasm = { ToWasmRedrawAll: () => steps.push("redraw") };
+    assert(Math.abs(loader.progress - (0.06 + 0.88 * 8 / 12)) < 1e-6);
+    host.remove_canvas_loader();
+    assert.equal(frames.length, 0);
+    const entry = {
+        method: "GET", fetch_url: origin + font + "#resource", max_body: 4,
+        request_id_lo: 1, request_id_hi: 2, metadata_id_lo: 3, metadata_id_hi: 4,
+    };
+    const pending = host.network_http_dispatch(entry);
+    assert.equal(host.preloadedFonts.size, 0);
+    assert.equal(host._pendingFontCount, 1);
+    host.remove_canvas_loader();
+    assert.equal(frames.length, 0);
+    releaseFont(new Response(new Uint8Array([9, 8, 7, 6]), { headers: { "Content-Type": "font/ttf" } }));
+    await pending;
+    assert.equal(entry.state, "done");
+    assert.equal(host._pendingFontCount, 0);
+    assert.equal(host.networkRequest, undefined);
+    assert.equal(calls.length, 2);
+    assert.deepEqual(delivered, [[1, 2, 3, 4, 200, 12, "content-type: font/ttf\r\n".length, 64, 4]]);
+    assert.deepEqual(steps, ["pump", "redraw", "pump"]);
+    frames.shift()();
+    assert.deepEqual(steps.slice(-2), ["redraw", "pump"]);
+    assert.equal(loader.progress, 0.94);
+    frames.shift()();
+    assert.equal(loader.progress, 1);
+});
+
+test("font size limits, fallback HTTP, no-preload and expired loader deadline", async () => {
+    const host = new MeetWasmWebGL();
+    const path = "/wasm/latin.otf";
+    const errors = [];
+    host.preloadedFonts = new Map([[path, Promise.resolve({ status: 200, bytes: new Uint8Array(4) })]]);
+    host.exports = { wasm_network_http_error: (...args) => errors.push(args) };
+    host.do_wasm_pump = () => {};
+    host.string_to_u8 = () => ({ ptr: 5, len: 6 });
+    const request = { method: "GET", fetch_url: path, max_body: 3 };
+    await host.network_http_dispatch(request);
+    assert.equal(errors.length, 1);
+    assert.equal(host._pendingFontCount, 0);
+    const next = { ...request, fetch_url: "/wasm/other.ttf" };
+    host.network_http_dispatch(next);
+    assert.equal(host.networkRequest, next);
+    assert.equal(host._pendingFontCount, 1);
+    host.network_http_finish(next);
+    assert.equal(host._pendingFontCount, 0);
+    host.meetLoader = createMeetLoader();
+    host.remove_canvas_loader();
+    assert.equal(host.meetLoader.progress, 1);
+    const expired = new MeetWasmWebGL();
+    expired.meetLoader = createMeetLoader();
+    expired.preloadedFonts = new Map([["/LXGWWenKaiBold.ttf", Promise.resolve(null)]]);
+    expired.fontDeadline = 0;
+    expired.remove_canvas_loader();
+    assert.equal(expired.meetLoader.progress, 1);
 });
 
 test("display audio uses unprocessed capture, toggles live and stays independent of the mic", async (t) => {
