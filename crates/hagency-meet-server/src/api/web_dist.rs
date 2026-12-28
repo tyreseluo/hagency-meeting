@@ -4,7 +4,7 @@ use axum::{
     body::Body,
     extract::{Path, RawQuery, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
-    response::{Html, IntoResponse, Response},
+    response::Response,
 };
 use futures_util::stream;
 use std::{
@@ -18,9 +18,11 @@ const SHORT_CACHE: &str = "public, max-age=300";
 type FileResult<T> = Result<T, StatusCode>;
 
 pub(super) async fn shell(State(app): State<App>, method: Method) -> FileResult<Response> {
-    let Some(root) = &app.config.meet_web_dist_dir else {
-        return Ok(Html(hagency_meet_web::INDEX_HTML).into_response());
-    };
+    let root = app
+        .config
+        .meet_web_dist_dir
+        .as_deref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let index = resolve(root, "index.html")
         .await?
         .ok_or(StatusCode::NOT_FOUND)?;

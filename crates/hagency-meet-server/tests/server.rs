@@ -213,12 +213,15 @@ async fn discovery_quick_scheduled_pmi_and_cooldown() {
         "003210",
         m["pwd_token"].as_str().unwrap()
     ));
-    for (page, mime) in [
-        ("/", "text/html"),
-        ("/room/", "text/html"),
-        (&format!("/j/{}", code.digits()), "text/html"),
-        ("/assets/app.js", "application/javascript"),
-        ("/assets/styles.css", "text/css"),
+    for (page, expected) in [
+        ("/", reqwest::StatusCode::SERVICE_UNAVAILABLE),
+        ("/room/", reqwest::StatusCode::SERVICE_UNAVAILABLE),
+        (
+            &format!("/j/{}", code.digits()),
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        ("/assets/app.js", reqwest::StatusCode::NOT_FOUND),
+        ("/assets/styles.css", reqwest::StatusCode::NOT_FOUND),
     ] {
         let resp = s
             .http
@@ -228,11 +231,7 @@ async fn discovery_quick_scheduled_pmi_and_cooldown() {
             .await
             .unwrap();
         assert_eq!(resp.headers()["access-control-allow-origin"], "*");
-        assert!(resp.headers()["content-type"]
-            .to_str()
-            .unwrap()
-            .starts_with(mime));
-        assert!(!resp.text().await.unwrap().is_empty());
+        assert_eq!(resp.status(), expected, "unexpected status for {page}");
     }
     let scheduled = s
         .post(

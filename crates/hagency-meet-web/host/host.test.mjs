@@ -46,7 +46,7 @@ const bridge = await import(
             .replace("./rtc_transport.js", new URL("./rtc_transport.js", import.meta.url).href),
     )
 );
-const { MeetWasmWebGL, registerMeetMessages, COMMAND_ID, EVENT_ID } = bridge;
+const { MeetWasmWebGL, createMeetLoader, registerMeetMessages, COMMAND_ID, EVENT_ID } = bridge;
 
 function liveId(name) {
     const seed = 0xd6e8_feb8_6659_fd93n;
@@ -802,4 +802,48 @@ test("remote suffixes resolve to the longest peer ID and late track endings cann
     assert.equal(events.at(-1).is_screen_share, true);
     second.onended();
     assert.equal(events.at(-1).evt, "video_stream_removed");
+});
+
+test("custom Wasm loader formats room deep links, tracks monotonic progress, and crossfades cleanly", () => {
+    const classes = new Set();
+    const nodes = {
+        ".meet_loader_title": { textContent: "" },
+        ".meet_loader_room": { textContent: "", hidden: true },
+        ".meet_loader_stage": { textContent: "" },
+        ".meet_loader_pct": { textContent: "" },
+        ".meet_loader_bar": {
+            vars: {},
+            style: {
+                setProperty(k, v) {
+                    nodes[".meet_loader_bar"].vars[k] = v;
+                },
+            },
+        },
+        ".meet_loader_error": { textContent: "", hidden: true },
+        ".meet_loader_retry": { textContent: "", hidden: true, onclick: null },
+    };
+    const root = {
+        classList: { add: (c) => classes.add(c) },
+        querySelector: (sel) => nodes[sel] || null,
+    };
+    const doc = { querySelector: (sel) => (sel === ".canvas_loader" ? root : null) };
+    const win = {
+        navigator: { language: "zh-CN" },
+        location: { pathname: "/j/844128025", search: "" },
+    };
+    const loader = createMeetLoader(doc, win);
+    assert.equal(nodes[".meet_loader_title"].textContent, "正在进入会议大厅");
+    assert.equal(nodes[".meet_loader_room"].textContent, "会议号 844-128-025");
+    assert.equal(nodes[".meet_loader_room"].hidden, false);
+    assert.equal(nodes[".meet_loader_pct"].textContent, "6%");
+
+    loader.setProgress(0.64, "正在加载…");
+    assert.equal(nodes[".meet_loader_pct"].textContent, "64%");
+    // Monotonic guard: a lower ratio never moves the bar backward.
+    loader.setProgress(0.4, "回退测试");
+    assert.equal(nodes[".meet_loader_pct"].textContent, "64%");
+
+    loader.complete();
+    assert.equal(nodes[".meet_loader_pct"].textContent, "100%");
+    assert(classes.has("is-ready"));
 });

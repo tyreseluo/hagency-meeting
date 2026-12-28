@@ -4,6 +4,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Embedded <64 KB (65,536 bytes) responsive Web guest frontend for meet.hagency.org"
+description = "Makepad WebGL2 and WebRTC browser host bridge for Hagency Meet Wasm"
 
 [dependencies]

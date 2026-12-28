@@ -49,7 +49,202 @@ export function registerMeetMessages({ FromWasmMsg, ToWasmMsg }) {
 
 const videoId = (args) => args.video_id_lo + "_" + args.video_id_hi;
 
+export function createMeetLoader(doc = globalThis.document, win = globalThis.window) {
+    const root = doc?.querySelector?.(".canvas_loader") || null;
+    const isZh = !win?.navigator?.language || /^zh\b/i.test(win.navigator.language);
+    const copy = isZh
+        ? {
+              appTitle: "HAgency Meeting",
+              lobbyTitle: "正在进入会议大厅",
+              roomPrefix: "会议号 ",
+              loading: "正在加载 WebGL2 实时音视频引擎…",
+              init: "正在初始化 GPU 渲染与声学管线…",
+              ready: "已就绪",
+              noWebgl2: "当前浏览器未开启 WebGL2，无法启动硬件加速会议界面",
+              failed: "引擎加载中断，请检查网络连接后重试",
+              retry: "重新加载",
+          }
+        : {
+              appTitle: "HAgency Meeting",
+              lobbyTitle: "Entering Meeting Lobby",
+              roomPrefix: "Room ",
+              loading: "Loading WebGL2 real-time media engine…",
+              init: "Initializing GPU renderer & audio pipeline…",
+              ready: "Ready",
+              noWebgl2: "WebGL2 is disabled or unavailable in this browser",
+              failed: "Failed to load meeting engine. Check your connection and retry.",
+              retry: "Reload",
+          };
+    const q = (sel) => root?.querySelector?.(sel) || null;
+    const titleEl = q(".meet_loader_title");
+    const roomEl = q(".meet_loader_room");
+    const stageEl = q(".meet_loader_stage");
+    const pctEl = q(".meet_loader_pct");
+    const barEl = q(".meet_loader_bar");
+    const errEl = q(".meet_loader_error");
+    const retryEl = q(".meet_loader_retry");
+
+    const rawCode = (
+        win?.location?.pathname?.match(/^\/j\/([^/?#]+)/)?.[1] ||
+        new URLSearchParams(win?.location?.search || "").get("code") ||
+        ""
+    ).replace(/\D/g, "");
+    if (titleEl) titleEl.textContent = rawCode.length === 9 ? copy.lobbyTitle : copy.appTitle;
+    if (roomEl) {
+        if (rawCode.length === 9) {
+            roomEl.textContent =
+                copy.roomPrefix + `${rawCode.slice(0, 3)}-${rawCode.slice(3, 6)}-${rawCode.slice(6)}`;
+            roomEl.hidden = false;
+        } else {
+            roomEl.hidden = true;
+        }
+    }
+    if (retryEl) {
+        retryEl.textContent = copy.retry;
+        retryEl.onclick = () => win?.location?.reload?.();
+    }
+
+    let progress = 0.06;
+    const apply = (value, stageText) => {
+        progress = Math.max(progress, Math.min(1, Number(value) || 0));
+        const pct = Math.round(progress * 100);
+        if (barEl?.style?.setProperty) barEl.style.setProperty("--meet-progress", progress.toFixed(3));
+        if (pctEl) pctEl.textContent = pct + "%";
+        if (stageText && stageEl) stageEl.textContent = stageText;
+    };
+    apply(0.06, copy.loading);
+
+    return {
+        copy,
+        root,
+        get progress() {
+            return progress;
+        },
+        setProgress: apply,
+        complete() {
+            apply(1, copy.ready);
+            root?.classList?.add?.("is-ready");
+        },
+        fail(message) {
+            root?.classList?.add?.("has-error");
+            if (stageEl) stageEl.textContent = message || copy.failed;
+            if (errEl) {
+                errEl.textContent = message || copy.failed;
+                errEl.hidden = false;
+            }
+            if (retryEl) retryEl.hidden = false;
+        },
+    };
+}
+
+let activeMeetLoader = null;
+
 export class MeetWasmWebGL extends WasmWebGL {
+    static async boot({ wasmUrl, wasmBytes = 0, options = {}, env = globalThis } = {}) {
+        const doc = env.document;
+        const loader = (activeMeetLoader = createMeetLoader(doc, env));
+        const canvas = doc?.querySelector?.(".full_canvas");
+        const probe = doc?.createElement?.("canvas");
+        if (probe?.getContext && !probe.getContext("webgl2")) {
+            loader.fail(loader.copy.noWebgl2);
+            throw new Error("WebGL2 unavailable");
+        }
+        try {
+            let wasm = null;
+            const hasSplit = Boolean(options?.split_data_url || options?.secondary_wasm_url);
+            if (!hasSplit && typeof env.fetch === "function" && typeof ReadableStream === "function") {
+                const resp = await env.fetch(wasmUrl);
+                if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+                const expected =
+                    Number(wasmBytes) > 0
+                        ? Number(wasmBytes)
+                        : Number(resp.headers?.get?.("content-length")) || 13_265_000;
+                const limitsPromise =
+                    typeof this.read_wasm_memory_limits_from_response === "function" && resp.clone
+                        ? this.read_wasm_memory_limits_from_response(resp.clone())
+                        : Promise.resolve(null);
+                if (resp.body?.getReader) {
+                    const reader = resp.body.getReader();
+                    let loaded = 0;
+                    let lastPct = -1;
+                    const tracked = new ReadableStream({
+                        async pull(controller) {
+                            const { done, value } = await reader.read();
+                            if (done) {
+                                controller.close();
+                                return;
+                            }
+                            loaded += value.byteLength;
+                            const ratio = Math.min(1, loaded / expected);
+                            const pct = Math.floor(ratio * 100);
+                            if (pct !== lastPct) {
+                                lastPct = pct;
+                                loader.setProgress(0.08 + ratio * 0.78, loader.copy.loading);
+                            }
+                            controller.enqueue(value);
+                        },
+                        cancel(reason) {
+                            return reader.cancel(reason);
+                        },
+                    });
+                    let module;
+                    if (typeof WebAssembly.compileStreaming === "function") {
+                        try {
+                            module = await WebAssembly.compileStreaming(
+                                new Response(tracked, {
+                                    status: 200,
+                                    headers: { "Content-Type": "application/wasm" },
+                                }),
+                            );
+                        } catch {
+                            wasm = await this.fetch_and_instantiate_wasm(wasmUrl, undefined, options);
+                        }
+                    } else {
+                        const buf = await new Response(tracked).arrayBuffer();
+                        loader.setProgress(0.88, loader.copy.init);
+                        module = await WebAssembly.compile(new Uint8Array(buf));
+                    }
+                    if (!wasm && module) {
+                        loader.setProgress(0.92, loader.copy.init);
+                        const limits = await limitsPromise;
+                        wasm = await this.instantiate_wasm(
+                            module,
+                            undefined,
+                            { _post_signal: () => {} },
+                            limits,
+                        );
+                    }
+                }
+            }
+            if (!wasm) {
+                loader.setProgress(0.35, loader.copy.loading);
+                wasm = await this.fetch_and_instantiate_wasm(wasmUrl, undefined, options);
+            }
+            if (!wasm || wasm instanceof Error) throw wasm || new Error("Unable to load Hagency Meeting");
+            loader.setProgress(0.97, loader.copy.init);
+            const app = { loader };
+            app.webgl = new this(wasm, app, canvas);
+            app.webgl.meetLoader = loader;
+            return app;
+        } catch (err) {
+            loader.fail(loader.copy.failed);
+            throw err;
+        }
+    }
+
+    remove_canvas_loader() {
+        if (this._meetLoaderClosing) return;
+        this._meetLoaderClosing = true;
+        (this.meetLoader || activeMeetLoader)?.complete?.();
+        const doc = globalThis.document;
+        const loaders = doc?.getElementsByClassName?.("canvas_loader");
+        if (!loaders || !loaders.length || typeof globalThis.setTimeout !== "function") {
+            super.remove_canvas_loader?.();
+            return;
+        }
+        for (const el of loaders) el.classList?.add?.("is-ready");
+        globalThis.setTimeout(() => super.remove_canvas_loader?.(), 170);
+    }
     async load_deps() {
         await super.load_deps();
         // A password field exposes bullets to the accessibility tree. Rapid

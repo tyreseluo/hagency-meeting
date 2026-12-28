@@ -9,7 +9,6 @@ description = "Co-located single-binary pure-Rust Hagency Meet signaling, room c
 [dependencies]
 hagency-meet-proto = { path = "../hagency-meet-proto" }
 hagency-meet-sfu = { path = "../hagency-meet-sfu" }
-hagency-meet-web = { path = "../hagency-meet-web" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }

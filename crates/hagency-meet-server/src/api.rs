@@ -9,7 +9,6 @@ use hagency_meet_proto::{
     CreateMeetingRequest, HostControlCommand, JoinGuestRequest, JoinMeetingOutcome,
     JoinMeetingRequest, MeetingCode, MeetingInfo, MeetingStatus,
 };
-use hagency_meet_web::{APP_JS, STYLES_CSS};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
@@ -23,27 +22,6 @@ pub(crate) fn routes() -> Router<App> {
         .route("/", page.clone())
         .route("/j/{code}", page.clone())
         .route("/room/", page)
-        .route(
-            "/assets/styles.css",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-                    STYLES_CSS,
-                )
-            }),
-        )
-        .route(
-            "/assets/app.js",
-            get(|| async {
-                (
-                    [(
-                        header::CONTENT_TYPE,
-                        "application/javascript; charset=utf-8",
-                    )],
-                    APP_JS,
-                )
-            }),
-        )
         .route("/healthz", get(health))
         .route(
             "/api/v1/regions",
