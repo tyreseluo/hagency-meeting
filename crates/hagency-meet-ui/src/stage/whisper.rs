@@ -41,7 +41,7 @@ impl MeetingStageView {
         // A late meter callback cannot reopen a session after deselection.
         let active = active && count > 0 && self.has_whisper_recipient();
         self.widget(cx, ids!(whisper_banner))
-            .set_visible(cx, active);
+            .set_visible(cx, active && !self.state.landscape_fullscreen);
         if active != self.state.whispering {
             let mut button = self.widget(cx, ids!(whisper_btn));
             if active {

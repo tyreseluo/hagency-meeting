@@ -16,6 +16,12 @@ import {
 // its base class for tests, without evaluating generated function bodies.
 const source = readFileSync(new URL("./meet_wasm_host.js", import.meta.url), "utf8");
 const shim = class WasmWebGL {
+    network_http_dispatch(entry) {
+        this.networkRequest = entry;
+    }
+    network_http_finish(entry) {
+        entry.state = "done";
+    }
     create_js_message_bridge() {
         this.msg_class = { FromWasmMsg: class {}, ToWasmMsg: class {} };
     }
@@ -132,7 +138,22 @@ const code = "839204518";
 const cn = "https://8.137.186.63",
     us = "https://us-west.meeting.hagency.org";
 const response = (json, status = 200) => new Response(JSON.stringify(json), { status });
-const stream = (track) => ({ getTracks: () => [track], getVideoTracks: () => [track] });
+const stream = (...tracks) => ({
+    getTracks: () => tracks,
+    getVideoTracks: () => tracks.filter((t) => t.kind === "video"),
+    getAudioTracks: () => tracks.filter((t) => t.kind === "audio"),
+    addTrack: (track) => tracks.push(track),
+});
+function mediaTrack(kind) {
+    return {
+        kind,
+        enabled: true,
+        readyState: "live",
+        stop() {
+            this.readyState = "ended";
+        },
+    };
+}
 function environment() {
     const location = new URL(origin + "/j/" + code + "?pwd=attacker&lang=zh#pwd=second");
     const stored = new Map();
@@ -578,26 +599,79 @@ test("polite glare rollback and trickle ICE stay serialized across restart gener
     assert.deepEqual(session.pc.added, ["old", "new"]);
 });
 
+test("a creator's participant passcode survives reload and ticket rotation in this tab only", async (t) => {
+    const env = environment(), events = [];
+    const key = "hm_s_" + code;
+    env.RTCPeerConnection = FakePC;
+    env.location.search = "?pwd=111111";
+    env.localStorage = { getItem: () => null, setItem: assert.fail };
+    env.fetch = async (url, options) => {
+        if (url === "/api/v1/regions") return response({}, 404);
+        if (url.endsWith("/meetings"))
+            return response({
+                meeting_code: code,
+                passcode: "012345",
+                host_passcode: "987654",
+                pwd_token: "creator-only",
+            });
+        if (url.endsWith("/guest-join")) {
+            assert.deepEqual(JSON.parse(options.body), { display_name: "A", resume_ticket: "first" });
+            return response({ state: "joined", session_ticket: "second" });
+        }
+        return response({ state: "joined", session_ticket: "first" });
+    };
+    const host = new MeetTransport(env, () => {});
+    t.after(() => host.reset(false));
+    const welcome = () => env.sockets.at(-1).onmessage({
+        data: JSON.stringify({ type: "welcome", self_peer_id: "alice" }),
+    });
+    const join = { cmd: "join_meeting", code, display_name: "A" };
+    await host.execute({ cmd: "create_meeting", title: "Quick meeting" });
+    await host.execute(join);
+    assert.equal(env.stored.size, 0);
+    welcome();
+    assert.deepEqual(JSON.parse(env.stored.get(key)), { t: "first", n: "A", p: "012345" });
+    host.reset(false);
+
+    const reloaded = new MeetTransport(env, (event) => events.push(event));
+    t.after(() => reloaded.reset(true));
+    await reloaded.execute({ cmd: "boot" });
+    assert.equal(events[0].saved_passcode, "012345");
+    await reloaded.execute({ ...join, passcode: "222222" });
+    welcome();
+    assert.deepEqual(JSON.parse(env.stored.get(key)), { t: "second", n: "A", p: "012345" });
+    reloaded.execute({ cmd: "leave_meeting" });
+    assert.equal(env.stored.size, 0);
+});
+
 test("waiting admission uses the new ticket, persists only after welcome, and clears on explicit leave", async (t) => {
     const env = environment(),
         events = [];
     env.RTCPeerConnection = FakePC;
     const host = new MeetTransport(env, (e) => events.push(e));
     t.after(() => host.reset(true));
-    host.name = "A";
-    host.code = code;
-    host.connect({ state: "waiting", wait_ticket: "wait" }, "");
+    host.api.request = async () => ({ data: { state: "waiting", wait_ticket: "wait" }, base: "" });
+    const join = { cmd: "join_meeting", code, display_name: "A", passcode: "003456" };
+    await host.execute(join);
     env.sockets[0].onopen();
     assert.equal(env.stored.size, 0);
     const receive = (msg) => env.sockets.at(-1).onmessage({ data: JSON.stringify(msg) });
     receive({ type: "waiting_room_decision", admitted: true, session_ticket: "approved" });
     env.sockets[1].onopen();
     assert.equal(env.sockets[1].messages[0].session_ticket, "approved");
+    assert.equal(env.stored.size, 0);
     receive({ type: "welcome", self_peer_id: "alice", participants: [] });
-    assert.equal(JSON.parse(env.stored.get("hm_s_" + code)).t, "approved");
+    assert.deepEqual(JSON.parse(env.stored.get("hm_s_" + code)), { t: "approved", n: "A", p: "003456" });
     host.execute({ cmd: "leave_meeting" });
     assert.equal(env.stored.size, 0);
     assert(!JSON.stringify(events).includes("approved"));
+    // A failed admission and a malformed PIN cannot repopulate the forgotten password.
+    await host.execute(join);
+    receive({ type: "waiting_room_decision", admitted: false });
+    await host.execute({ ...join, passcode: "１２３４５６" });
+    receive({ type: "waiting_room_decision", admitted: true, session_ticket: "new" });
+    receive({ type: "welcome", self_peer_id: "alice" });
+    assert.deepEqual(JSON.parse(env.stored.get("hm_s_" + code)), { t: "new", n: "A" });
 });
 
 test("screen ABR requires fresh matching reports and scales both axes", () => {
@@ -772,6 +846,7 @@ test("boot strips URL tokens before routing, and legacy clipboard stays synchron
     await host.execute({ cmd: "boot" });
     assert.equal(events[0].meeting_code, code);
     assert.equal(events[0].evt, "init");
+    assert.equal(events[0].saved_passcode, "");
     assert(events.some((e) => e.evt === "regions_resolved"));
     host.execute({ cmd: "set_route", code });
     assert.equal(env.location.href, origin + "/j/" + code);
@@ -846,4 +921,572 @@ test("custom Wasm loader formats room deep links, tracks monotonic progress, and
     loader.complete();
     assert.equal(nodes[".meet_loader_pct"].textContent, "100%");
     assert(classes.has("is-ready"));
+});
+
+test("default Makepad captions never replace the mobile meeting title", (t) => {
+    const doc = globalThis.document;
+    t.after(() => {
+        if (doc) globalThis.document = doc;
+        else delete globalThis.document;
+    });
+    globalThis.document = {};
+    const host = new MeetWasmWebGL();
+    for (const title of ["Makepad", "  Makepad ", "", null]) {
+        host.FromWasmSetDocumentTitle({ title });
+        assert.equal(document.title, "HAgency Meet");
+    }
+    host.FromWasmSetDocumentTitle({ title: " 设计评审 " });
+    assert.equal(document.title, "设计评审");
+});
+
+function mobileHost(t) {
+    const doc = new EventTarget();
+    const canvas = new EventTarget();
+    doc.documentElement = {};
+    canvas.ownerDocument = doc;
+    const orientation = {};
+    for (const [key, value] of Object.entries({ document: doc, screen: { orientation } })) {
+        const original = Object.getOwnPropertyDescriptor(globalThis, key);
+        Object.defineProperty(globalThis, key, { configurable: true, value });
+        t.after(() => {
+            if (original) Object.defineProperty(globalThis, key, original);
+            else delete globalThis[key];
+        });
+    }
+    const host = new MeetWasmWebGL({}, {}, canvas);
+    const events = [];
+    host.transport = {
+        sessionGen: 3,
+        emit: (evt, fields) => events.push({ evt, ...fields }),
+        command: assert.fail,
+        toast: assert.fail,
+    };
+    const toggle = (enabled, session_gen = 3) =>
+        host.FromWasmMeetCommand({ v: 1, cmd: "set_landscape_fullscreen", session_gen, enabled });
+    return { doc, canvas, orientation, toggle, events };
+}
+
+test("mobile viewport cancels native pinch but still delivers canvas touches to Makepad", (t) => {
+    const { doc, canvas } = mobileHost(t);
+    for (const type of ["gesturestart", "gesturechange", "gestureend"]) {
+        const event = new Event(type, { cancelable: true });
+        doc.dispatchEvent(event);
+        assert(event.defaultPrevented);
+    }
+    const received = [];
+    canvas.addEventListener("touchmove", (e) => received.push(e.touches.length));
+    for (const count of [1, 2, 3]) {
+        const event = new Event("touchmove", { cancelable: true });
+        event.touches = Array(count);
+        canvas.dispatchEvent(event);
+        assert.equal(event.defaultPrevented, count > 1);
+    }
+    assert.deepEqual(received, [1, 2, 3]);
+});
+
+test("landscape fullscreen uses the current gesture and reports native Back or Escape once", (t) => {
+    const { doc, orientation, toggle, events } = mobileHost(t);
+    const calls = [];
+    doc.documentElement.requestFullscreen = function () {
+        assert.equal(this, doc.documentElement);
+        calls.push("request");
+    };
+    doc.documentElement.webkitRequestFullscreen = assert.fail;
+    doc.exitFullscreen = () => calls.push("exit");
+    orientation.lock = (mode) => calls.push(mode);
+    orientation.unlock = () => calls.push("unlock");
+    toggle(true, 2);
+    assert.deepEqual(calls, []);
+    toggle(true);
+    assert.deepEqual(calls, ["request", "landscape"]);
+    doc.fullscreenElement = doc.documentElement;
+    doc.dispatchEvent(new Event("fullscreenchange"));
+    toggle(true);
+    assert.deepEqual(calls, ["request", "landscape", "landscape"]);
+    assert.deepEqual(events, []);
+    doc.fullscreenElement = null;
+    doc.dispatchEvent(new Event("fullscreenchange"));
+    doc.dispatchEvent(new Event("webkitfullscreenchange"));
+    assert.deepEqual(events, [{ evt: "fullscreen_changed", active: false }]);
+    toggle(false);
+    assert.equal(calls.at(-1), "unlock");
+    doc.fullscreenElement = doc.documentElement;
+    doc.dispatchEvent(new Event("fullscreenchange"));
+    toggle(false);
+    assert.deepEqual(calls.slice(-2), ["unlock", "exit"]);
+});
+
+test("WebKit-prefixed fullscreen and orientation unlock work without the standard API", (t) => {
+    const { doc, orientation, toggle, events } = mobileHost(t);
+    const calls = [];
+    doc.documentElement.webkitRequestFullscreen = () => {
+        calls.push("enter");
+        doc.webkitFullscreenElement = doc.documentElement;
+        doc.dispatchEvent(new Event("webkitfullscreenchange"));
+    };
+    doc.webkitExitFullscreen = () => {
+        calls.push("exit");
+        doc.webkitFullscreenElement = null;
+        doc.dispatchEvent(new Event("webkitfullscreenchange"));
+    };
+    orientation.unlock = () => calls.push("unlock");
+    toggle(true);
+    toggle(false);
+    assert.deepEqual(calls, ["enter", "unlock", "exit"]);
+    assert.deepEqual(events, [{ evt: "fullscreen_changed", active: false }]);
+});
+
+test("unsupported, throwing and rejected display APIs leave Wasm landscape fallback alone", async (t) => {
+    const { doc, orientation, toggle, events } = mobileHost(t);
+    toggle(true);
+    toggle(false);
+    for (const deny of [
+        () => { throw new Error("unsupported"); },
+        () => Promise.reject(new Error("denied")),
+    ]) {
+        doc.documentElement.requestFullscreen = orientation.lock = deny;
+        doc.exitFullscreen = orientation.unlock = deny;
+        toggle(true);
+        doc.fullscreenElement = doc.documentElement;
+        toggle(false);
+        doc.fullscreenElement = null;
+    }
+    await tick();
+    assert.deepEqual(events, []);
+});
+
+test("unnamed devices use the saved language or WebView locale without changing hardware names", async () => {
+    const env = environment();
+    const events = [];
+    env.navigator.language = "en-US";
+    env.localStorage = { getItem: () => "zh-CN" };
+    env.navigator.mediaDevices.enumerateDevices = async () => [
+        { kind: "audioinput", label: "" },
+        { kind: "audioinput", label: "AirPods" },
+        { kind: "audiooutput" },
+        { kind: "videoinput", label: " " },
+    ];
+    const host = new MeetTransport(env, (e) => events.push(e));
+    await host.listDevices();
+    assert.deepEqual(events.at(-1).devices, {
+        audio: ["麦克风 1", "AirPods"], video: ["摄像头 1"], speaker: ["扬声器 1"],
+    });
+    env.localStorage.getItem = () => { throw new Error("Storage denied"); };
+    await host.listDevices();
+    assert.deepEqual(events.at(-1).microphones, ["Microphone 1", "AirPods"]);
+});
+
+test("parallel Wasm and CJK preload reuses bytes and holds the loader through two redraw frames", async (t) => {
+    const frames = [], calls = [], delivered = [], steps = [];
+    const original = globalThis.requestAnimationFrame;
+    t.after(() => {
+        if (original) globalThis.requestAnimationFrame = original;
+        else delete globalThis.requestAnimationFrame;
+    });
+    globalThis.requestAnimationFrame = (callback) => frames.push(callback);
+    class Host extends MeetWasmWebGL {
+        static async instantiate_wasm() { return {}; }
+        do_wasm_pump() { steps.push("pump"); }
+        string_to_u8(text) {
+            assert.match(text, /content-type: font\/ttf\r\n/);
+            return { ptr: 12, len: text.length };
+        }
+        array_to_u8(bytes) {
+            assert.deepEqual([...bytes], [9, 8, 7, 6]);
+            return { ptr: 64, len: bytes.length };
+        }
+    }
+    const font = "/wasm/makepad_widgets/resources/LXGWWenKaiRegular.ttf";
+    const wasm = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+    let releaseFont;
+    const env = {
+        fetch(url) {
+            calls.push(url);
+            if (url === "main.wasm") return Promise.resolve(new Response(wasm));
+            return new Promise((resolve) => (releaseFont = resolve));
+        },
+    };
+    const boot = Host.boot({
+        wasmUrl: "main.wasm", wasmBytes: wasm.length, preloadFonts: [{ url: font + "?v=2", bytes: 4 }], env,
+    });
+    assert.deepEqual(calls.sort(), [font + "?v=2", "main.wasm"]);
+    const { webgl: host, loader } = await boot;
+    t.after(() => clearTimeout(host._meetLoaderTimer));
+    host.exports = { wasm_network_http_response: (...args) => delivered.push(args) };
+    host.to_wasm = { ToWasmRedrawAll: () => steps.push("redraw") };
+    assert(Math.abs(loader.progress - (0.06 + 0.88 * 8 / 12)) < 1e-6);
+    host.remove_canvas_loader();
+    assert.equal(frames.length, 0);
+    const entry = {
+        method: "GET", fetch_url: origin + font + "#resource", max_body: 4,
+        request_id_lo: 1, request_id_hi: 2, metadata_id_lo: 3, metadata_id_hi: 4,
+    };
+    const pending = host.network_http_dispatch(entry);
+    assert.equal(host.preloadedFonts.size, 0);
+    assert.equal(host._pendingFontCount, 1);
+    host.remove_canvas_loader();
+    assert.equal(frames.length, 0);
+    releaseFont(new Response(new Uint8Array([9, 8, 7, 6]), { headers: { "Content-Type": "font/ttf" } }));
+    await pending;
+    assert.equal(entry.state, "done");
+    assert.equal(host._pendingFontCount, 0);
+    assert.equal(host.networkRequest, undefined);
+    assert.equal(calls.length, 2);
+    assert.deepEqual(delivered, [[1, 2, 3, 4, 200, 12, "content-type: font/ttf\r\n".length, 64, 4]]);
+    assert.deepEqual(steps, ["pump", "redraw", "pump"]);
+    frames.shift()();
+    assert.deepEqual(steps.slice(-2), ["redraw", "pump"]);
+    assert.equal(loader.progress, 0.94);
+    frames.shift()();
+    assert.equal(loader.progress, 1);
+});
+
+test("font size limits, fallback HTTP, no-preload and expired loader deadline", async () => {
+    const host = new MeetWasmWebGL();
+    const path = "/wasm/latin.otf";
+    const errors = [];
+    host.preloadedFonts = new Map([[path, Promise.resolve({ status: 200, bytes: new Uint8Array(4) })]]);
+    host.exports = { wasm_network_http_error: (...args) => errors.push(args) };
+    host.do_wasm_pump = () => {};
+    host.string_to_u8 = () => ({ ptr: 5, len: 6 });
+    const request = { method: "GET", fetch_url: path, max_body: 3 };
+    await host.network_http_dispatch(request);
+    assert.equal(errors.length, 1);
+    assert.equal(host._pendingFontCount, 0);
+    const next = { ...request, fetch_url: "/wasm/other.ttf" };
+    host.network_http_dispatch(next);
+    assert.equal(host.networkRequest, next);
+    assert.equal(host._pendingFontCount, 1);
+    host.network_http_finish(next);
+    assert.equal(host._pendingFontCount, 0);
+    host.meetLoader = createMeetLoader();
+    host.remove_canvas_loader();
+    assert.equal(host.meetLoader.progress, 1);
+    const expired = new MeetWasmWebGL();
+    expired.meetLoader = createMeetLoader();
+    expired.preloadedFonts = new Map([["/LXGWWenKaiBold.ttf", Promise.resolve(null)]]);
+    expired.fontDeadline = 0;
+    expired.remove_canvas_loader();
+    assert.equal(expired.meetLoader.progress, 1);
+});
+
+test("display audio uses unprocessed capture, toggles live and stays independent of the mic", async (t) => {
+    const env = environment(),
+        events = [],
+        replaced = [],
+        calls = [];
+    const mic = mediaTrack("audio"),
+        video = mediaTrack("video"),
+        sound = mediaTrack("audio");
+    env.navigator.mediaDevices.getDisplayMedia = async (options) => {
+        calls.push(options);
+        return stream(video, sound);
+    };
+    const host = new MeetTransport(env, (event) => events.push(event));
+    t.after(() => host.reset(true));
+    host.rtc = { replace: (kind) => replaced.push(kind), close() {} };
+    host.replace("audio", mic);
+    const pending = host.execute({ cmd: "start_screen_share" });
+    assert.deepEqual(calls[0].audio, {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+        suppressLocalAudioPlayback: false,
+    });
+    assert.equal(calls[0].systemAudio, "include");
+    await pending;
+    assert.equal(host.local.screen_audio, sound);
+    assert.equal(events.at(-1).screen_audio, true);
+    assert.deepEqual(replaced, ["audio", "screen", "screen_audio"]);
+    assert.deepEqual(
+        events.filter((e) => e.evt === "video_stream_ready").map((e) => e.stream_key),
+        ["local-screen"],
+    );
+    for (const enabled of [false, true]) {
+        host.execute({ cmd: "set_share_audio", enabled });
+        assert.equal(sound.enabled, enabled);
+        assert.equal(events.at(-1).evt, "local_media_changed");
+        assert.equal(events.at(-1).screen_audio, enabled);
+        assert.equal(mic.readyState, "live");
+    }
+    await host.execute({ cmd: "set_mic", enabled: false });
+    assert.equal(mic.readyState, "ended");
+    assert.equal(sound.readyState, "live");
+    assert.equal(events.at(-1).screen_audio, true);
+    await host.execute({ cmd: "stop_screen_share" });
+    assert.equal(video.readyState, "ended");
+    assert.equal(sound.readyState, "ended");
+    assert.equal(host.local.screen_audio, null);
+    assert.equal(events.at(-1).screen_audio, false);
+    assert.deepEqual(replaced.slice(-2), ["screen", "screen_audio"]);
+});
+
+test("fallback constraints preserve audio preference and the picker may return only video", async (t) => {
+    const env = environment(),
+        calls = [],
+        events = [];
+    const host = new MeetTransport(env, (e) => events.push(e));
+    t.after(() => host.reset(true));
+    const video = mediaTrack("video"),
+        extra = mediaTrack("audio");
+    env.navigator.mediaDevices.getDisplayMedia = async (options) => {
+        calls.push(options);
+        if (calls.length === 1) throw new TypeError("unsupported");
+        return stream(video);
+    };
+    await host.execute({ cmd: "start_screen_share" });
+    assert.deepEqual(calls[1], { video: true, audio: true });
+    assert.equal(host.local.screen, video);
+    assert.equal(events.at(-1).screen_audio, false);
+    host.execute({ cmd: "set_share_audio", enabled: false });
+    host.reset(true);
+    env.navigator.mediaDevices.getDisplayMedia = async (options) => {
+        calls.push(options);
+        return stream(mediaTrack("video"), extra);
+    };
+    await host.execute({ cmd: "start_screen_share" });
+    assert.equal(calls.at(-1).audio, false);
+    assert.equal(calls.at(-1).systemAudio, "exclude");
+    assert.equal(extra.readyState, "ended");
+    assert.equal(host.local.screen_audio, null);
+    await host.execute({ cmd: "start_screen_share", share_audio: true });
+    assert.equal(calls.at(-1).systemAudio, "include");
+    assert.equal(host.local.screen_audio, null);
+});
+
+test("audio ending alone, replacing a display and the native Stop button release the right tracks", async (t) => {
+    const env = environment(),
+        events = [],
+        replaced = [];
+    const host = new MeetTransport(env, (e) => events.push(e));
+    t.after(() => host.reset(true));
+    host.rtc = { replace: (k) => replaced.push(k), close() {} };
+    const start = async () => {
+        const video = mediaTrack("video"),
+            audio = mediaTrack("audio");
+        env.navigator.mediaDevices.getDisplayMedia = async () => stream(video, audio);
+        await host.execute({ cmd: "start_screen_share" });
+        return { video, audio };
+    };
+    const first = await start();
+    first.audio.onended();
+    assert.equal(host.local.screen, first.video);
+    assert.equal(host.local.screen_audio, null);
+    assert.equal(replaced.at(-1), "screen_audio");
+    assert.equal(events.at(-1).screen_audio, false);
+    const second = await start();
+    const stale = second.audio.onended;
+    const third = await start();
+    stale();
+    assert.equal(second.audio.readyState, "ended");
+    assert.equal(host.local.screen_audio, third.audio);
+    third.video.onended();
+    assert.equal(third.audio.readyState, "ended");
+    assert.equal(host.local.screen_audio, null);
+    assert.equal(host.local.screen, null);
+    const fourth = await start();
+    host.execute({ cmd: "leave_meeting" });
+    assert.equal(fourth.video.readyState, "ended");
+    assert.equal(fourth.audio.readyState, "ended");
+});
+
+test("pending screen permissions cannot override newer mute or leave commands", async () => {
+    const env = environment(),
+        host = new MeetTransport(env, () => {});
+    let allow;
+    env.navigator.mediaDevices.getDisplayMedia = () => new Promise((resolve) => (allow = resolve));
+    const sound = mediaTrack("audio");
+    const pending = host.execute({ cmd: "start_screen_share" });
+    host.execute({ cmd: "set_share_audio", enabled: false });
+    allow(stream(mediaTrack("video"), sound));
+    await pending;
+    assert.equal(sound.enabled, false);
+    const stale = host.execute({ cmd: "start_screen_share", share_audio: true });
+    host.execute({ cmd: "leave_meeting" });
+    const video = mediaTrack("video"),
+        audio = mediaTrack("audio");
+    allow(stream(video, audio));
+    await stale;
+    for (const track of [audio, video, sound]) assert.equal(track.readyState, "ended");
+    assert.equal(host.local.screen_audio, null);
+});
+
+test("dedicated sendonly presentation audio and video share a stream and screen MSID", (t) => {
+    const env = environment(),
+        slots = [];
+    env.RTCPeerConnection = class extends FakePC {
+        addTransceiver(kind, options) {
+            slots.push({ kind, ...options });
+            return { mid: String(slots.length - 1), sender: { track: null } };
+        }
+    };
+    const host = new MeetTransport(env, () => {});
+    const rtc = new RtcSession(host, []);
+    t.after(() => rtc.close());
+    assert.deepEqual(
+        slots.map((s) => s.kind),
+        ["audio", "video", "video", "audio"],
+    );
+    assert(slots.every((s) => s.direction === "sendonly"));
+    assert.equal(slots[2].streams[0], slots[3].streams[0]);
+    assert.notEqual(slots[0].streams[0], slots[3].streams[0]);
+    const original =
+        "v=0\r\n" +
+        slots
+            .map(
+                ({ kind }, i) =>
+                    "m=" +
+                    kind +
+                    " 9 RTP/AVP 0\r\na=mid:" +
+                    i +
+                    "\r\na=msid:old track" +
+                    i +
+                    "\r\na=ssrc:123 msid:old track" +
+                    i +
+                    "\r\n",
+            )
+            .join("");
+    const sections = labelSdp(original, rtc.slots, "alice").split("\nm=").slice(1);
+    for (const [i, section] of sections.entries()) {
+        const name = i < 2 ? "alice" : "alice-screen";
+        assert(section.includes("a=msid:" + name + " track" + i));
+        assert(section.includes("a=ssrc:123 msid:" + name + " track" + i));
+        assert.equal(section.includes("a=content:slides"), i === 2);
+    }
+});
+
+test("remote mic and screen sound have independent playback, speaker routing and mic-only metering", async (t) => {
+    const env = environment(),
+        events = [];
+    env.document = {
+        createElement(tag) {
+            assert.equal(tag, "audio");
+            return {
+                plays: 0,
+                async play() {
+                    this.plays++;
+                },
+                pause() {
+                    this.paused = true;
+                },
+                async setSinkId(id) {
+                    this.sink = id;
+                },
+            };
+        },
+    };
+    env.AudioContext = class {
+        async resume() {}
+        async close() {}
+        createAnalyser() {
+            return {
+                getFloatTimeDomainData(samples) {
+                    samples.fill(0.05);
+                },
+            };
+        }
+        createMediaStreamSource() {
+            return { connect() {}, disconnect() {} };
+        }
+    };
+    const host = new MeetTransport(env, (e) => events.push(e));
+    t.after(() => host.reset(true));
+    host.selected.speaker = "initial";
+    const mic = mediaTrack("audio"),
+        sound = mediaTrack("audio");
+    host.receive(mic, "alice", false);
+    host.receive(sound, "alice", true);
+    const a = host.remote.get("audio:alice").audio,
+        b = host.remote.get("audio:alice-screen").audio;
+    assert.notEqual(a, b);
+    assert.equal(a.srcObject.tracks[0], mic);
+    assert.equal(b.srcObject.tracks[0], sound);
+    assert.deepEqual([a.sink, b.sink], ["initial", "initial"]);
+    host.execute({ cmd: "unlock_audio" });
+    assert.deepEqual([a.plays, b.plays], [2, 2]);
+    assert.deepEqual([...host.meters.keys()], ["audio:alice"]);
+    host.devices.speaker = [{ deviceId: "new" }];
+    await host.execute({ cmd: "pick_device", kind: "speaker", index: 0 });
+    assert.deepEqual([a.sink, b.sink], ["new", "new"]);
+    await new Promise((resolve) => setTimeout(resolve, 145));
+    assert.deepEqual(Object.keys(events.find((e) => e.evt === "speaking_levels").levels), ["alice"]);
+    sound.onended();
+    assert(b.paused);
+    assert.equal(b.srcObject, null);
+    assert.equal(host.remote.get("audio:alice").audio, a);
+    assert(!a.paused);
+    host.dropPeer("alice");
+    assert(a.paused);
+    assert.equal(host.meters.size, 0);
+});
+
+test("moderation separates public mic mute from guest screen revocation", async (t) => {
+    const env = environment();
+    const host = new MeetTransport(env, () => {});
+    t.after(() => host.reset(true));
+    host.connect({ state: "joined", session_ticket: "test" }, "");
+    host.self = "alice";
+    host.role = "guest";
+    const signal = (message) => env.sockets[0].onmessage({ data: JSON.stringify(message) });
+    const control = (command) => signal({ type: "host_control_applied", by_peer_id: "host", command });
+    for (const action of ["mute_peer", "mute_all"]) {
+        const mic = mediaTrack("audio"),
+            sound = mediaTrack("audio"),
+            video = mediaTrack("video");
+        host.replace("audio", mic);
+        host.replace("screen", video, sound);
+        control({ action, peer_id: "alice" });
+        assert.equal(mic.readyState, "ended");
+        assert.equal(sound.readyState, "live");
+        if (action === "mute_peer") control({ action: "set_guest_screen_share", allowed: false });
+        else signal({ type: "peer_media_updated", peer_id: "alice", screen_sharing: false });
+        assert.equal(sound.readyState, "ended");
+        assert.equal(video.readyState, "ended");
+    }
+});
+
+test("simulated screen capture releases its Web Audio context and tone on stop", async (t) => {
+    const env = environment(),
+        audio = mediaTrack("audio"),
+        video = mediaTrack("video");
+    env.location.search = "?simscreen=1&simscreenaudio=1";
+    env.document = {
+        createElement: () => ({
+            getContext: () => ({ fillRect() {}, fillText() {} }),
+            captureStream: () => stream(video),
+        }),
+    };
+    const calls = [];
+    env.AudioContext = class {
+        createMediaStreamDestination() {
+            return { stream: stream(audio) };
+        }
+        createGain() {
+            return { gain: {}, connect() {}, disconnect() {} };
+        }
+        createOscillator() {
+            return {
+                connect() {},
+                disconnect() {},
+                start() {
+                    calls.push("start");
+                },
+                stop() {
+                    calls.push("stop");
+                },
+            };
+        }
+        async resume() {}
+        async close() {
+            calls.push("close");
+        }
+    };
+    const host = new MeetTransport(env, () => {});
+    t.after(() => host.reset(true));
+    await host.execute({ cmd: "start_screen_share" });
+    assert.equal(host.local.screen_audio, audio);
+    await host.execute({ cmd: "stop_screen_share" });
+    assert.deepEqual(calls, ["start", "stop", "close"]);
+    assert.equal(audio.readyState, "ended");
+    assert.equal(video.readyState, "ended");
 });

@@ -139,8 +139,101 @@ export function createMeetLoader(doc = globalThis.document, win = globalThis.win
 
 let activeMeetLoader = null;
 
+function fontPath(url) {
+    const parsed = new URL(url, globalThis.location?.href || "https://meeting.hagency.org/");
+    if (globalThis.location && parsed.origin !== globalThis.location.origin) return null;
+    return parsed.pathname;
+}
+
+async function fetchFont(env, font, progress) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 20000);
+    try {
+        const response = await env.fetch(font.url, { signal: controller.signal });
+        if (!response.ok) throw new Error(`Font HTTP ${response.status}`);
+        let headersRaw = "";
+        response.headers.forEach((value, key) => (headersRaw += `${key}: ${value}\r\n`));
+        let bytes;
+        if (font.bytes && response.body?.getReader) {
+            // The manifest has the decoded size, unlike Content-Length under Brotli.
+            bytes = new Uint8Array(font.bytes);
+            const reader = response.body.getReader();
+            let offset = 0;
+            for (;;) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                bytes.set(value, offset);
+                offset += value.byteLength;
+                progress(value.byteLength);
+            }
+            if (offset !== bytes.length) throw new Error("Incomplete font");
+        } else {
+            bytes = new Uint8Array(await response.arrayBuffer());
+            progress(bytes.length);
+        }
+        return { status: response.status, headersRaw, bytes };
+    } finally {
+        clearTimeout(timeout);
+    }
+}
+
+const inFullscreen = (doc) => Boolean(doc?.fullscreenElement || doc?.webkitFullscreenElement);
+
+// Invoke immediately to retain user activation. WebViews may throw or reject
+// either API independently. Wasm can still rotate the stage in the canvas.
+function tryDisplayAction(action) {
+    try {
+        Promise.resolve(action()).catch(() => {});
+    } catch {}
+}
+
+function setLandscapeFullscreen(enabled) {
+    const doc = globalThis.document;
+    if (enabled) {
+        if (!inFullscreen(doc)) {
+            tryDisplayAction(() => {
+                const root = doc?.documentElement;
+                const request = root?.requestFullscreen ?? root?.webkitRequestFullscreen;
+                return request?.call(root);
+            });
+        }
+        tryDisplayAction(() => globalThis.screen?.orientation?.lock?.("landscape"));
+    } else {
+        tryDisplayAction(() => globalThis.screen?.orientation?.unlock?.());
+        if (inFullscreen(doc)) {
+            tryDisplayAction(() => (doc.exitFullscreen ?? doc.webkitExitFullscreen)?.call(doc));
+        }
+    }
+}
+
 export class MeetWasmWebGL extends WasmWebGL {
-    static async boot({ wasmUrl, wasmBytes = 0, options = {}, env = globalThis } = {}) {
+    constructor(wasm, dispatch, canvas) {
+        super(wasm, dispatch, canvas);
+        const doc = canvas?.ownerDocument ?? globalThis.document;
+        if (!canvas || !doc) return;
+
+        // Install once per host, independently of meeting/session changes.
+        // Cancel browser zoom without stopping delivery of touches to Makepad.
+        const preventZoom = (event) => event.preventDefault();
+        for (const type of ["gesturestart", "gesturechange", "gestureend"]) {
+            doc.addEventListener(type, preventZoom, { passive: false });
+        }
+        canvas.addEventListener("touchmove", (event) => {
+            if (event.touches?.length > 1) event.preventDefault();
+        }, { passive: false });
+
+        let active = inFullscreen(doc);
+        const syncFullscreen = () => {
+            const wasActive = active;
+            active = inFullscreen(doc);
+            if (wasActive && !active) this.transport.emit("fullscreen_changed", { active: false });
+        };
+        doc.addEventListener("fullscreenchange", syncFullscreen);
+        doc.addEventListener("webkitfullscreenchange", syncFullscreen);
+    }
+
+    static async boot({ wasmUrl, wasmBytes = 0, preloadFonts = [], options = {}, env = globalThis } = {}) {
+        const fontDeadline = performance.now() + 6000;
         const doc = env.document;
         const loader = (activeMeetLoader = createMeetLoader(doc, env));
         const canvas = doc?.querySelector?.(".full_canvas");
@@ -151,22 +244,35 @@ export class MeetWasmWebGL extends WasmWebGL {
         }
         try {
             let wasm = null;
+            const preloadedFonts = new Map();
+            let fontBytes = 0;
+            let expected = Number(wasmBytes) || 13_265_000;
+            let loaded = 0, initializing = false;
+            const progress = (delta) => {
+                loaded += delta;
+                const fraction = Math.min(1, loaded / (expected + fontBytes));
+                const value = 0.06 + 0.88 * fraction;
+                if (value > loader.progress)
+                    loader.setProgress(value, initializing ? loader.copy.init : loader.copy.loading);
+            };
+            for (const font of preloadFonts) {
+                const path = fontPath(font.url);
+                if (!path || preloadedFonts.has(path)) continue;
+                fontBytes += Number(font.bytes) || 0;
+                // A rejected prefetch falls back to Makepad's ordinary HTTP path.
+                preloadedFonts.set(path, fetchFont(env, font, progress).catch(() => null));
+            }
             const hasSplit = Boolean(options?.split_data_url || options?.secondary_wasm_url);
             if (!hasSplit && typeof env.fetch === "function" && typeof ReadableStream === "function") {
                 const resp = await env.fetch(wasmUrl);
                 if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-                const expected =
-                    Number(wasmBytes) > 0
-                        ? Number(wasmBytes)
-                        : Number(resp.headers?.get?.("content-length")) || 13_265_000;
+                if (!wasmBytes) expected = Number(resp.headers?.get?.("content-length")) || expected;
                 const limitsPromise =
                     typeof this.read_wasm_memory_limits_from_response === "function" && resp.clone
                         ? this.read_wasm_memory_limits_from_response(resp.clone())
                         : Promise.resolve(null);
                 if (resp.body?.getReader) {
                     const reader = resp.body.getReader();
-                    let loaded = 0;
-                    let lastPct = -1;
                     const tracked = new ReadableStream({
                         async pull(controller) {
                             const { done, value } = await reader.read();
@@ -174,13 +280,7 @@ export class MeetWasmWebGL extends WasmWebGL {
                                 controller.close();
                                 return;
                             }
-                            loaded += value.byteLength;
-                            const ratio = Math.min(1, loaded / expected);
-                            const pct = Math.floor(ratio * 100);
-                            if (pct !== lastPct) {
-                                lastPct = pct;
-                                loader.setProgress(0.08 + ratio * 0.78, loader.copy.loading);
-                            }
+                            progress(value.byteLength);
                             controller.enqueue(value);
                         },
                         cancel(reason) {
@@ -201,11 +301,9 @@ export class MeetWasmWebGL extends WasmWebGL {
                         }
                     } else {
                         const buf = await new Response(tracked).arrayBuffer();
-                        loader.setProgress(0.88, loader.copy.init);
                         module = await WebAssembly.compile(new Uint8Array(buf));
                     }
                     if (!wasm && module) {
-                        loader.setProgress(0.92, loader.copy.init);
                         const limits = await limitsPromise;
                         wasm = await this.instantiate_wasm(
                             module,
@@ -217,14 +315,18 @@ export class MeetWasmWebGL extends WasmWebGL {
                 }
             }
             if (!wasm) {
-                loader.setProgress(0.35, loader.copy.loading);
                 wasm = await this.fetch_and_instantiate_wasm(wasmUrl, undefined, options);
+                progress(expected);
             }
             if (!wasm || wasm instanceof Error) throw wasm || new Error("Unable to load Hagency Meeting");
-            loader.setProgress(0.97, loader.copy.init);
-            const app = { loader };
+            initializing = true;
+            loader.setProgress(loader.progress, loader.copy.init);
+            // dispatch is already accessible during the Makepad constructor.
+            const app = { loader, preloadedFonts, fontDeadline };
             app.webgl = new this(wasm, app, canvas);
             app.webgl.meetLoader = loader;
+            app.webgl.preloadedFonts = preloadedFonts;
+            app.webgl.fontDeadline = fontDeadline;
             return app;
         } catch (err) {
             loader.fail(loader.copy.failed);
@@ -232,9 +334,97 @@ export class MeetWasmWebGL extends WasmWebGL {
         }
     }
 
+    FromWasmSetDocumentTitle(args) {
+        const title = typeof args?.title === "string" ? args.title.trim() : "";
+        if (globalThis.document)
+            globalThis.document.title = !title || title === "Makepad" ? "HAgency Meet" : title;
+    }
+
+    network_http_dispatch(entry) {
+        if (!/\.(?:ttf|otf)(?:$|[?#])/i.test(entry.fetch_url)) return super.network_http_dispatch(entry);
+        entry._isMeetFont = true;
+        this._pendingFontCount = (this._pendingFontCount || 0) + 1;
+        if (/LXGWWenKai/i.test(entry.fetch_url)) this._cjkRequested = true;
+        const fonts = this.preloadedFonts ?? this.dispatch?.preloadedFonts;
+        const path = fontPath(entry.fetch_url);
+        const preload = fonts?.get(path);
+        if (!preload || (entry.method && entry.method !== "GET") || entry.is_archive)
+            return super.network_http_dispatch(entry);
+        fonts.delete(path);
+        entry.state = "active";
+        entry.controller = new AbortController();
+        entry.started_at = performance.now();
+        const ids = [entry.request_id_lo, entry.request_id_hi, entry.metadata_id_lo, entry.metadata_id_hi];
+        this.exports.wasm_network_http_progress?.(ids[0], ids[1], 0, 0);
+        return preload.then((response) => {
+            if (entry.controller.signal.aborted) return this.network_http_finish(entry);
+            if (!response) return super.network_http_dispatch(entry);
+            try {
+                const { status, headersRaw, bytes } = response;
+                if (bytes.length > entry.max_body) {
+                    const error = this.string_to_u8("response body exceeds configured limit");
+                    this.exports.wasm_network_http_error(...ids, error.ptr, error.len);
+                    return;
+                }
+                const headers = this.string_to_u8(headersRaw);
+                const body = this.array_to_u8(bytes);
+                entry.response_bytes = bytes.length;
+                this.exports.wasm_network_http_response(...ids, status, headers.ptr, headers.len, body.ptr, body.len);
+            } finally {
+                this.network_http_finish(entry);
+            }
+        });
+    }
+
+    network_http_finish(entry) {
+        super.network_http_finish(entry);
+        if (!entry._isMeetFont) return;
+        entry._isMeetFont = false;
+        this._pendingFontCount--;
+        this._fontRevision = (this._fontRevision || 0) + 1;
+        this.do_wasm_pump();
+        this.redrawMeetFonts();
+        if (this._meetLoaderRequested) this.remove_canvas_loader();
+    }
+
+    redrawMeetFonts() {
+        this.to_wasm?.ToWasmRedrawAll?.();
+        this.do_wasm_pump();
+    }
+
     remove_canvas_loader() {
+        if (this._meetLoaderClosing || this._meetLoaderFrames) return;
+        this._meetLoaderRequested = true;
+        const fonts = this.preloadedFonts ?? this.dispatch?.preloadedFonts;
+        const deadline = (this.fontDeadline ??= this.dispatch?.fontDeadline ?? performance.now() + 6000);
+        const waiting = () =>
+            performance.now() < deadline &&
+            (this._pendingFontCount > 0 || (fonts && [...fonts.keys()].some((path) => /LXGWWenKai/i.test(path))));
+        if (waiting()) {
+            this._meetLoaderTimer ??= setTimeout(() => {
+                this._meetLoaderTimer = null;
+                this.remove_canvas_loader();
+            }, Math.ceil(deadline - performance.now()));
+            return;
+        }
+        if (!this._cjkRequested && !this._pendingFontCount) return this.fadeMeetLoader();
+        // Layout can discover another fallback font during the first redraw.
+        const revision = this._fontRevision;
+        this._meetLoaderFrames = true;
+        requestAnimationFrame(() => {
+            this.redrawMeetFonts();
+            requestAnimationFrame(() => {
+                this._meetLoaderFrames = false;
+                if (waiting() || revision !== this._fontRevision) this.remove_canvas_loader();
+                else this.fadeMeetLoader();
+            });
+        });
+    }
+
+    fadeMeetLoader() {
         if (this._meetLoaderClosing) return;
         this._meetLoaderClosing = true;
+        clearTimeout(this._meetLoaderTimer);
         (this.meetLoader || activeMeetLoader)?.complete?.();
         const doc = globalThis.document;
         const loaders = doc?.getElementsByClassName?.("canvas_loader");
@@ -275,7 +465,13 @@ export class MeetWasmWebGL extends WasmWebGL {
     }
 
     FromWasmMeetCommand(command) {
-        // Never defer the command: display capture needs the original user gesture.
+        // Never defer the command: capture and fullscreen need the original user gesture.
+        if (command.cmd === "set_landscape_fullscreen") {
+            if (command.session_gen === this.transport.sessionGen) {
+                setLandscapeFullscreen(Boolean(command.enabled));
+            }
+            return;
+        }
         if (command.cmd === "picture_in_picture" && command.session_gen === this.transport.sessionGen) {
             const players = [...this.rtcPlayers.values()].filter(p => p.video.readyState >= 2);
             const player = players.find(p => p.key.endsWith("-screen")) ||

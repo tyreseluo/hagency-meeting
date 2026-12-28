@@ -49,6 +49,37 @@ pub(super) fn thumbnail(
 }
 
 impl MeetingStageView {
+    /// The requested setting and the capture backend's actual audio track can
+    /// differ, for example when the browser picker omits system audio.
+    pub fn set_screen_share_audio(&mut self, cx: &mut Cx, enabled: bool, active: bool) {
+        self.state.share_audio = enabled;
+        self.state.share_audio_active = active;
+        self.check_box(cx, ids!(share_audio_toggle))
+            .set_active(cx, enabled, Animate::No);
+        self.update_share_audio_label(cx);
+    }
+
+    pub(super) fn update_share_audio_label(&self, cx: &mut Cx) {
+        let label = match (
+            self.state.share_audio_active,
+            self.state.share_audio,
+            self.state.compact,
+        ) {
+            (true, _, false) => "电脑声音: 开",
+            (true, _, true) => "声音开",
+            (_, false, false) => "电脑声音: 关",
+            (_, false, true) => "声音关",
+            (_, true, false) => "电脑声音: 未采集",
+            (_, true, true) => "无音轨",
+        };
+        self.widget(cx, ids!(share_audio_btn)).set_text(cx, label);
+    }
+
+    pub(super) fn choose_share_audio(&mut self, cx: &mut Cx, enabled: bool) {
+        self.set_screen_share_audio(cx, enabled, false);
+        cx.action(MeetUiAction::SetScreenShareAudio(enabled));
+    }
+
     pub(super) fn highlight_quality(&mut self, cx: &mut Cx) {
         let mode = self.state.share_quality_mode;
         let label = match mode {
@@ -91,7 +122,9 @@ impl MeetingStageView {
 
     pub(super) fn source_actions(&mut self, cx: &mut Cx, a: &Actions) {
         let clicked = |id| self.button(cx, &[id]).clicked(a);
-        if clicked(id!(close_sources)) {
+        if let Some(enabled) = self.check_box(cx, ids!(share_audio_toggle)).changed(a) {
+            self.choose_share_audio(cx, enabled);
+        } else if clicked(id!(close_sources)) {
             self.show_drawer(cx, Drawer::Closed);
         } else if clicked(id!(refresh_sources)) {
             self.state.source_click = None;
@@ -135,6 +168,8 @@ impl MeetingStageView {
         if let Some(mut panel) = self.view(cx, ids!(sources_panel)).borrow_mut() {
             panel.walk = Walk::fixed(width, (h - 24.).clamp(0., 670.));
         }
+        self.widget(cx, ids!(source_hint))
+            .set_visible(cx, width >= 480.);
         self.widget(cx, ids!(source_heading)).set_text(
             cx,
             if w < 440. {

@@ -48,9 +48,9 @@ use hagency_meet_proto::{
     MeetingInfo, ParticipantSummary, ServerSignalMsg as Server,
 };
 use hagency_meet_ui::{
-    DeviceKind, JoinMeetingDialogView, MeetUiAction as Action, MeetingHubView, MeetingStageView,
-    PreJoinLobbyView, ScreenShareQualityMode as Mode, ScreenShareQualityTier as Tier,
-    UiNetworkQuality, UiPersonalAgentOption,
+    invite_text as invitation, DeviceKind, JoinMeetingDialogView, MeetUiAction as Action,
+    MeetingHubView, MeetingStageView, PreJoinLobbyView, ScreenShareQualityMode as Mode,
+    ScreenShareQualityTier as Tier, UiNetworkQuality, UiPersonalAgentOption,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -79,13 +79,15 @@ enum Prompt {
     Unmute,
 }
 
-#[derive(Default)]
 struct Session {
     page: Page,
     generation: u64,
     name: String,
     language: String,
     code: String,
+    // Only the tab that created or joined the room knows the plaintext PINs.
+    passcodes: HashMap<String, String>,
+    host_passcodes: HashMap<String, String>,
     own: String,
     peers: Vec<ParticipantSummary>,
     waiting: Vec<(String, String)>,
@@ -93,6 +95,8 @@ struct Session {
     mic: bool,
     camera: bool,
     sharing: bool,
+    share_audio: bool,
+    screen_audio: bool,
     recording: bool,
     quality: Mode,
     devices: [usize; 3],
@@ -101,6 +105,54 @@ struct Session {
     quick: bool,
     share_on_join: bool,
     prompt: Prompt,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self {
+            page: Page::Hub,
+            generation: 0,
+            name: String::new(),
+            language: String::new(),
+            code: String::new(),
+            passcodes: HashMap::new(),
+            host_passcodes: HashMap::new(),
+            own: String::new(),
+            peers: Vec::new(),
+            waiting: Vec::new(),
+            agents: Vec::new(),
+            mic: false,
+            camera: false,
+            sharing: false,
+            share_audio: true,
+            screen_audio: false,
+            recording: false,
+            quality: Mode::Auto,
+            devices: [0; 3],
+            videos: HashMap::new(),
+            resume: false,
+            quick: false,
+            share_on_join: false,
+            prompt: Prompt::None,
+        }
+    }
+}
+
+impl Session {
+    fn remember_passcode(&mut self, code: &str, pin: &str) {
+        if validate_passcode(pin) {
+            if let Ok(code) = MeetingCode::parse(code) {
+                self.passcodes
+                    .insert(code.digits().to_owned(), pin.to_owned());
+            }
+        }
+    }
+
+    fn restore_passcode(&self, meeting: &mut MeetingInfo) {
+        if meeting.passcode.is_none() {
+            meeting.passcode = self.passcodes.get(&meeting.meeting_code).cloned();
+        }
+    }
 }
 
 impl AppMain for App {
@@ -136,17 +188,6 @@ impl AppMain for App {
         }
         self.ui.handle_event(cx, event, &mut Scope::empty());
     }
-}
-
-fn invitation(m: &MeetingInfo) -> String {
-    let mut text = format!(
-        "{}\n会议号 {}\nhttps://meeting.hagency.org/j/{}",
-        m.title, m.formatted_code, m.meeting_code
-    );
-    if let Some(pin) = &m.passcode {
-        text.push_str(&format!("\n入会密码 {pin}"))
-    }
-    text
 }
 
 impl App {
@@ -241,6 +282,7 @@ impl App {
             s.set_screen_share_request(cx, None);
             s.set_host_passcode(cx, None);
             s.set_media(cx, false, false, false);
+            s.set_screen_share_audio(cx, true, false);
             s.set_participants(cx, vec![]);
             s.set_waiting(cx, vec![]);
         });
@@ -249,6 +291,8 @@ impl App {
             generation: prev.generation + 1,
             name: prev.name,
             language: prev.language,
+            passcodes: prev.passcodes,
+            host_passcodes: prev.host_passcodes,
             agents: prev.agents,
             devices: prev.devices,
             quality: prev.quality,
@@ -284,7 +328,11 @@ impl App {
             self.notice(cx, "请输入参会昵称", true);
             return;
         }
-        if !trusted && !validate_passcode(pin) {
+        if validate_passcode(pin) {
+            self.state
+                .passcodes
+                .insert(self.state.code.clone(), pin.to_owned());
+        } else if !trusted {
             self.notice(cx, "请输入 6 位数字入会密码", true);
             return;
         }

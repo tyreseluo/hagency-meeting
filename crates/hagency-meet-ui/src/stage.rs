@@ -52,8 +52,9 @@ script_mod! {
             share_banner := RoundedView{
                 visible: false width: Fill height: 44 padding: Inset{left: 14 right: 8} align: Align{y: 0.5} spacing: 8
                 draw_bg +: {color: #x064E3B border_color: #x10B981 border_size: 1 border_radius: 5.0}
-                RoundedView{width: 8 height: 8 draw_bg +: {color: #x34D399 border_radius: 2.0}}
+                sharing_dot := RoundedView{width: 8 height: 8 draw_bg +: {color: #x34D399 border_radius: 2.0}}
                 sharing_label := Caption{width: Fill text: "您正在共享屏幕（参会成员均可实时查看）"}
+                share_audio_btn := StageButton{text: "电脑声音: 未采集" padding: Inset{left: 5 right: 5}}
                 share_quality_btn := StageButton{text: "自动 · 1080p60" padding: Inset{left: 8 right: 8} draw_text +: {color: #x72D3DF}}
                 stop_share_banner_btn := EndButton{height: 30 text: "停止共享"}
             }
@@ -195,16 +196,16 @@ script_mod! {
                     }
                     divider := StageRule{}
                     session := View{width: Fit height: 50 spacing: 6 align: Center
-                        View{width: Fit height: 50 flow: Overlay align: Align{x: 1.}
+                        View{width: Fit height: Fit flow: Overlay align: Align{x: 1.}
                             advisor_btn := StageToolBtn{text: "AI 参谋" draw_icon +: {svg: MeetGlyph.sparkles color: #x72D3DF}}
                             advisor_dot := StageIndicator{draw_bg +: {color: #xFBBF24}}
                         }
                         invite := StageToolBtn{text: "邀请" draw_icon +: {svg: MeetGlyph.user_plus}}
-                        View{width: Fit height: 50 flow: Overlay align: Align{x: 1.}
+                        View{width: Fit height: Fit flow: Overlay align: Align{x: 1.}
                             members := StageToolBtn{text: "成员(0)" draw_icon +: {svg: MeetGlyph.users}}
                             waiting_dot := StageIndicator{draw_bg +: {color: #xFBBF24}}
                         }
-                        View{width: Fit height: 50 flow: Overlay align: Align{x: 1.}
+                        View{width: Fit height: Fit flow: Overlay align: Align{x: 1.}
                             chat := StageToolBtn{text: "聊天" draw_icon +: {svg: MeetGlyph.message_square}}
                             unread_dot := StageIndicator{}
                         }
@@ -322,7 +323,14 @@ script_mod! {
                     }
                 }
                 View{width: Fill height: Fit spacing: 8 align: Align{y: 0.5}
-                    StageNote{width: Fill text: "双击预览可直接共享"}
+                    share_audio_toggle := MeetToggle{
+                        text: "共享电脑声音"
+                        animator +: {active +: {default: @on}}
+                        draw_text +: {color: #xEDF2FA color_active: #x72D3DF color_hover: #fff color_focus: #fff}
+                    }
+                    View{width: Fill height: Fit
+                        source_hint := StageNote{width: Fill text: "双击预览可直接共享"}
+                    }
                     start_share := StagePrimary{width: 114 height: 42 text: "开始共享"}
                 }
             }
@@ -386,6 +394,7 @@ struct Stage {
     flip: bool,
     route: AudioOutputRoute,
     gallery: bool,
+    landscape_fullscreen: bool,
     mode_icon_gallery: Option<bool>,
     compact: bool,
     page: usize,
@@ -397,9 +406,11 @@ struct Stage {
     selected_source: Option<String>,
     source_click: Option<f64>,
     source_textures: HashMap<String, VideoTexture>,
+    share_audio: bool,
+    share_audio_active: bool,
     share_quality_mode: ScreenShareQualityMode,
     share_quality_tier: ScreenShareQualityTier,
-    dock_layout: Option<(bool, bool, bool)>,
+    dock_layout: Option<(u8, u8, bool, bool)>,
     member_views: HashMap<String, WidgetRef>,
     waiting_views: HashMap<String, WidgetRef>,
     start: Option<f64>,
@@ -439,6 +450,7 @@ impl Default for Stage {
             flip: Default::default(),
             route: Default::default(),
             gallery: true,
+            landscape_fullscreen: false,
             mode_icon_gallery: None,
             compact: Default::default(),
             page: Default::default(),
@@ -450,6 +462,8 @@ impl Default for Stage {
             selected_source: None,
             source_click: None,
             source_textures: HashMap::new(),
+            share_audio: true,
+            share_audio_active: false,
             share_quality_mode: Default::default(),
             share_quality_tier: Default::default(),
             dock_layout: Default::default(),
@@ -616,6 +630,45 @@ impl MeetingStageView {
         }
         self.redraw(cx);
     }
+    pub fn is_landscape_fullscreen(&self) -> bool {
+        self.state.landscape_fullscreen
+    }
+
+    fn reset_zoom(&self, cx: &mut Cx) {
+        if let Some(mut board) = self.widget(cx, ids!(board)).borrow_mut::<MeetBoard>() {
+            board.reset_zoom(cx);
+        }
+    }
+
+    /// Apply a host change without echoing a browser fullscreen event back to it.
+    pub fn set_landscape_fullscreen(&mut self, cx: &mut Cx, active: bool) {
+        if active == self.state.landscape_fullscreen || (active && self.presenter().is_none()) {
+            return;
+        }
+        self.state.landscape_fullscreen = active;
+        if active {
+            self.state.gallery = false;
+            self.show_drawer(cx, Drawer::Closed);
+            self.show_network(cx, false);
+        }
+        self.reset_zoom(cx);
+        self.redraw(cx);
+    }
+
+    fn request_fullscreen(&mut self, cx: &mut Cx, active: bool) {
+        let was = self.state.landscape_fullscreen;
+        self.set_landscape_fullscreen(cx, active);
+        if was != self.state.landscape_fullscreen {
+            cx.action(MeetUiAction::SetLandscapeFullscreen(active));
+        }
+    }
+
+    fn check_presenter(&mut self, cx: &mut Cx) {
+        if self.state.landscape_fullscreen && self.presenter().is_none() {
+            self.request_fullscreen(cx, false);
+        }
+    }
+
     pub fn set_meeting(&mut self, cx: &mut Cx, mut meeting: MeetingInfo) {
         if self
             .state
@@ -632,8 +685,10 @@ impl MeetingStageView {
                 self.set_recording_state(cx, false, false, None);
                 self.set_private_whisper(cx, false, 0., 0);
                 self.show_drawer(cx, Drawer::Closed);
+                self.request_fullscreen(cx, false);
                 self.state = Stage {
                     flip: self.state.flip,
+                    share_audio: self.state.share_audio,
                     share_quality_mode: self.state.share_quality_mode,
                     share_quality_tier: self.state.share_quality_tier,
                     ..Default::default()
@@ -853,7 +908,11 @@ impl MeetingStageView {
         }
         self.state.camera = camera;
         self.state.sharing = sharing;
-        self.widget(cx, ids!(share_banner)).set_visible(cx, sharing);
+        if !sharing {
+            self.set_screen_share_audio(cx, self.state.share_audio, false);
+        }
+        self.widget(cx, ids!(share_banner))
+            .set_visible(cx, sharing && !self.state.landscape_fullscreen);
         if sharing && self.state.drawer == Drawer::Sources {
             self.show_drawer(cx, Drawer::Closed);
         }
@@ -1071,6 +1130,7 @@ impl MeetingStageView {
             None
         };
         self.state.participants = peers;
+        self.check_presenter(cx);
         if changed {
             // Level-only updates must not undo a newer explicit role or mute event.
             if let Some((role, blocked)) = self.local_permissions() {
@@ -1187,6 +1247,7 @@ impl MeetingStageView {
             .is_some_and(|(p, _)| p.peer_id == key.0)
         {
             self.state.early_share = None;
+            self.check_presenter(cx);
         }
         self.redraw(cx);
     }
@@ -1418,7 +1479,11 @@ impl MeetingStageView {
 
     fn actions(&mut self, cx: &mut Cx, a: &Actions) {
         let clicked = |id| self.button(cx, &[id]).clicked(a);
-        if clicked(id!(net_pill)) || clicked(id!(net_close)) {
+        if clicked(id!(landscape_btn)) {
+            self.request_fullscreen(cx, !self.state.landscape_fullscreen);
+        } else if clicked(id!(zoom_reset_btn)) {
+            self.reset_zoom(cx);
+        } else if clicked(id!(net_pill)) || clicked(id!(net_close)) {
             let open = clicked(id!(net_pill)) && !self.widget(cx, ids!(net_popover)).visible();
             self.show_network(cx, open);
         } else if clicked(id!(mini)) {
@@ -1461,7 +1526,9 @@ impl MeetingStageView {
             }
             self.state.whisper_key = false;
             cx.action(MeetUiAction::SetPrivateWhisper(start));
-        } else if clicked(id!(mute)) {
+        } else if clicked(id!(mute))
+            || (self.state.landscape_fullscreen && clicked(id!(immersive_mic_btn)))
+        {
             if !self.state.microphone && self.state.self_unmute_blocked {
                 self.show_toast(cx, "主持人已禁止您自行开麦", true);
                 cx.action(MeetUiAction::SetMicrophone(true));
@@ -1482,6 +1549,8 @@ impl MeetingStageView {
                 self.state.sharing,
             );
             cx.action(MeetUiAction::SetCamera(self.state.camera));
+        } else if self.state.sharing && clicked(id!(share_audio_btn)) {
+            self.choose_share_audio(cx, !self.state.share_audio);
         } else if self.state.sharing && clicked(id!(share_quality_btn)) {
             self.cycle_quality(cx);
         } else if self.state.sharing && (clicked(id!(share)) || clicked(id!(stop_share_banner_btn)))
@@ -1513,6 +1582,7 @@ impl MeetingStageView {
         } else if clicked(id!(close_panel)) {
             self.show_drawer(cx, Drawer::Closed);
         } else if clicked(id!(leave)) {
+            self.request_fullscreen(cx, false);
             if self.is_host() && self.state.participants.len() > 1 {
                 self.show_drawer(cx, Drawer::Leave);
             } else {
@@ -1522,9 +1592,9 @@ impl MeetingStageView {
             }
         } else if self.state.drawer == Drawer::Leave && self.is_host() {
             if clicked(id!(leave_only)) || clicked(id!(end_all)) {
-                cx.action(MeetUiAction::LeaveOrEndMeeting {
-                    end_for_all: clicked(id!(end_all)),
-                });
+                let end_for_all = clicked(id!(end_all));
+                self.request_fullscreen(cx, false);
+                cx.action(MeetUiAction::LeaveOrEndMeeting { end_for_all });
                 self.show_drawer(cx, Drawer::Closed);
             }
         } else if self.state.drawer == Drawer::Chat && clicked(id!(send)) {
@@ -1545,21 +1615,70 @@ impl MeetingStageView {
         let size = cx.peek_walk_turtle(walk).size;
         let safe = cx.display_context.safe_area_insets;
         let (integrated, left, right) = self.integrated_titlebar;
-        let outer = Inset {
-            left: 12. + safe.left,
-            right: 12. + safe.right,
-            top: 12. + safe.top,
-            bottom: 12. + safe.bottom,
+        let immersive = self.state.landscape_fullscreen;
+        let w = size.x - safe.left - safe.right;
+        let h = size.y - safe.top - safe.bottom;
+        let show_mini = w >= 600. && h >= 500.;
+        let small = !integrated && !show_mini;
+        let pad = if small { 6. } else { 12. };
+        let spacing = if immersive {
+            0.
+        } else if small {
+            6.
+        } else {
+            10.
         };
-        self.view.layout.padding = if integrated { Inset::default() } else { outer };
+        let outer = Inset {
+            left: pad + safe.left,
+            right: pad + safe.right,
+            top: pad + safe.top,
+            bottom: pad + safe.bottom,
+        };
+        self.view.layout.padding = if integrated || immersive {
+            Inset::default()
+        } else {
+            outer
+        };
+        if let Some(mut content) = self.view(cx, ids!(stage_content)).borrow_mut() {
+            content.layout.spacing = spacing;
+        }
+        for id in [id!(header), id!(footer), id!(dock)] {
+            self.widget(cx, &[id]).set_visible(cx, !immersive);
+        }
+        self.widget(cx, ids!(share_banner))
+            .set_visible(cx, !immersive && self.state.sharing);
+        self.widget(cx, ids!(whisper_banner))
+            .set_visible(cx, !immersive && self.state.whispering);
+        let mobile = is_mobile_width(w.min(h));
+        self.widget(cx, ids!(landscape_btn)).set_text(
+            cx,
+            match (immersive, mobile) {
+                (true, true) => "退出横屏",
+                (true, false) => "退出全屏",
+                (false, true) => "横屏全屏",
+                (false, false) => "全屏观看",
+            },
+        );
+        self.widget(cx, ids!(immersive_mic_btn)).set_text(
+            cx,
+            if self.state.microphone {
+                "静音"
+            } else {
+                "开麦"
+            },
+        );
+        if let Some(mut board) = self.widget(cx, ids!(board)).borrow_mut::<MeetBoard>() {
+            board.immersive = immersive;
+            board.rotate_90 = immersive && size.y > size.x;
+        }
         if let Some(mut body) = self.view(cx, ids!(stage_body)).borrow_mut() {
-            body.layout.padding = if integrated {
+            body.layout.spacing = spacing;
+            body.layout.padding = if integrated && !immersive {
                 Inset { top: 0., ..outer }
             } else {
                 Inset::default()
             };
         }
-        let w = size.x - safe.left - safe.right;
         let (left, right) = if integrated { (left, right) } else { (0., 0.) };
         // Header breakpoints and title reserves include the two standalone 12pt margins.
         let header_w = if integrated {
@@ -1567,10 +1686,11 @@ impl MeetingStageView {
         } else {
             w
         };
-        let h = size.y - safe.top - safe.bottom;
         self.toast.layout(cx, &self.view, w - 24.);
         self.widget(cx, ids!(sharing_label))
-            .set_visible(cx, w >= 440.);
+            .set_visible(cx, w >= 480.);
+        self.widget(cx, ids!(sharing_dot))
+            .set_visible(cx, w >= 360.);
         if self.is_source_picker_open() {
             self.layout_sources(cx, w, h);
         }
@@ -1578,13 +1698,18 @@ impl MeetingStageView {
             card.walk.width = Size::Fixed((w - 24.).clamp(0., 380.));
         }
         let compact = w < WIDE;
-        self.state.compact = compact;
-        self.widget(cx, ids!(route))
-            .set_visible(cx, is_mobile_width(w));
+        if self.state.compact != compact {
+            self.state.compact = compact;
+            self.update_share_audio_label(cx);
+        }
+        let landscape = h < 500. && header_w >= 560.;
+        let route = is_mobile_width(w) || landscape;
+        self.widget(cx, ids!(route)).set_visible(cx, route);
+        self.widget(cx, ids!(mini)).set_visible(cx, show_mini);
         self.widget(cx, ids!(flip)).set_visible(cx, self.state.flip);
-        let narrow = header_w < 680.;
-        let tight = header_w < 510.;
-        self.display_code(cx, header_w < 440.);
+        let narrow = header_w < 680. && !landscape;
+        let tight = header_w < 510. || landscape;
+        self.display_code(cx, header_w < 440. || landscape);
         if let Some(text) = &self.recording {
             self.widget(cx, ids!(rec_text))
                 .set_text(cx, if header_w < 980. { "录制中" } else { text });
@@ -1622,14 +1747,18 @@ impl MeetingStageView {
         }
         if let Some(mut tools) = self.view(cx, ids!(tools)).borrow_mut() {
             tools.layout.spacing = if tight { 3. } else { 8. };
+            // Align the controls with the title above the full-width metadata.
+            tools.walk.margin.bottom = if narrow { 32. } else { 0. };
         }
         let reserve = 580.
             + if self.recording.is_some() { 165. } else { 0. }
             + if self.state.flip { 90. } else { 0. }
             + if MOBILE { 76. } else { 0. };
-        let stack_info = compact || header_w < reserve + 90.;
-        let header_height = if narrow {
-            116.
+        let stack_info = !landscape && (narrow || compact || header_w < reserve + 90.);
+        let header_height = if landscape {
+            40.
+        } else if narrow {
+            72.
         } else if stack_info {
             82.
         } else {
@@ -1640,13 +1769,13 @@ impl MeetingStageView {
             toast.layout.padding.top = if integrated { header_height + 6. } else { 12. };
         }
         if let Some(mut header) = self.view(cx, ids!(header)).borrow_mut() {
-            header.layout.flow = if narrow { Flow::Down } else { Flow::right() };
+            header.layout.flow = if narrow { Flow::Overlay } else { Flow::right() };
             header.layout.align = Align {
-                x: if narrow { 0.5 } else { 0. },
+                x: if narrow { 1. } else { 0. },
                 y: 0.5,
             };
-            header.layout.spacing = if narrow { 5. } else { 8. };
-            let side = if narrow { 6. } else { 14. };
+            header.layout.spacing = if narrow { 0. } else { 8. };
+            let side = if narrow || landscape { 6. } else { 14. };
             header.layout.padding = Inset {
                 left: side + left,
                 right: side + right,
@@ -1667,14 +1796,33 @@ impl MeetingStageView {
                 y: 0.5,
             };
         }
+        if let Some(mut title) = self.view(cx, ids!(title_group)).borrow_mut() {
+            title.walk.width = if narrow || landscape {
+                Size::fill()
+            } else {
+                Size::fit()
+            };
+            title.walk.height = if narrow {
+                Size::Fixed(30.)
+            } else {
+                Size::fit()
+            };
+            title.layout.spacing = if tight { 4. } else { 8. };
+            title.walk.margin.right = if narrow {
+                44. + if route { 64. } else { 0. }
+                    + if self.state.flip { 82. } else { 0. }
+                    + if show_mini { 40. } else { 0. }
+            } else {
+                0.
+            };
+        }
         if let Some(mut label) = self.label(cx, ids!(subject)).borrow_mut() {
-            let reserve = if narrow {
-                if self.recording.is_some() {
-                    160.
-                } else {
-                    80.
-                }
-            } else if stack_info {
+            label.walk.width = if narrow || landscape {
+                Size::fill()
+            } else {
+                Size::fit()
+            };
+            let reserve = if stack_info {
                 if self.recording.is_some() {
                     500.
                 } else {
@@ -1683,9 +1831,14 @@ impl MeetingStageView {
             } else {
                 reserve
             };
-            label.walk.max_width = Some(FitBound::Abs((header_w - reserve).max(62.)));
+            label.walk.max_width = if narrow || landscape {
+                None
+            } else {
+                Some(FitBound::Abs((header_w - reserve).max(62.)))
+            };
         }
-        let two_rows = w < 720.;
+        let two_rows = w < 560.;
+        let slim = two_rows || landscape;
         if let Some(mut v) = self.view(cx, ids!(whisper_banner)).borrow_mut() {
             v.layout.flow = if w < 840. { Flow::Down } else { Flow::right() };
             v.layout.align = Align { x: 0., y: 0.5 };
@@ -1699,35 +1852,58 @@ impl MeetingStageView {
         }
         if let Some(mut v) = self.view(cx, ids!(dock)).borrow_mut() {
             v.layout.flow = if two_rows { Flow::Down } else { Flow::right() };
-            v.walk.height = Size::Fixed(if two_rows { 120. } else { 64. });
-            let side = if w < 510. { 4. } else { 14. };
+            v.walk.height = Size::Fixed(if two_rows {
+                98.
+            } else if landscape {
+                54.
+            } else {
+                64.
+            });
+            v.layout.spacing = if two_rows {
+                4.
+            } else if compact {
+                2.
+            } else {
+                6.
+            };
+            let side = if compact { 4. } else { 14. };
+            let vertical = if two_rows { 5. } else { 6. };
             v.layout.padding = Inset {
                 left: side,
                 right: side,
-                top: 6.,
-                bottom: 6.,
+                top: vertical,
+                bottom: vertical,
             };
         }
         self.widget(cx, ids!(divider)).set_visible(cx, !two_rows);
-        let dock_layout = (compact, w < 900., w < 365.);
+        // Reserve room for all ten tools (including whisper), leave and dividers.
+        let tight_row = !two_rows && w - 2. * pad < 648.;
+        let width = if !two_rows && w < 610. {
+            43
+        } else if w < 365. || tight_row {
+            48
+        } else if compact {
+            52
+        } else if w < 900. {
+            58
+        } else {
+            68
+        };
+        let leave_width = if w < 365. || tight_row { 62 } else { 84 };
+        let dock_layout = (width, leave_width, slim, landscape);
         if self.state.dock_layout != Some(dock_layout) {
             self.state.dock_layout = Some(dock_layout);
-            let width = if w < 365. {
-                48.
-            } else if compact {
-                52.
-            } else if w < 900. {
-                58.
-            } else {
-                68.
-            };
-            let leave_width = if w < 365. { 62. } else { 84. };
+            let height = if slim { 42. } else { 50. };
+            let width = f64::from(width);
+            let leave_width = f64::from(leave_width);
             let mut leave = self.widget(cx, ids!(leave));
             script_apply_eval!(cx,leave,{width: #(leave_width)});
             let font = if compact { 9. } else { 10. };
             for row in [id!(media), id!(session)] {
                 if let Some(mut v) = self.view(cx, &[row]).borrow_mut() {
-                    v.layout.spacing = if w < 365. && row == id!(media) {
+                    v.walk.height = Size::Fixed(height);
+                    v.layout.spacing = if (w < 365. && row == id!(media)) || (!two_rows && w < 610.)
+                    {
                         0.
                     } else if w < 900. {
                         3.
@@ -1738,7 +1914,7 @@ impl MeetingStageView {
             }
             for id in [id!(route), id!(flip)] {
                 let mut b = self.widget(cx, &[id]);
-                let side = if compact { 6. } else { 12. };
+                let side = if compact || landscape { 6. } else { 12. };
                 script_apply_eval!(cx,b,{padding: mod.turtle.Inset{left: #(side) right: #(side)}});
             }
             for id in [
@@ -1754,7 +1930,7 @@ impl MeetingStageView {
                 id!(hand),
             ] {
                 let mut b = self.widget(cx, &[id]);
-                script_apply_eval!(cx,b,{width: #(width) draw_text +: {text_style +: {font_size: #(font)}}});
+                script_apply_eval!(cx,b,{width: #(width) height: #(height) draw_text +: {text_style +: {font_size: #(font)}}});
             }
         }
         self.widget(cx, ids!(sharing_label)).set_text(
@@ -1808,8 +1984,13 @@ impl MeetingStageView {
             }
             self.state.mode_icon_gallery = Some(self.state.gallery);
         }
-        self.widget(cx, ids!(pager))
-            .set_visible(cx, !loading && pages > 1);
+        self.widget(cx, ids!(pager)).set_visible(
+            cx,
+            !immersive
+                && !loading
+                && pages > 1
+                && (self.state.gallery || self.presenter().is_none() || h >= 680.),
+        );
         self.widget(cx, ids!(page))
             .set_text(cx, &format!("{} / {pages}", self.state.page + 1));
         self.button(cx, ids!(next))
@@ -1840,11 +2021,13 @@ impl MeetingStageView {
             .first()
             .map(|(peer, share)| (peer.peer_id.clone(), *share));
         if main != self.state.spotlight || board.gallery != self.state.gallery {
-            board.zoom = Default::default();
+            board.reset_zoom(cx);
         }
         self.state.spotlight = main;
         board.gallery = self.state.gallery;
         board.count = slots.len();
+        board.main_is_share = slots.first().is_some_and(|(_, share)| *share);
+        board.main_aspect = 0.;
         let mut animate = false;
         for (i, (mut peer, share)) in slots.into_iter().enumerate() {
             if self.state.local_peer.as_ref() == Some(&peer.peer_id) {
@@ -1864,21 +2047,22 @@ impl MeetingStageView {
                 *level = target;
             }
             peer.speaking_level = *level;
-            let zoom = if i == 0 {
-                board.zoom
-            } else {
-                Default::default()
-            };
             let view = board.view.children[i].1.as_view();
-            tile(
+            let aspect = tile(
                 cx,
                 &view,
                 Some(&peer),
                 self.state.frames.get(&key),
                 share,
-                self.state.gallery,
-                zoom,
+                i == 0 && board.rotate_90,
+                i == 0 && board.immersive,
             );
+            if i == 0 {
+                board.main_aspect = aspect;
+                if share {
+                    board.share_name.clone_from(&peer.display_name);
+                }
+            }
         }
         if animate && !cx.next_frame_is_pending(self.state.animation) {
             self.state.animation = cx.new_next_frame();
@@ -1907,6 +2091,12 @@ impl Widget for MeetingStageView {
             } else if matches!(event,Event::KeyDown(key) if key.key_code==KeyCode::Escape) {
                 self.show_drawer(cx, Drawer::Closed);
             }
+            return;
+        }
+        if self.state.landscape_fullscreen
+            && matches!(event, Event::KeyDown(key) if key.key_code == KeyCode::Escape)
+        {
+            self.request_fullscreen(cx, false);
             return;
         }
         if self.start_whisper(cx, event) {
@@ -1971,6 +2161,7 @@ impl Widget for MeetingStageView {
                 self.state.timer = cx.start_timeout(1.);
             }
         }
+        self.check_presenter(cx);
         self.layout_stage(cx, walk);
         self.animate_advisor(cx);
         self.update_board(cx);

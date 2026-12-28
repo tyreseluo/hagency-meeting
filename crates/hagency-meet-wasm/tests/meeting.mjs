@@ -20,11 +20,15 @@ const browser = await chromium.launch({
 const failures = [];
 const pages = [];
 
-async function type(page, placeholder, text) {
-    // Click the canvas at the location of Makepad's accessibility node.
-    const field = page.getByPlaceholder(placeholder);
-    const box = await field.boundingBox();
+// Click the canvas at the location of Makepad's accessibility node.
+async function pressNode(page, node) {
+    const box = await node.boundingBox();
+    assert(box && box.width > 0 && box.height > 0, "missing Makepad control");
     await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+}
+
+async function type(page, placeholder, text) {
+    await pressNode(page, page.getByPlaceholder(placeholder));
     await page.waitForFunction(placeholder => document.activeElement.placeholder === placeholder, placeholder);
     if (text === passcode) await page.keyboard.type(text);
     else await page.keyboard.insertText(text);
@@ -67,9 +71,13 @@ async function open(name) {
     assert(colors > 24, "blank WebGL lobby");
     await type(page, "输入您的参会昵称", name);
     await type(page, "输入 6 位入会密码", passcode);
-    await page.mouse.click(728, 500);
+    const back = await page.getByRole("button", { name: "返回", exact: true }).boundingBox();
+    const join = page.getByRole("button", { name: "加入会议", exact: true });
+    const submit = await join.boundingBox();
+    assert(back && submit && back.y < submit.y && submit.width > 260, "lobby back/header and full-width join");
+    await pressNode(page, page.getByRole("checkbox", { name: "入会时开启摄像头", exact: true }));
     await page.waitForFunction(() => framesByKey.local >= 2);
-    await page.mouse.click(1000, 560);
+    await pressNode(page, join);
     await page.waitForFunction(() => meet.transport.rtc?.pc.connectionState === "connected");
     const peer = await page.evaluate(() => meet.transport.self);
     assert(peer);
@@ -97,6 +105,16 @@ try {
         await page.waitForFunction(() => document.body.innerText.includes("会中聊天"));
     }
     console.log("both remote cameras and rosters OK");
+    // Exercise the real copy command without modifying the developer's clipboard.
+    await alice.page.evaluate(() => {
+        Object.defineProperty(navigator.clipboard, "writeText", {
+            value: async text => { window.copiedInvite = text; },
+        });
+    });
+    await pressNode(alice.page, alice.page.getByRole("button", { name: "邀请", exact: true }));
+    await alice.page.waitForFunction(pin => window.copiedInvite?.includes("会议密码：" + pin)
+        && window.copiedInvite.includes("Passcode: " + pin), passcode);
+    console.log("bilingual guest invite OK");
     for (const [sender, receiver, message] of [[alice, bob, "成都你好"], [bob, alice, "Hello Alice"]]) {
         await type(sender.page, "发送消息", message);
         await sender.page.mouse.click(1230, 682);
@@ -106,10 +124,7 @@ try {
     await alice.page.mouse.click(441, 755);
     await received(bob.page, alice.peer + "-screen");
     console.log("remote screen OK");
-    const press = async (page, label) => {
-        const box = await page.getByText(label, { exact: true }).first().boundingBox();
-        await page.mouse.click(box.x + box.width/2, box.y + box.height/2);
-    };
+    const press = (page, label) => pressNode(page, page.getByText(label, { exact: true }).first());
     await press(bob.page, "共享屏幕");
     await press(alice.page, "同意让出");
     await bob.page.waitForFunction(() => document.body.innerText.includes("点击开始共享屏幕"));

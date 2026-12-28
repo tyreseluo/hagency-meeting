@@ -20,7 +20,9 @@ cd "$root"
 if ! command -v cargo-makepad >/dev/null; then
     export PATH="$HOME/.cargo/bin:$PATH"
 fi
-for tool in cargo cargo-makepad gzip python3; do
+python="$HOME/.cache/hagency-wasm-tools/bin/python3"
+[[ -x $python ]] || python=python3
+for tool in cargo cargo-makepad gzip "$python"; do
     command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }
 done
 
@@ -36,13 +38,14 @@ fi
 
 # Never evaluate the generated inline script. Read the emitted artifact names,
 # including content hashes and (when enabled) Makepad's split-module manifest.
-python3 - "$crate" "$out" "$root/scripts/build-wasm-web.sh" <<'PY'
+"$python" - "$crate" "$out" "$root/scripts/build-wasm-web.sh" <<'PY'
 import hashlib
 import json
 from pathlib import Path
 import posixpath
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -64,18 +67,99 @@ if out.is_symlink() or (out.exists() and (not out.is_dir() or
         (any(out.iterdir()) and not (out / ".meet-wasm-dist").is_file()))):
     sys.exit(f"Choose an empty directory or a previous Meet distribution: {out}")
 out.parent.mkdir(parents=True, exist_ok=True)
-brotli = shutil.which("brotli")
+brotli_cli = shutil.which("brotli")
+if not brotli_cli:
+    try:
+        import brotli
+    except ImportError:
+        brotli = None
+        print("Brotli unavailable; generating gzip only", file=sys.stderr)
 
 def files(root):
     return sorted(p for p in root.rglob("*") if p.is_file())
+
+def clear_sidecars(path):
+    for ext in (".gz", ".br"):
+        Path(str(path) + ext).unlink(missing_ok=True)
 
 def replace_text(path, text):
     if path.exists() and path.read_text() == text:
         return
     path.write_text(text)
-    # cargo-makepad also compresses its HTML and JS. Never serve old bytes.
-    for ext in (".gz", ".br"):
-        Path(str(path) + ext).unlink(missing_ok=True)
+    clear_sidecars(path)
+
+font_root = "makepad_widgets/resources/"
+latin_fonts = ["IBMPlexSans-Text.ttf", "IBMPlexSans-SemiBold.ttf"]
+cjk_fonts = ["LXGWWenKaiRegular.ttf", "LXGWWenKaiBold.ttf"]
+
+def unicode_cmap(font):
+    try:
+        return font.getBestCmap()
+    except IndexError:
+        # Makepad's LXGW format 4 exceeds its 16-bit length field. Its
+        # format 12 covers the entire repertoire, including the BMP.
+        from fontTools.ttLib import newTable
+        from fontTools.ttLib.tables._c_m_a_p import CmapSubtable
+        raw = font.reader["cmap"]
+        for i in range(struct.unpack_from(">H", raw, 2)[0]):
+            platform, encoding, offset = struct.unpack_from(">HHI", raw, 4 + 8 * i)
+            if (platform, encoding) != (3, 10) or struct.unpack_from(">H", raw, offset)[0] != 12:
+                continue
+            full = CmapSubtable.newSubtable(12)
+            full.platformID, full.platEncID = platform, encoding
+            length = struct.unpack_from(">I", raw, offset + 4)[0]
+            full.decompile(raw[offset:offset + length], font)
+            bmp = CmapSubtable.newSubtable(4)
+            bmp.platformID, bmp.platEncID, bmp.language = 3, 1, 0
+            bmp.cmap = {cp: glyph for cp, glyph in full.cmap.items() if cp < 0xFFFF}
+            font["cmap"] = newTable("cmap")
+            font["cmap"].tableVersion = 0
+            font["cmap"].tables = [bmp, full]
+            return full.cmap
+        raise
+
+def subset_cjk(dist):
+    try:
+        from fontTools import subset
+        from fontTools.ttLib import TTFont
+    except ImportError:
+        print("fontTools unavailable; keeping full CJK fonts", file=sys.stderr)
+        return
+
+    points = set()
+    for start, end in [(0x20, 0x24F), (0x2000, 0x27BF), (0x3000, 0x303F),
+                       (0xFE10, 0xFE6F), (0xFF00, 0xFFEF)]:
+        points.update(range(start, end + 1))
+    for high in range(0xA1, 0xF8):
+        for low in range(0xA1, 0xFF):
+            try:
+                points.add(ord(bytes((high, low)).decode("gb2312")))
+            except UnicodeDecodeError:
+                pass
+    for path in files(Path("crates")):
+        if path.suffix in (".rs", ".js", ".html", ".css"):
+            points.update(map(ord, path.read_text(encoding="utf-8")))
+
+    for name in cjk_fonts:
+        path = dist / font_root / name
+        if not path.is_file():
+            continue
+        original = path.stat().st_size
+        # Keep source bounds, line metrics and timestamps stable across builds.
+        with TTFont(path, recalcBBoxes=False, recalcTimestamp=False) as font:
+            expected = points.intersection(unicode_cmap(font))
+            options = subset.Options(layout_features=["*"], notdef_outline=True)
+            # Unsupported legacy Apple shaping tables reference pre-subset glyph IDs.
+            options.drop_tables.extend(["feat", "morx", "FFTM"])
+            subsetter = subset.Subsetter(options=options)
+            subsetter.populate(unicodes=points)
+            subsetter.subset(font)
+            font.save(path)
+        with TTFont(path) as result:
+            if not expected.issubset(result.getBestCmap()):
+                sys.exit(f"Lost required glyphs while subsetting {name}")
+        clear_sidecars(path)
+        print(f"{name}: {original:,} -> {path.stat().st_size:,} bytes")
 
 with tempfile.TemporaryDirectory(prefix=".meet-build-", dir=out.parent) as tmp:
     dist = Path(tmp) / "dist"
@@ -99,6 +183,13 @@ with tempfile.TemporaryDirectory(prefix=".meet-build-", dir=out.parent) as tmp:
     box-sizing: border-box;
     user-select: none;
     -webkit-user-select: none;
+}
+html, body, canvas.full_canvas {
+    touch-action: none;
+    overscroll-behavior: none;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
 }
 html, body {
     margin: 0;
@@ -293,6 +384,7 @@ canvas.full_canvas:focus-visible {
 }
 """
     replace_text(dist / "makepad_platform/full_canvas.css", LOADER_CSS)
+    subset_cjk(dist)
 
     digest = hashlib.sha256(Path(script).read_bytes())
     for p in files(dist):
@@ -305,7 +397,7 @@ canvas.full_canvas:focus-visible {
         if name.startswith("/") or ".." in Path(name).parts or not (dist / name).is_file():
             sys.exit(f"Missing or unsafe web asset: {name}")
         url = "/wasm/" + quote(name)
-        return url + ("?v=" + version if name.endswith((".wasm", ".js", ".mjs", ".css")) else "")
+        return url + ("?v=" + version if name.endswith((".wasm", ".js", ".mjs", ".css", ".ttf", ".otf")) else "")
 
     # Root every local import, including the host's ./makepad_platform alias.
     # Keep API paths, blob URLs and external module specifiers untouched.
@@ -357,6 +449,11 @@ function meetResourceURL(raw) {
 
     host_url = asset("host/meet_wasm_host.js")
     wasm_raw_bytes = (dist / wasm).stat().st_size
+    preload_fonts = []
+    for name in latin_fonts + cjk_fonts:
+        path = font_root + name
+        if (dist / path).is_file():
+            preload_fonts.append({"url": asset(path), "bytes": (dist / path).stat().st_size})
     workers = ""
     for name in ("audio_worklet", "web_worker"):
         path = f"makepad_platform/{name}.js"
@@ -367,6 +464,7 @@ function meetResourceURL(raw) {
 await MeetWasmWebGL.boot({{
     wasmUrl: "{asset(wasm)}",
     wasmBytes: {wasm_raw_bytes},
+    preloadFonts: {json.dumps(preload_fonts)},
     options: {json.dumps(options)},
 }});
 """)
@@ -377,7 +475,7 @@ await MeetWasmWebGL.boot({{
 <head>
 <meta charset="utf-8">
 <base href="/wasm/">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <meta name="theme-color" content="#EEF2F7">
 <title>HAgency Meet</title>
 <style>{LOADER_CSS}</style>
@@ -406,10 +504,13 @@ await MeetWasmWebGL.boot({{
 </html>
 """)
     for p in files(dist):
-        if p.suffix in (".js", ".mjs", ".css", ".wasm", ".ttf", ".otf"):
+        if p.suffix in (".js", ".mjs", ".css", ".html", ".wasm", ".ttf", ".otf"):
             subprocess.run(["gzip", "-k", "-9", "-f", str(p)], check=True)
-            if brotli:
-                subprocess.run([brotli, "-k", "-q", "11", "-f", str(p)], check=True)
+            quality = 9 if p.suffix in (".ttf", ".otf") else 11
+            if brotli_cli:
+                subprocess.run([brotli_cli, "-k", "-q", str(quality), "-f", str(p)], check=True)
+            elif brotli:
+                Path(str(p) + ".br").write_bytes(brotli.compress(p.read_bytes(), quality=quality))
     (dist / ".meet-wasm-dist").write_text(version + "\n")
     previous = Path(tmp) / "previous"
     if out.exists():

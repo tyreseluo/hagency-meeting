@@ -42,7 +42,7 @@ script_mod! {
         draw_bg +: {
             frame_tex: texture_2d(float)
             corner: instance(6.5) aspect: instance(0.0)
-            is_share: instance(0.0)
+            is_share: instance(0.0) rotate_90: instance(0.0)
             level: instance(0.0)
             zoom: instance(1.0)
             pan: instance(vec2(0.0,0.0))
@@ -52,17 +52,24 @@ script_mod! {
                 let background = #x172130.mix(#x0D131D,self.pos.y)
                 let mut ink = background
                 if self.aspect > 0.0 {
-                    let ratio = s.x / max(s.y,1.) / self.aspect
+                    let p = self.pos - 0.5 - self.pan
+                    let mut q = p
+                    let mut ratio = s.x / max(s.y,1.) / self.aspect
+                    if self.rotate_90 > 0.5 {
+                        q = vec2(p.y, -p.x)
+                        ratio = s.y / max(s.x,1.) / self.aspect
+                    }
                     let mut fit = vec2(min(1.,ratio),min(1.,1./ratio))
                     if self.is_share > 0.5 {
                         ink = #x070B14
                         fit = vec2(max(1.,ratio),max(1.,1./ratio))
                     }
-                    let uv = (self.pos - 0.5 - self.pan) * fit / self.zoom + 0.5
+                    let uv = q * fit / self.zoom + 0.5
                     if uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0 {
                         ink = self.frame_tex.sample(uv)
                     }
                 }
+                if self.corner < 0.5 { return ink }
                 let glow = smoothstep(0.0,0.05,self.level)
                 sdf.box(1.5,1.5,s.x-3.,s.y-3.,self.corner)
                 sdf.fill_keep(ink)
@@ -372,16 +379,54 @@ impl Default for Zoom {
     }
 }
 impl Zoom {
-    pub fn change(&mut self, rect: Rect, at: Vec2d, factor: f64, pan: Vec2d) {
-        let scale = (self.scale * factor).clamp(1., 8.);
+    /// Mirror MeetTile's fit, swapping the axes back into screen space
+    /// before limiting the pan. A letterboxed axis stays centered.
+    pub fn clamp_to(&mut self, rect: Rect, aspect: f64, is_share: bool, rotate_90: bool) {
+        let s = rect.size;
+        if aspect <= 0. || s.x <= 1. || s.y <= 1. || self.scale <= 1.005 {
+            *self = Self::default();
+            return;
+        }
+        self.scale = self.scale.min(4.);
+        let ratio = if rotate_90 { s.y / s.x } else { s.x / s.y } / aspect;
+        let fit = |r: f64| if is_share { r.max(1.) } else { r.min(1.) };
+        let (x, y) = (fit(ratio), fit(1. / ratio));
+        let (x, y) = if rotate_90 { (y, x) } else { (x, y) };
+        let limit_x = s.x * 0.5 * (self.scale / x - 1.).max(0.);
+        let limit_y = s.y * 0.5 * (self.scale / y - 1.).max(0.);
+        self.offset.x = self.offset.x.clamp(-limit_x, limit_x);
+        self.offset.y = self.offset.y.clamp(-limit_y, limit_y);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn change(
+        &mut self,
+        rect: Rect,
+        aspect: f64,
+        is_share: bool,
+        rotate_90: bool,
+        at: Vec2d,
+        factor: f64,
+        pan: Vec2d,
+    ) {
+        let scale = (self.scale * factor).clamp(1., 4.);
         let focus = at - rect.pos - rect.size * 0.5;
-        let offset = focus + (self.offset - focus) * (scale / self.scale) + pan;
-        let limit = rect.size * ((scale - 1.) * 0.5);
-        self.offset = dvec2(
-            offset.x.clamp(-limit.x, limit.x),
-            offset.y.clamp(-limit.y, limit.y),
-        );
+        self.offset = focus + (self.offset - focus) * (scale / self.scale) + pan;
         self.scale = scale;
+        self.clamp_to(rect, aspect, is_share, rotate_90);
+    }
+
+    pub fn apply(self, cx: &mut Cx, v: &mut View, size: Vec2d) {
+        v.draw_bg
+            .set_dyn_instance(cx, id!(zoom), &[self.scale as f32]);
+        v.draw_bg.set_dyn_instance(
+            cx,
+            id!(pan),
+            &[
+                (self.offset.x / size.x.max(1.)) as f32,
+                (self.offset.y / size.y.max(1.)) as f32,
+            ],
+        );
     }
 }
 
@@ -392,17 +437,17 @@ pub(crate) fn tile(
     who: Option<&ParticipantSummary>,
     frame: Option<&VideoTexture>,
     share: bool,
-    gallery: bool,
-    zoom: Zoom,
-) {
+    rotate_90: bool,
+    immersive: bool,
+) -> f64 {
     let Some(mut v) = tile.borrow_mut() else {
-        return;
+        return 0.;
     };
     let mut aspect = 0.;
     if let Some(surface) = frame.filter(|_| share || !who.is_some_and(|p| p.video_muted)) {
         if let Some(texture) = surface.texture() {
             v.draw_bg.set_texture(0, texture);
-            aspect = surface.size.0 as f32 / surface.size.1 as f32;
+            aspect = surface.size.0 as f64 / surface.size.1 as f64;
         }
     }
     if aspect == 0. {
@@ -411,8 +456,8 @@ pub(crate) fn tile(
     let level = who
         .filter(|p| !p.audio_muted)
         .map_or(0., |p| p.speaking_level.clamp(0., 1.));
-    let size = v.area().rect(cx).size;
-    v.draw_bg.set_dyn_instance(cx, id!(aspect), &[aspect]);
+    v.draw_bg
+        .set_dyn_instance(cx, id!(aspect), &[aspect as f32]);
     v.draw_bg
         .set_dyn_instance(cx, id!(is_share), &[if share { 1. } else { 0. }]);
     v.widget(cx, ids!(raised_hand))
@@ -421,15 +466,9 @@ pub(crate) fn tile(
     v.widget(cx, ids!(mic_dot)).set_visible(cx, !share);
     v.draw_bg.set_dyn_instance(cx, id!(level), &[level]);
     v.draw_bg
-        .set_dyn_instance(cx, id!(zoom), &[zoom.scale as f32]);
-    v.draw_bg.set_dyn_instance(
-        cx,
-        id!(pan),
-        &[
-            (zoom.offset.x / size.x.max(1.)) as f32,
-            (zoom.offset.y / size.y.max(1.)) as f32,
-        ],
-    );
+        .set_dyn_instance(cx, id!(rotate_90), &[if rotate_90 { 1. } else { 0. }]);
+    v.widget(cx, ids!(caption)).set_visible(cx, !immersive);
+    v.widget(cx, ids!(agent_corner)).set_visible(cx, !immersive);
     v.widget(cx, ids!(avatar)).set_visible(cx, aspect == 0.);
     let count = who.map_or(0, |p| p.personal_agent_count);
     v.widget(cx, ids!(agent_badge)).set_visible(cx, count > 0);
@@ -445,13 +484,6 @@ pub(crate) fn tile(
             ParticipantRole::Member => "",
         };
         set_identity(cx, &v, &p.display_name, p.audio_muted);
-        let caption = if share && gallery {
-            format!("{} 正在共享屏幕", p.display_name)
-        } else if share {
-            format!("{} 正在共享屏幕 · 滚轮/双指缩放", p.display_name)
-        } else {
-            format!("{}{role}", p.display_name)
-        };
         v.widget(cx, ids!(initial)).set_text(
             cx,
             &p.display_name
@@ -461,6 +493,10 @@ pub(crate) fn tile(
                 .unwrap_or('?')
                 .to_string(),
         );
-        v.widget(cx, ids!(name)).set_text(cx, &caption);
+        if !share {
+            v.widget(cx, ids!(name))
+                .set_text(cx, &format!("{}{role}", p.display_name));
+        }
     }
+    aspect
 }
