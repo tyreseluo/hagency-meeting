@@ -5,12 +5,12 @@ use crate::{
     ReplyAudience, RollingMeetingMemory, RuleAndContextAdvisorBackend, TaskDispatchRouter,
     TranscriptTurn,
 };
-use fluxrtc_agent::{
+use hvox_agent::{
     audio_bus, ActionDispatchSink, ActionDraft, ActionGate, AgentSession, AudioConsumer,
     AudioProducer, CaptureStep, GateError, PacedAudioInjector, PacedProducer, PlaybackPacket,
     StreamKey, TurnError, TurnToken,
 };
-use fluxrtc_proto::{
+use hvox_proto::{
     ActionApprovalDecision, ActionProposal, ActionProposalStatus, ActionReceipt, BargeInNotice,
     PcmFrame10ms, PeerKey, SendOutcome, Tick, TurnId,
 };
@@ -112,7 +112,7 @@ impl FluxVoiceInput {
     }
 }
 
-// FluxRTC uses nonzero turn IDs. Arm only when the wake detector actually
+// HVox uses nonzero turn IDs. Arm only when the wake detector actually
 // requests advice. Dropping the future must not disarm a newer generation.
 struct PendingResponse<'a> {
     active: &'a AtomicU64,
@@ -204,7 +204,7 @@ impl FluxVoiceStream {
         now: Tick,
         emit: impl FnMut(PcmFrame10ms),
     ) -> Result<CaptureStep, TurnError> {
-        // FluxRTC uses the TTS flag for its two-frame interruption detector.
+        // HVox uses the TTS flag for its two-frame interruption detector.
         // Preserve the detector candidate across the model-to-audio handoff.
         let current = self.injector().turn_id();
         let responding = self.response.load(Ordering::Acquire) == current.0;
@@ -223,7 +223,7 @@ impl FluxVoiceStream {
         }
     }
 
-    // Called after FluxRTC has rotated the generation and reset its detector.
+    // Called after HVox has rotated the generation and reset its detector.
     fn clear_response(&mut self, turn: TurnId) {
         self.playing = false;
         self.armed = false;

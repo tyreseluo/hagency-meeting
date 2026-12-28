@@ -6,8 +6,8 @@ use crate::{
     media::State,
     Command, Request, SfuConfig, SfuEngine,
 };
-use fluxrtc_proto::RoomKey;
-use fluxrtc_transport::{Mux, MuxConfig, Shard};
+use hvox_proto::RoomKey;
+use hvox_transport::{Mux, MuxConfig, Shard};
 use std::{
     collections::HashMap,
     io,
@@ -252,7 +252,7 @@ fn spawn_leave_drain(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fluxrtc_proto::PeerKey;
+    use hvox_proto::PeerKey;
 
     #[tokio::test(flavor = "current_thread")]
     async fn idle_shard_retries_after_the_inline_budget_is_exhausted() {

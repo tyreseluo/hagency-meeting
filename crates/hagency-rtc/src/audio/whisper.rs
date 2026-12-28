@@ -5,7 +5,7 @@ use std::sync::{
 };
 
 const CAPACITY: usize = 30 * 16_000;
-const TAIL: usize = fluxrtc_proto::WHISPER_TAIL_GUARD_SAMPLES_48K;
+const TAIL: usize = hvox_proto::WHISPER_TAIL_GUARD_SAMPLES_48K;
 
 #[derive(Default)]
 struct Capture {

@@ -1,6 +1,6 @@
-use fluxrtc_proto::{CodecKind as Codec, QualityLayer as Quality};
-use fluxrtc_transport::str0m::media::{Mid, Rid};
 use hagency_meet_proto::{MediaTrackKind as Kind, VideoQualityLayer as Layer};
+use hvox_proto::{CodecKind as Codec, QualityLayer as Quality};
+use hvox_transport::str0m::media::{Mid, Rid};
 use std::collections::{HashMap, HashSet};
 
 pub(super) fn prefer_g722(sdp: &str) -> String {

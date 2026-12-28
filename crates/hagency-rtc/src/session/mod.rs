@@ -137,8 +137,8 @@ impl RtcSessionController {
     pub fn estimated_uplink_bps(&self) -> Option<u64> {
         self.ui.quality.load().estimated_uplink_bps
     }
-    /// Project the same complete stats cycle into the FluxRTC schema.
-    pub fn flux_network_quality(&self) -> fluxrtc_proto::PeerNetworkSnapshot {
+    /// Project the same complete stats cycle into the HVox schema.
+    pub fn flux_network_quality(&self) -> hvox_proto::PeerNetworkSnapshot {
         (&self.ui.quality.load().network).into()
     }
     pub fn pop_event(&self) -> Option<Event> {

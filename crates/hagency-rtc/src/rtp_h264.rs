@@ -1,7 +1,7 @@
 //! RFC 6184 compatibility surface. Convert the RTC thread's monotonic
-//! Instants to FluxRTC ticks relative to the first packet of each SSRC.
-use fluxrtc_client::video_reassembly;
-use fluxrtc_proto::Tick;
+//! Instants to HVox ticks relative to the first packet of each SSRC.
+use hvox_client::video_reassembly;
+use hvox_proto::Tick;
 use std::time::{Duration, Instant};
 pub(crate) use video_reassembly::is_refresh;
 pub use video_reassembly::{packetize, packetize_into, split_annex_b, MAX_PAYLOAD, MTU};

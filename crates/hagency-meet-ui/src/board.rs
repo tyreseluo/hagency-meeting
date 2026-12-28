@@ -232,7 +232,9 @@ impl Widget for MeetBoard {
                                 .set_text(cx, &format!("{} {suffix}", self.share_name));
                         }
                     }
+                    let compact_pill = cell.size.y < 68.;
                     if let Some(mut medal) = v.view(cx, ids!(medallion)).borrow_mut() {
+                        medal.visible = !compact_pill;
                         let diameter = (cell.size.y - 30.).min(cell.size.x - 10.).clamp(24., 68.);
                         medal.walk = Walk::fixed(diameter, diameter);
                     }
@@ -246,6 +248,16 @@ impl Widget for MeetBoard {
                         0.
                     };
                     crate::video::layout_badges(cx, &v, cell.size.x - reserve);
+                    let audio_pill = compact_pill && v.widget(cx, ids!(avatar)).visible();
+                    if let Some(mut cap) = v.view(cx, ids!(caption)).borrow_mut() {
+                        cap.layout.align = Align {
+                            x: 0.0,
+                            y: if audio_pill { 0.5 } else { 1.0 },
+                        };
+                        if audio_pill {
+                            cap.layout.padding.top = cap.layout.padding.bottom;
+                        }
+                    }
                     if let Some(mut corner) = v.view(cx, ids!(agent_corner)).borrow_mut() {
                         corner.layout.padding.right += reserve;
                     }

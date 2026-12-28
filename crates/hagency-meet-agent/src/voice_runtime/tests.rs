@@ -1,7 +1,7 @@
 use super::*;
 use crate::{AdviceContext, AdvisorText, AgentPresenceMode, DispatchReceipt, TaskDispatchSink};
-use fluxrtc_agent::{AudioRoute, PaceError, TurnStep};
-use fluxrtc_proto::{CodecKind, PacedAudioChunk, ScopeEpoch, VoiceScope};
+use hvox_agent::{AudioRoute, PaceError, TurnStep};
+use hvox_proto::{CodecKind, PacedAudioChunk, ScopeEpoch, VoiceScope};
 use std::{sync::Mutex, time::Duration};
 
 fn key(private: bool) -> StreamKey {

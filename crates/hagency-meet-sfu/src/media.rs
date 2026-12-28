@@ -1,4 +1,4 @@
-//! Shard-local Hagency signaling adapter. FluxRTC owns ICE, DTLS, RTP,
+//! Shard-local Hagency signaling adapter. HVox owns ICE, DTLS, RTP,
 //! sequence translation, retransmission history and generational routing.
 mod bridge;
 mod h264;
@@ -10,23 +10,23 @@ use crate::{
     sdp::{self, TrackInfo},
     AudioTapEvent, CascadeControlEvent, CascadeRtpPacket, Command, LayerDemand,
 };
-use fluxrtc_core::{EdgeReader, Router, SubscriptionOptions};
-use fluxrtc_proto::{
+use hagency_meet_proto::{
+    ClientSignalMsg as Client, MediaTrackKind as Kind, ServerSignalMsg as Server,
+    VideoQualityLayer as Layer,
+};
+use hvox_core::{EdgeReader, Router, SubscriptionOptions};
+use hvox_proto::{
     CodecKind, DownlinkKey, EgressSink, EntityKind, IngressPacketRef, KeyframeDemand, MediaKind,
     PacketRewrite, PeerKey, RoomEpoch, RoomKey, ScopeEpoch, SendOutcome, TemporalLayer, Tick,
     TrackKey, VoiceScope,
 };
-use fluxrtc_transport::{
+use hvox_transport::{
     str0m::{
         format::Codec,
         media::{Direction, KeyframeRequestKind, MediaKind as Media, Mid, Rid},
         Candidate, Event,
     },
     Binding, Inbound, PeerEvent, Shard,
-};
-use hagency_meet_proto::{
-    ClientSignalMsg as Client, MediaTrackKind as Kind, ServerSignalMsg as Server,
-    VideoQualityLayer as Layer,
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -132,7 +132,7 @@ pub(super) struct State {
     audio: broadcast::Sender<AudioTapEvent>,
     demand: broadcast::Sender<LayerDemand>,
 }
-fn routing(e: fluxrtc_core::RouterError) -> io::Error {
+fn routing(e: hvox_core::RouterError) -> io::Error {
     io::Error::other(format!("{e:?}"))
 }
 fn media_kind(k: Kind) -> MediaKind {
@@ -171,7 +171,7 @@ impl State {
             pending_leaves: VecDeque::new(),
             leave_drain_active: false,
             // Only live edge snapshots are needed for opaque forwarding.
-            router: Router::with_cache_limits(fluxrtc_core::CacheLimits {
+            router: Router::with_cache_limits(hvox_core::CacheLimits {
                 packets: 0,
                 max_age_us: 0,
             }),
@@ -576,7 +576,7 @@ impl Room {
         key: PeerKey,
         sending: &HashSet<Mid>,
     ) {
-        // FluxRTC invalidates TX bindings in either negotiation direction.
+        // HVox invalidates TX bindings in either negotiation direction.
         // Keep the logical subscription only if the SFU can still send.
         let member = self.members.get_mut(&key).unwrap();
         member.pending = false;
@@ -1021,18 +1021,13 @@ mod tests {
         room: RoomKey,
         id: &str,
         kind: Media,
-    ) -> (
-        PeerKey,
-        Mid,
-        fluxrtc_transport::Peer,
-        mpsc::Receiver<Server>,
-    ) {
+    ) -> (PeerKey, Mid, hvox_transport::Peer, mpsc::Receiver<Server>) {
         let (tx, mut rx) = mpsc::channel(4);
         state
             .command(shard, room, id.into(), Command::Join("test".into(), tx))
             .unwrap();
         let key = state.rooms[&room].key(id).unwrap();
-        let mut remote = fluxrtc_transport::Peer::new(key, false, false, Instant::now()).unwrap();
+        let mut remote = hvox_transport::Peer::new(key, false, false, Instant::now()).unwrap();
         let (mid, sdp) = remote.offer(kind, Direction::SendOnly, id.into()).unwrap();
         state
             .command(
@@ -1063,7 +1058,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn full_route_channel_revokes_both_directions_before_reconnect() {
-        let mux = fluxrtc_transport::Mux::bind("127.0.0.1:0".parse().unwrap(), 1, |_, _, _, _| {})
+        let mux = hvox_transport::Mux::bind("127.0.0.1:0".parse().unwrap(), 1, |_, _, _, _| {})
             .await
             .unwrap();
         let wire = RoomKey::new(0, 1);
@@ -1137,7 +1132,7 @@ mod tests {
 
     #[tokio::test]
     async fn retirement_only_offer_stops_at_either_churn_limit() {
-        let mux = fluxrtc_transport::Mux::bind("127.0.0.1:0".parse().unwrap(), 1, |_, _, _, _| {})
+        let mux = hvox_transport::Mux::bind("127.0.0.1:0".parse().unwrap(), 1, |_, _, _, _| {})
             .await
             .unwrap();
         let wire = RoomKey::new(0, 1);
@@ -1167,7 +1162,7 @@ mod tests {
 
     #[tokio::test]
     async fn pending_video_offer_never_replays_a_previous_level() {
-        let mux = fluxrtc_transport::Mux::bind("127.0.0.1:0".parse().unwrap(), 1, |_, _, _, _| {})
+        let mux = hvox_transport::Mux::bind("127.0.0.1:0".parse().unwrap(), 1, |_, _, _, _| {})
             .await
             .unwrap();
         let wire = RoomKey::new(0, 1);
@@ -1182,7 +1177,7 @@ mod tests {
                     mid,
                     rid: None,
                     codec: CodecKind::H264,
-                    header: fluxrtc_proto::RtpHeaderMeta {
+                    header: hvox_proto::RtpHeaderMeta {
                         ssrc: 1,
                         seq_no,
                         ..Default::default()
@@ -1206,7 +1201,7 @@ mod tests {
 
     #[tokio::test]
     async fn audio_only_subscriber_adds_first_camera_after_receiving_video() {
-        let mux = fluxrtc_transport::Mux::bind("127.0.0.1:0".parse().unwrap(), 1, |_, _, _, _| {})
+        let mux = hvox_transport::Mux::bind("127.0.0.1:0".parse().unwrap(), 1, |_, _, _, _| {})
             .await
             .unwrap();
         let wire = RoomKey::new(0, 1);
@@ -1256,7 +1251,7 @@ mod tests {
 
     #[tokio::test]
     async fn twcc_video_target_follows_room_video_and_late_connections() {
-        let mux = fluxrtc_transport::Mux::bind("127.0.0.1:0".parse().unwrap(), 1, |_, _, _, _| {})
+        let mux = hvox_transport::Mux::bind("127.0.0.1:0".parse().unwrap(), 1, |_, _, _, _| {})
             .await
             .unwrap();
         let wire = RoomKey::new(0, 1);

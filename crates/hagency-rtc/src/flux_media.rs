@@ -1,25 +1,25 @@
-//! Media primitives shared by the Hagency session and scoped FluxRTC drivers.
+//! Media primitives shared by the Hagency session and scoped HVox drivers.
 //! The meeting mic and system audio MIDs are both public. Never send private RTP or
 //! assume a RED PT. Scoped drivers supply the authenticated MID pair and clock.
 use crate::{
     audio::{decode_g722, encode_g722, G722Decoder, G722Encoder, Resampler, MAX_PACKET, SAMPLES},
     NetworkQualitySnapshot,
 };
-use fluxrtc_client::{
+use hvox_client::{
     jitter::{AudioDecoder, Recovery},
     quality::{Counters, NetworkSample},
     red_uplink::{unpack_blocks, Block, RedError},
     whisper::Binding,
     JitterBuffer, NetworkQuality, WhisperUplinkController, MAX_PAYLOAD,
 };
-use fluxrtc_proto::{NetworkGrade, PeerNetworkSnapshot, Tick, TransportKind};
+use hvox_proto::{NetworkGrade, PeerNetworkSnapshot, Tick, TransportKind};
 
 const SLOTS: usize = 32;
 const MIX_TOLERANCE_US: u64 = 1_000;
 const PHASE_RUN: u8 = 3;
 
 // Mirror primary presence for the mixer's early-read decision. For an Opus
-// frame larger than FluxRTC's wire MTU, retain just its trailing bytes here.
+// frame larger than HVox's wire MTU, retain just its trailing bytes here.
 // The primary prefix in the jitter buffer still participates in timing/FEC.
 #[derive(Clone, Copy)]
 struct Primary {
@@ -168,7 +168,7 @@ impl FluxPlayout {
         }
         self.candidate = None;
         let mut offset = delta / step;
-        // Follow FluxRTC's own reanchors on large jumps and sustained late
+        // Follow HVox's own reanchors on large jumps and sustained late
         // arrivals too. Before the first render it can instead prepend data.
         if off_grid || offset >= SLOTS as i32 || (offset < 0 && self.started) {
             for slot in self.slots.iter_mut() {

@@ -399,7 +399,8 @@ export class MeetWasmWebGL extends WasmWebGL {
         const deadline = (this.fontDeadline ??= this.dispatch?.fontDeadline ?? performance.now() + 6000);
         const waiting = () =>
             performance.now() < deadline &&
-            (this._pendingFontCount > 0 || (fonts && [...fonts.keys()].some((path) => /LXGWWenKai/i.test(path))));
+            (this._pendingFontCount > 0 ||
+                (!this._cjkRequested && fonts && [...fonts.keys()].some((path) => /LXGWWenKai/i.test(path))));
         if (waiting()) {
             this._meetLoaderTimer ??= setTimeout(() => {
                 this._meetLoaderTimer = null;

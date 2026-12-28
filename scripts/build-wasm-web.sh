@@ -222,6 +222,7 @@ canvas.full_canvas:focus-visible {
     align-items: center;
     justify-content: center;
     padding: 24px;
+    pointer-events: none;
     background:
         radial-gradient(680px 440px at 50% 34%, rgba(11, 114, 130, 0.09) 0%, rgba(255, 255, 255, 0.78) 46%, rgba(238, 242, 247, 0) 100%),
         linear-gradient(180deg, #F6F9FD 0%, #EAF0F7 100%);
@@ -367,6 +368,7 @@ canvas.full_canvas:focus-visible {
     color: #C43245;
 }
 .meet_loader_retry {
+    pointer-events: auto;
     margin-top: 14px;
     height: 38px;
     padding: 0 20px;
@@ -478,6 +480,7 @@ await MeetWasmWebGL.boot({{
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <meta name="theme-color" content="#EEF2F7">
 <title>HAgency Meet</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2309616F'/%3E%3Cpath d='M8 13v6M12 10v12M16 7v18M20 11v10M24 14v4' stroke='%23fff' stroke-width='2.4' stroke-linecap='round'/%3E%3C/svg%3E">
 <style>{LOADER_CSS}</style>
 <link rel="preload" href="{asset(wasm)}" as="fetch" type="application/wasm" crossorigin>
 <link rel="modulepreload" href="{host_url}">

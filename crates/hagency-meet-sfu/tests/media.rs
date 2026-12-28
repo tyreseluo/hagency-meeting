@@ -667,7 +667,7 @@ async fn bidirectional_audio_prefers_g722_with_a_non_opus_peer() {
 
 #[tokio::test]
 async fn red_recovers_missing_opus_for_plain_subscriber_and_tap() {
-    use hagency_meet_sfu::fluxrtc_transport::red;
+    use hagency_meet_sfu::hvox_transport::red;
     let engine = bind().await;
     let mut tap = engine.subscribe_audio();
     let mut a = Endpoint::with_codecs(&engine, "alice", true, true, true).await;

@@ -1,6 +1,6 @@
 use super::*;
-use fluxrtc_client::whisper::{Route, State, WhisperRequestId};
-use fluxrtc_proto::{RoomEpoch, ScopeEpoch, SignedWhisperGrant};
+use hvox_client::whisper::{Route, State, WhisperRequestId};
+use hvox_proto::{RoomEpoch, ScopeEpoch, SignedWhisperGrant};
 
 fn endpoint() -> FluxAudioResilience {
     FluxAudioResilience::new(

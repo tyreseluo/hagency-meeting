@@ -7,12 +7,12 @@ repository.workspace = true
 description = "Cross-platform client WebRTC session, H.264 RTP packetizer, lock-free audio jitter buffer, and desktop hardware media backends"
 
 [dependencies]
-fluxrtc-proto = { git = "https://github.com/tyreseluo/fluxrtc.git", rev = "5d9b30ebbe939d8750de044a12ea0607e8418131" }
+hvox-proto = { git = "https://github.com/tyreseluo/hvox.git", rev = "60725fd3daa0e83723938ef46ead7da9d7d165f3" }
 hagency-meet-proto = { path = "../hagency-meet-proto" }
 serde = { version = "1", features = ["derive"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-fluxrtc-client = { git = "https://github.com/tyreseluo/fluxrtc.git", rev = "5d9b30ebbe939d8750de044a12ea0607e8418131" }
+hvox-client = { git = "https://github.com/tyreseluo/hvox.git", rev = "60725fd3daa0e83723938ef46ead7da9d7d165f3" }
 arc-swap = "1.8"
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }

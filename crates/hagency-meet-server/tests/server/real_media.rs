@@ -1,7 +1,7 @@
 //! Exercise the actual WS signaling and cascade adapters, including the UDP
 //! legs on both sides. The subscriber has no publishing MIDs of its own.
 use super::*;
-use hagency_meet_sfu::fluxrtc_transport::str0m::{
+use hagency_meet_sfu::hvox_transport::str0m::{
     change::{SdpAnswer, SdpOffer, SdpPendingOffer},
     media::{Direction, MediaKind, Mid},
     net::{Protocol, Receive},
@@ -21,7 +21,7 @@ impl Endpoint {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut cfg = Rtc::builder()
             .set_crypto_provider(Arc::new(
-                hagency_meet_sfu::fluxrtc_transport::str0m::crypto::from_feature_flags(),
+                hagency_meet_sfu::hvox_transport::str0m::crypto::from_feature_flags(),
             ))
             .set_rtp_mode(true)
             .clear_codecs()

@@ -11,11 +11,11 @@ use crate::{
     rtp_h264::{is_refresh, packetize_into, Depacketizer},
 };
 use arc_swap::ArcSwap;
-use fluxrtc_client::{
+use hvox_client::{
     jitter::{AudioDecoder, Recovery},
     red_uplink::Block,
 };
-use fluxrtc_proto::Tick;
+use hvox_proto::Tick;
 // Pin str0m's transitive parser to the JIT-compatible source in Cargo.toml.
 use combine as _;
 use std::{

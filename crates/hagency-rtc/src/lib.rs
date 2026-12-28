@@ -92,11 +92,11 @@ pub fn describe_join_outcome(outcome: &JoinMeetingOutcome) -> &'static str {
 }
 
 mod shared;
-pub use fluxrtc_proto;
+pub use hvox_proto;
 pub use shared::{MeetingPreview, NetworkQualitySnapshot, RegionEdgeEndpoint, ResolvedMeetRegion};
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use fluxrtc_client;
+pub use hvox_client;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod flux_media;
 #[cfg(not(target_arch = "wasm32"))]

@@ -14,7 +14,7 @@
 //!
 //! The embedded TURN service relays UDP only to advertised SFU mux addresses.
 //! Advertise a reachable public address as well as LAN/VPN candidates when
-//! serving internet guests. FluxRTC requires at least 16 bytes for the TURN
+//! serving internet guests. HVox requires at least 16 bytes for the TURN
 //! secret. Use a distinct long random secret for production.
 //! Configure the signaling service to refresh credentials before their expiry.
 #![forbid(unsafe_code)]
@@ -26,13 +26,13 @@ mod sdp;
 mod turn;
 
 pub use cascade::{CascadeControlEvent, CascadeReceivers, CascadeRtpPacket};
-pub use fluxrtc_core;
-pub use fluxrtc_proto;
-pub use fluxrtc_proto::{CodecKind, KeyframeDemand, RtpHeaderMeta};
-pub use fluxrtc_transport;
+pub use hvox_core;
+pub use hvox_proto;
+pub use hvox_proto::{CodecKind, KeyframeDemand, RtpHeaderMeta};
+pub use hvox_transport;
 
-pub use fluxrtc_transport::str0m::format::Codec;
 use hagency_meet_proto::{ClientSignalMsg, MediaTrackKind, ServerSignalMsg, VideoQualityLayer};
+pub use hvox_transport::str0m::format::Codec;
 use std::{io, net::IpAddr, sync::Arc};
 use tokio::sync::{broadcast, mpsc, oneshot};
 pub use turn::generate_turn_credentials;

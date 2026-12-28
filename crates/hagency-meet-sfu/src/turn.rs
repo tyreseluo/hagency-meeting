@@ -1,6 +1,6 @@
 use crate::SfuConfig;
-use fluxrtc_transport::turn::{self, TurnConfig};
 use hagency_meet_proto::IceServerConfig;
+use hvox_transport::turn::{self, TurnConfig};
 
 /// TURN REST credentials for the actual control port and every advertised IP.
 pub fn generate_turn_credentials(

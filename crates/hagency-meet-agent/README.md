@@ -23,9 +23,9 @@ Install `set_dispatch_sink(MatrixAndWebhookDispatcher::new(deliver))` or a custo
 
 Call `approve_proposal(&id)` only for a human approval from the current room. A failed delivery stays pending for explicit retry. Completed or dismissed IDs cannot dispatch again. Use `dismiss_proposal(&id)` to ignore a suggestion. There is no automatic dispatch on ingestion or model output.
 
-## Native FluxRTC voice
+## Native HVox voice
 
-The crate re-exports `fluxrtc_agent` and `fluxrtc_proto`. Use one `FluxVoiceCompanion::new(meeting, key, pacer)` per authorized source and scope. Install the Hagency task sink on the meeting before transferring ownership. The host verifies the grant and maps the authenticated publisher to the generational peer key. Create a fresh session, encoder and pacer on a scope change. A public stream uses public output. A whisper requires an ear piece bound to the owner, agent and matching scope epoch.
+The crate re-exports `hvox_agent` and `hvox_proto`. Use one `FluxVoiceCompanion::new(meeting, key, pacer)` per authorized source and scope. Install the Hagency task sink on the meeting before transferring ownership. The host verifies the grant and maps the authenticated publisher to the generational peer key. Create a fresh session, encoder and pacer on a scope change. A public stream uses public output. A whisper requires an ear piece bound to the owner, agent and matching scope epoch.
 
 1. Move `companion.audio` and `companion.advisor` to separate workers. On the control path, call `audio.bind_input(64)`. Send that producer to the microphone thread. Feed `try_push_frame` with 160 mono i16 samples per 10 ms block, including a distinct capture timestamp for each half of a 20 ms packet. Monitor `gap_frames()` for overflow.
 2. Call `audio.process_next(partial, now, emit)` on the audio worker. Hosts with an existing capture queue can use `audio.push_frame` directly. Reserve ASR space for the 30 preceding blocks plus onset. Use monotonic microsecond ticks for processing and playback. After a barge-in, retain the emitted onset under the new turn and rebind the input producer.

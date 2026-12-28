@@ -2,8 +2,8 @@
 //! The host owns transport, microphone, TTS, and human approval events.
 #![forbid(unsafe_code)]
 
-pub use fluxrtc_agent;
-pub use fluxrtc_proto;
+pub use hvox_agent;
+pub use hvox_proto;
 
 mod advisor;
 mod memory;

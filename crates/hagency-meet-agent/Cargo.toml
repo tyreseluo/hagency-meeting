@@ -11,8 +11,8 @@ default = []
 http = ["dep:reqwest"]
 
 [dependencies]
-fluxrtc-proto = { git = "https://github.com/tyreseluo/fluxrtc.git", rev = "5d9b30ebbe939d8750de044a12ea0607e8418131" }
-fluxrtc-agent = { git = "https://github.com/tyreseluo/fluxrtc.git", rev = "5d9b30ebbe939d8750de044a12ea0607e8418131" }
+hvox-proto = { git = "https://github.com/tyreseluo/hvox.git", rev = "60725fd3daa0e83723938ef46ead7da9d7d165f3" }
+hvox-agent = { git = "https://github.com/tyreseluo/hvox.git", rev = "60725fd3daa0e83723938ef46ead7da9d7d165f3" }
 hagency-meet-proto = { path = "../hagency-meet-proto" }
 rand = { version = "0.8", default-features = false, features = ["getrandom"] }
 serde = { version = "1", features = ["derive"] }
