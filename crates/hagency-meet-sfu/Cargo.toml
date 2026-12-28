@@ -10,9 +10,9 @@ description = "HVox WebRTC SFU engine, Single-Port UDP Mux, ICE-TCP, and built-i
 hagency-meet-proto = { path = "../hagency-meet-proto" }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
 tracing = "0.1"
-hvox-proto = { git = "https://github.com/tyreseluo/hvox.git", rev = "60725fd3daa0e83723938ef46ead7da9d7d165f3" }
-hvox-core = { git = "https://github.com/tyreseluo/hvox.git", rev = "60725fd3daa0e83723938ef46ead7da9d7d165f3" }
-hvox-transport = { git = "https://github.com/tyreseluo/hvox.git", rev = "60725fd3daa0e83723938ef46ead7da9d7d165f3" }
+hvox-proto = { git = "https://github.com/tyreseluo/hvox.git", rev = "5fa2e658cf76656490bc0f12ba5fa2d0cf358bf2" }
+hvox-core = { git = "https://github.com/tyreseluo/hvox.git", rev = "5fa2e658cf76656490bc0f12ba5fa2d0cf358bf2" }
+hvox-transport = { git = "https://github.com/tyreseluo/hvox.git", rev = "5fa2e658cf76656490bc0f12ba5fa2d0cf358bf2" }
 rand = "0.9"
 
 [dev-dependencies]

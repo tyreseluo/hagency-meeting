@@ -4,15 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Quiet meeting observer, on-demand advice and human-approved task routing"
+description = "HVox-powered quiet meeting observer, full-duplex voice companion runtime, and human-approved task routing"
 
 [features]
 default = []
 http = ["dep:reqwest"]
 
 [dependencies]
-hvox-proto = { git = "https://github.com/tyreseluo/hvox.git", rev = "60725fd3daa0e83723938ef46ead7da9d7d165f3" }
-hvox-agent = { git = "https://github.com/tyreseluo/hvox.git", rev = "60725fd3daa0e83723938ef46ead7da9d7d165f3" }
+hvox-proto = { git = "https://github.com/tyreseluo/hvox.git", rev = "5fa2e658cf76656490bc0f12ba5fa2d0cf358bf2" }
+hvox-agent = { git = "https://github.com/tyreseluo/hvox.git", rev = "5fa2e658cf76656490bc0f12ba5fa2d0cf358bf2" }
 hagency-meet-proto = { path = "../hagency-meet-proto" }
 rand = { version = "0.8", default-features = false, features = ["getrandom"] }
 serde = { version = "1", features = ["derive"] }
