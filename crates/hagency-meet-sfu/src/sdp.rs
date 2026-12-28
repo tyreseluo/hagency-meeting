@@ -83,6 +83,7 @@ pub(super) fn prefer_h264(sdp: &str) -> String {
 pub(super) struct TrackInfo {
     pub mid: Mid,
     pub kind: Kind,
+    pub is_screen_audio: bool,
     pub codecs: Vec<Codec>,
     pub(super) rids: Vec<Rid>,
 }
@@ -204,6 +205,8 @@ pub(super) fn sending_mids(answer: &str) -> HashSet<Mid> {
 pub(super) fn publications(offer: &str, answer: &str, downlinks: &HashSet<Mid>) -> Vec<TrackInfo> {
     let mut result = Vec::new();
     let mut has_camera = false;
+    let mut has_mic_audio = false;
+    let mut has_screen_slot = false;
     for section in offer.split("\nm=").skip(1) {
         let video = section.starts_with("video ");
         if !video && !section.starts_with("audio ") {
@@ -215,17 +218,22 @@ pub(super) fn publications(offer: &str, answer: &str, downlinks: &HashSet<Mid>) 
         if downlinks.contains(&id) {
             continue;
         }
-        // An inactive camera still occupies its original m-line slot.
-        // Explicit presentation tracks do not consume the camera slot.
-        let presentation = video
-            && (has_camera
-                || section.lines().any(|l| {
-                    l == "a=content:slides"
-                        || ((l.starts_with("a=msid:") || l.contains(" msid:"))
-                            && l.to_ascii_lowercase().contains("screen"))
-                }));
-        if video && !presentation {
-            has_camera = true;
+        // Inactive publisher slots still reserve the first camera/mic.
+        // Explicit slides (including their audio) don't occupy those slots.
+        let primary = if video {
+            &mut has_camera
+        } else {
+            &mut has_mic_audio
+        };
+        let presentation = *primary
+            || section.lines().any(|l| {
+                l == "a=content:slides"
+                    || ((l.starts_with("a=msid:") || l.contains(" msid:"))
+                        && l.to_ascii_lowercase().contains("screen"))
+            });
+        has_screen_slot |= video && presentation;
+        if !presentation {
+            *primary = true;
         }
         let Some(local) = answer.split("\nm=").skip(1).find(|s| mid(s) == Some(id)) else {
             continue;
@@ -271,9 +279,15 @@ pub(super) fn publications(offer: &str, answer: &str, downlinks: &HashSet<Mid>) 
         result.push(TrackInfo {
             mid: id,
             kind,
+            is_screen_audio: !video && presentation,
             rids,
             codecs,
         });
+    }
+    // A sender may stop the slides transceiver before stopping its audio.
+    // Retire both together, even if that audio m-line still says sendonly.
+    if has_screen_slot && !result.iter().any(|t| t.kind == Kind::ScreenShare) {
+        result.retain(|t| !t.is_screen_audio);
     }
     result
 }
@@ -344,6 +358,34 @@ mod tests {
         let answer = "v=0\nm=audio 0 RTP/AVP 9\na=mid:a\nm=video 9 RTP/AVP 96\na=mid:b\na=inactive\nm=video 9 RTP/AVP 96\na=mid:c\na=recvonly\nm=audio 9 RTP/AVP 9\na=mid:d\na=sendonly\n";
         assert_eq!(receiving_mids(answer), HashSet::from([Mid::from("c")]));
         assert_eq!(sending_mids(answer), HashSet::from([Mid::from("d")]));
+    }
+
+    #[test]
+    fn audio_slots_respect_msid_slides_inactive_mics_and_downlinks() {
+        let audio = |id, attrs| {
+            format!("m=audio 9 RTP/AVP 111\na=mid:{id}\na=rtpmap:111 opus/48000/2\n{attrs}\n")
+        };
+        for marker in [
+            "a=content:slides",
+            "a=msid:alice-screen share",
+            "a=msid:alice SCREEN",
+            "a=ssrc:12 msid:alice-screen x",
+        ] {
+            let sdp = format!(
+                "v=0\n{}{}{}",
+                audio("remote", ""),
+                audio("slides", marker),
+                audio("mic", "a=msid:alice mic")
+            );
+            let tracks = publications(&sdp, &sdp, &HashSet::from([Mid::from("remote")]));
+            assert_eq!(tracks.len(), 2);
+            assert!(tracks[0].is_screen_audio);
+            assert!(!tracks[1].is_screen_audio);
+        }
+        let sdp = format!("v=0\n{}{}", audio("mic", "a=inactive"), audio("system", ""));
+        let tracks = publications(&sdp, &sdp, &HashSet::new());
+        assert_eq!(tracks.len(), 1);
+        assert!(tracks[0].is_screen_audio);
     }
 
     #[test]

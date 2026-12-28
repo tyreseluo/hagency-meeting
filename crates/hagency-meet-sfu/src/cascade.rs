@@ -14,6 +14,7 @@ pub enum CascadeControlEvent {
         peer_id: String,
         track_id: String,
         kind: MediaTrackKind,
+        is_screen_audio: bool,
         codec: CodecKind,
     },
     LocalTrackUnpublished {
@@ -75,7 +76,7 @@ pub(crate) fn channels() -> (Senders, CascadeReceivers) {
 
 pub(crate) enum Operation {
     Activate(bool),
-    Upsert(Mid, MediaTrackKind, CodecKind),
+    Upsert(Mid, MediaTrackKind, CodecKind, bool),
     RemoveTrack(Mid),
     RemovePeer,
     Keyframe(Mid, KeyframeDemand),
@@ -123,6 +124,23 @@ impl SfuEngine {
         kind: MediaTrackKind,
         codec: CodecKind,
     ) -> io::Result<()> {
+        self.upsert_remote_track_with_source(meeting_code, peer_id, track_id, kind, codec, false)
+            .await
+    }
+
+    /// Register a cascaded source with the same stream grouping as the publisher.
+    pub async fn upsert_remote_track_with_source(
+        &self,
+        meeting_code: &str,
+        peer_id: &str,
+        track_id: &str,
+        kind: MediaTrackKind,
+        codec: CodecKind,
+        is_screen_audio: bool,
+    ) -> io::Result<()> {
+        if is_screen_audio && kind != MediaTrackKind::Audio {
+            return Err(invalid("screen audio requires an audio track"));
+        }
         if (kind == MediaTrackKind::Audio) == matches!(codec, CodecKind::H264 | CodecKind::Vp8) {
             return Err(invalid("cascade media kind and codec disagree"));
         }
@@ -132,7 +150,7 @@ impl SfuEngine {
         self.cascade(
             meeting_code,
             peer_id,
-            Operation::Upsert(mid(track_id)?, kind, codec),
+            Operation::Upsert(mid(track_id)?, kind, codec, is_screen_audio),
         )
         .await
     }

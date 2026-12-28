@@ -282,3 +282,96 @@ fn check_browser_offer(profile: u32, include_baseline: bool) {
     assert!(negotiated.contains(&102.into()));
     assert!(!negotiated.contains(&100.into()) && !negotiated.contains(&96.into()));
 }
+
+// Measure the two source tones independently of codec delay or phase.
+fn amplitude(pcm: &[f32], frequency: f32) -> f32 {
+    let phase = |i: usize| i as f32 * std::f32::consts::TAU * frequency / 48000.;
+    let (mut x, mut y) = (0., 0.);
+    for (i, &sample) in pcm.iter().enumerate() {
+        let (sin, cos) = phase(i).sin_cos();
+        x += sample * cos;
+        y += sample * sin;
+    }
+    x.hypot(y) * 2. / pcm.len() as f32
+}
+
+#[tokio::test]
+async fn encrypted_screen_audio_mixes_without_a_speaker_or_mic_dependency() {
+    let ip = "127.0.0.1".parse().unwrap();
+    let mut ta = Transport::bind(ip).await.unwrap();
+    let mut tb = Transport::bind(ip).await.unwrap();
+    let ma = Arc::new(MediaBridge::default());
+    let mb = Arc::new(MediaBridge::default());
+    let mut a = Engine::new(ta.addr, ma.clone(), None).unwrap();
+    let mut b = Engine::new(tb.addr, mb.clone(), None).unwrap();
+    let offer = a.offer("alice").unwrap();
+    assert_eq!(offer.matches("m=audio ").count(), 2);
+    let answer = b.answer(&offer).unwrap();
+    a.accept(&answer).unwrap();
+    let mut ba = Box::new([0; 65536]);
+    let mut bb = Box::new([0; 65536]);
+    let mut ticker = tokio::time::interval(Duration::from_millis(20));
+    let tone = |hz: f32| {
+        std::array::from_fn::<_, SAMPLES, _>(|i| {
+            (i as f32 * std::f32::consts::TAU * hz / 48000.).sin() * 0.2
+        })
+    };
+    let mic = tone(500.);
+    let system = tone(1500.);
+    let mut phase = 0;
+    let mut stopped_at = 0;
+    a.set_enabled([false, false, true]);
+    ma.set_screen_audio_enabled(true);
+    timeout(Duration::from_secs(6), async {
+        loop {
+            let at = a.poll(&mut ta).await.unwrap();
+            let bt = b.poll(&mut tb).await.unwrap();
+            tokio::select! {
+                data=ta.recv(&mut ba)=>{
+                    let (proto,src,dst,n)=data.unwrap();
+                    a.input(proto,src,dst,&ba[..n]).unwrap()
+                }
+                data=tb.recv(&mut bb)=>{
+                    let (proto,src,dst,n)=data.unwrap();
+                    b.input(proto,src,dst,&bb[..n]).unwrap()
+                }
+                _=sleep_until(at.into())=>a.rtc.handle_input(Input::Timeout(Instant::now())).unwrap(),
+                _=sleep_until(bt.into())=>b.rtc.handle_input(Input::Timeout(Instant::now())).unwrap(),
+                _=ticker.tick()=>{
+                    if !a.rtc.is_connected() || !b.rtc.is_connected() {continue}
+                    ma.audio.push_mic_pcm_f32(&mic);
+                    ma.push_screen_audio_frame(&system);
+                    a.tick();
+                    b.tick();
+                    let mut mixed=[0.;SAMPLES];
+                    mb.audio.mix_playback_pcm_f32(&mut mixed);
+                    let voice = amplitude(&mixed,500.);
+                    let shared = amplitude(&mixed,1500.);
+                    match phase {
+                        0 if shared > 0.08 => {
+                            assert!(voice < 0.02);
+                            assert_eq!(a.seq[0],1);
+                            assert_eq!(b.remote_levels().count(),0);
+                            a.set_enabled([true,false,true]);
+                            phase = 1;
+                        }
+                        1 if voice > 0.08 && shared > 0.08 => {
+                            assert_eq!(b.audio.len(),2);
+                            assert_eq!(b.remote_levels().count(),1);
+                            assert!(b.remote_levels().any(|(id,level)|id=="alice" && level > 0.1));
+                            a.set_enabled([true,false,false]);
+                            stopped_at = a.seq[3];
+                            phase = 2;
+                        }
+                        2 if voice > 0.08 && shared < 0.02 => {
+                            assert_eq!(a.seq[3],stopped_at);
+                            assert!(ma.screen_audio.load().is_none());
+                            break;
+                        }
+                        _=>{}
+                    }
+                }
+            }
+        }
+    }).await.unwrap();
+}

@@ -76,6 +76,14 @@ impl DesktopMediaBackend {
             ..Self::default()
         })
     }
+    /// Opt in to sharing system sound. Stopping a share clears this opt-in.
+    pub fn set_screen_audio_enabled(&self, enabled: bool) {
+        self.media.set_screen_audio_enabled(enabled);
+    }
+    /// Supply mono 48 kHz PCM from the platform's system audio capture.
+    pub fn push_screen_audio_frame(&self, pcm: &[f32]) {
+        self.media.push_screen_audio_frame(pcm);
+    }
     pub fn refresh_devices(&self) -> Result<(), String> {
         let host = self
             .host
@@ -171,6 +179,9 @@ impl PlatformMediaBackend for DesktopMediaBackend {
         Ok(())
     }
     fn set_screen_share_enabled(&self, enabled: bool) -> Result<(), String> {
+        if !enabled {
+            self.set_screen_audio_enabled(false);
+        }
         self.toggle_video(1, &self.screen, enabled)
     }
     fn set_audio_route(&self, route: AudioOutputRoute) -> Result<(), String> {
@@ -245,6 +256,23 @@ mod tests {
         assert!(d.set_audio_route(AudioOutputRoute::Bluetooth).is_err());
         assert_eq!(d.audio_route(), AudioOutputRoute::Speaker);
         assert_eq!(d.capture_state(), [false; 3]);
+    }
+    #[test]
+    fn system_audio_is_opt_in_and_does_not_survive_a_share_restart() {
+        let d = DesktopMediaBackend::default();
+        d.set_screen_share_enabled(true).unwrap();
+        d.push_screen_audio_frame(&[0.5; 960]);
+        assert!(d.media.screen_audio.load().is_none());
+        d.set_screen_audio_enabled(true);
+        d.set_microphone_muted(true).unwrap();
+        d.push_screen_audio_frame(&[0.5; 960]);
+        assert_eq!(d.media.screen_audio.load().as_ref().unwrap().len(), 960);
+        assert!(!d.media.audio.read_mic(&mut [0.; 960]));
+        d.set_screen_share_enabled(false).unwrap();
+        d.set_screen_share_enabled(true).unwrap();
+        assert!(d.media.screen_audio.load().is_none());
+        d.set_screen_audio_enabled(true);
+        assert!(d.media.screen_audio.load().as_ref().unwrap().is_empty());
     }
     #[test]
     fn mute_discards_audio() {

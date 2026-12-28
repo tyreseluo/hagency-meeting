@@ -81,6 +81,12 @@ impl Choices {
     fn get(&self, key: (PeerKey, Kind)) -> Option<Layer> {
         self.0.get(&key).copied().unwrap_or(Some(Layer::High))
     }
+    fn for_track(&self, publisher: PeerKey, info: &TrackInfo) -> Option<Layer> {
+        if info.is_screen_audio {
+            self.get((publisher, Kind::ScreenShare))?;
+        }
+        self.get((publisher, info.kind))
+    }
     fn set(&mut self, key: (PeerKey, Kind), choice: Option<Layer>) -> bool {
         if self.get(key) == choice {
             return false;
@@ -336,7 +342,10 @@ impl State {
                 let before = member.rejected.len();
                 if enabled {
                     member.rejected.retain(|src| {
-                        src.0 != publisher || room.tracks[src].info.kind != track_kind
+                        let info = &room.tracks[src].info;
+                        src.0 != publisher
+                            || (info.kind != track_kind
+                                && !(track_kind == Kind::ScreenShare && info.is_screen_audio))
                     });
                 }
                 if !member
@@ -456,7 +465,10 @@ impl State {
                 if !t.info.codecs.contains(&input.codec) || t.info.quality(input.rid).is_none() {
                     return;
                 }
-                if t.info.kind == Kind::Audio && self.audio.receiver_count() > 0 {
+                if t.info.kind == Kind::Audio
+                    && !t.info.is_screen_audio
+                    && self.audio.receiver_count() > 0
+                {
                     let _ = self.audio.send(AudioTapEvent {
                         meeting_code: room.code.clone(),
                         peer_id: member.id.clone(),
@@ -648,7 +660,7 @@ impl Room {
                     continue;
                 }
                 let t = self.tracks.get_mut(&src).unwrap();
-                let choice = member.choices.get((src.0, t.info.kind));
+                let choice = member.choices.for_track(src.0, &t.info);
                 let Some(out) = member.outputs.get_mut(&src) else {
                     if choice.is_some() && !member.rejected.contains(&src) {
                         add.get_or_insert(src);
@@ -766,7 +778,7 @@ impl Room {
                                 mid,
                                 link: None,
                                 binding: None,
-                                demand: member.choices.get((src.0, self.tracks[&src].info.kind)),
+                                demand: member.choices.for_track(src.0, &self.tracks[&src].info),
                                 rid: None,
                                 active: false,
                                 last_ssrc: None,
@@ -973,6 +985,33 @@ mod tests {
             (Layer::High, true, false),
         ] {
             assert_eq!(choices.set(key, enabled.then_some(layer)), changed);
+        }
+    }
+
+    #[test]
+    fn system_audio_needs_both_voice_and_presentation_subscriptions() {
+        let publisher = PeerKey::new(1, 1);
+        let mut choices = Choices::default();
+        let mut track = TrackInfo {
+            mid: Mid::from("system"),
+            kind: Kind::Audio,
+            is_screen_audio: true,
+            codecs: vec![CodecKind::Opus],
+            rids: vec![],
+        };
+        for (audio, screen) in [(true, true), (false, true), (true, false), (false, false)] {
+            choices.set((publisher, Kind::Audio), audio.then_some(Layer::High));
+            choices.set(
+                (publisher, Kind::ScreenShare),
+                screen.then_some(Layer::High),
+            );
+            track.is_screen_audio = true;
+            assert_eq!(
+                choices.for_track(publisher, &track).is_some(),
+                audio && screen
+            );
+            track.is_screen_audio = false;
+            assert_eq!(choices.for_track(publisher, &track).is_some(), audio);
         }
     }
 

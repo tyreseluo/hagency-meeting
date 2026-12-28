@@ -80,6 +80,7 @@ impl RtcSessionController {
                         }
                     }
                 });
+                worker.media.set_screen_audio_enabled(false);
                 worker.quality.store(Arc::new(QualityReport::default()));
                 worker.emit(Event::Disconnected { reason });
             })?;
@@ -88,6 +89,14 @@ impl RtcSessionController {
             commands,
             shutdown: Some(shutdown),
         })
+    }
+    /// Opt in to sharing system sound. Stopping a share clears this opt-in.
+    pub fn set_screen_audio_enabled(&self, enabled: bool) {
+        self.ui.media.set_screen_audio_enabled(enabled);
+    }
+    /// Supply mono 48 kHz PCM from the platform's system audio capture.
+    pub fn push_screen_audio_frame(&self, pcm: &[f32]) {
+        self.ui.media.push_screen_audio_frame(pcm);
     }
     pub fn send(&self, msg: Client) -> std::result::Result<(), String> {
         self.commands.try_send(msg).map_err(|e| e.to_string())

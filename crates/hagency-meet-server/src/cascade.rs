@@ -26,6 +26,8 @@ pub struct CascadeTrackMeta {
     pub peer_id: String,
     pub track_id: String,
     pub kind: MediaTrackKind,
+    #[serde(default)]
+    pub is_screen_audio: bool,
     /// Opus, G722, PCMU, PCMA, H264, VP8 in that order.
     pub codec: u8,
 }
@@ -90,6 +92,7 @@ pub trait MediaCascadeBridge: Send + Sync + 'static {
         track: &'a str,
         kind: MediaTrackKind,
         codec: u8,
+        is_screen_audio: bool,
     ) -> BridgeResult<'a>;
     fn remove_remote_track<'a>(
         &'a self,
@@ -199,6 +202,7 @@ impl Mesh {
                                     &m.track_id,
                                     m.kind,
                                     m.codec,
+                                    m.is_screen_audio,
                                 )
                                 .await
                         }

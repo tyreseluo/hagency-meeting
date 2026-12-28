@@ -43,6 +43,8 @@ impl Callback {
 
 pub struct MediaBridge {
     pub audio: AudioIo,
+    // A new queue on each opt-in isolates late callbacks from an old share.
+    pub(crate) screen_audio: ArcSwapOption<ArrayQueue<f32>>,
     pub(crate) outgoing: [ArrayQueue<VideoAccessUnit>; 2],
     incoming: ArrayQueue<VideoAccessUnit>,
     // One pending frame per SSRC-equivalent track. Replacing a frame keeps
@@ -67,6 +69,7 @@ impl MediaBridge {
     pub fn new(codec: Option<Arc<dyn HardwareVideoCodec>>) -> Self {
         Self {
             audio: AudioIo::default(),
+            screen_audio: ArcSwapOption::empty(),
             // Absorb up to 200 ms of 60 fps video without breaking the prediction chain.
             outgoing: std::array::from_fn(|_| ArrayQueue::new(12)),
             incoming: ArrayQueue::new(64),
@@ -81,6 +84,25 @@ impl MediaBridge {
             codec,
         }
     }
+    /// System capture is opt-in and independent of the microphone/whisper route.
+    pub fn set_screen_audio_enabled(&self, enabled: bool) {
+        if !enabled {
+            self.screen_audio.store(None);
+        } else if self.screen_audio.load().is_none() {
+            self.screen_audio
+                .store(Some(Arc::new(ArrayQueue::new(6 * crate::audio::SAMPLES))));
+        }
+    }
+
+    /// Feed mono 48 kHz system PCM. The RTC thread drains 20 ms per tick.
+    pub fn push_screen_audio_frame(&self, pcm: &[f32]) {
+        if let Some(queue) = self.screen_audio.load().as_ref() {
+            for &sample in pcm {
+                queue.force_push(sample);
+            }
+        }
+    }
+
     pub fn capture(&self, frame: DecodedVideoFrame) -> bool {
         if !frame.valid_nv12() {
             return false;

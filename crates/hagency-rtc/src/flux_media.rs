@@ -1,5 +1,5 @@
 //! Media primitives shared by the Hagency session and scoped FluxRTC drivers.
-//! The legacy session has one audio MID. It must never send private RTP or
+//! The meeting mic and system audio MIDs are both public. Never send private RTP or
 //! assume a RED PT. Scoped drivers supply the authenticated MID pair and clock.
 use crate::{
     audio::{decode_g722, encode_g722, G722Decoder, G722Encoder, Resampler, MAX_PACKET, SAMPLES},

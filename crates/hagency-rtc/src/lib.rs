@@ -129,4 +129,4 @@ pub use api::MeetApiClient;
 #[cfg(not(target_arch = "wasm32"))]
 mod session;
 #[cfg(not(target_arch = "wasm32"))]
-pub use session::RtcSessionController;
+pub use session::{RtcSessionController, RtcSessionController as RtcSessionHandle};

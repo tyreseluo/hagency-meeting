@@ -7,7 +7,7 @@ use tokio::sync::{mpsc, watch};
 #[derive(Debug, PartialEq)]
 enum Seen {
     Active(String, bool),
-    Track(String),
+    Track(String, bool),
     Unpublish(String),
     Remove(String),
     Clear,
@@ -71,8 +71,9 @@ impl MediaCascadeBridge for MockMediaCascadeBridge {
         t: &'a str,
         _: Kind,
         _: u8,
+        is_screen_audio: bool,
     ) -> BridgeResult<'a> {
-        self.seen(Seen::Track(t.into()))
+        self.seen(Seen::Track(t.into(), is_screen_audio))
     }
     fn remove_remote_track<'a>(&'a self, _: &'a str, _: &'a str, t: &'a str) -> BridgeResult<'a> {
         self.seen(Seen::Unpublish(t.into()))
@@ -379,6 +380,7 @@ async fn screen_handoff_preemption_and_bans() {
 async fn media_round_trip(from: &mut Probe, to: &mut Probe, code: &str, id: &str) {
     for (kind, codec, track) in [
         (Kind::Audio, 0, "a"),
+        (Kind::Audio, 0, "system"),
         (Kind::Camera, 4, "v"),
         (Kind::ScreenShare, 5, "s"),
     ] {
@@ -387,6 +389,7 @@ async fn media_round_trip(from: &mut Probe, to: &mut Probe, code: &str, id: &str
             peer_id: id.into(),
             track_id: track.into(),
             kind,
+            is_screen_audio: track == "system",
             codec,
         };
         from.bridge
@@ -394,7 +397,8 @@ async fn media_round_trip(from: &mut Probe, to: &mut Probe, code: &str, id: &str
             .send(CascadeControlEvent::LocalTrackPublished(meta))
             .await
             .unwrap();
-        to.expect(Seen::Track(track.into())).await;
+        to.expect(Seen::Track(track.into(), track == "system"))
+            .await;
         let pkt = CascadeMediaPacket {
             meeting_code: code.into(),
             peer_id: id.into(),
@@ -736,35 +740,33 @@ async fn real_sfu_engine_cascades_tracks_and_rtp_across_two_servers() {
     assert_eq!(us_welcome["meeting"]["participant_count"], 2);
     let _ = event(&mut cn_ws, "peer_joined").await;
 
-    // Publish an audio track on Chengdu SFU via SDP offer and verify US-West SFU
-    // automatically offers `a=msid:<cn_peer_id>` to the US colleague!
-    use hagency_meet_sfu::{
-        fluxrtc_proto::PeerKey,
-        fluxrtc_transport::{
-            str0m::media::{Direction, MediaKind},
-            Peer,
-        },
-    };
-    let now = std::time::Instant::now();
-    let mut cn_rtc = Peer::new(PeerKey::new(1, 1), false, false, now).unwrap();
-    let (_cn_mid, offer_sdp) = cn_rtc
-        .offer(MediaKind::Audio, Direction::SendOnly, cn_peer_id.clone())
-        .unwrap();
-    send(&mut cn_ws, json!({"type":"sdp_offer","sdp":offer_sdp})).await;
-    let ans = event(&mut cn_ws, "sdp_answer").await;
-    cn_rtc.accept(ans["sdp"].as_str().unwrap()).unwrap();
-
-    // US-West peer negotiates an initial recv transceiver so its SFU session is active,
-    // or receives the cascaded track offer once connected.
-    let mut us_rtc = Peer::new(PeerKey::new(2, 1), false, false, now).unwrap();
-    let (_, us_init_sdp) = us_rtc
-        .offer(
-            MediaKind::Audio,
-            Direction::SendOnly,
-            us_welcome["self_peer_id"].as_str().unwrap().into(),
-        )
-        .unwrap();
-    send(&mut us_ws, json!({"type":"sdp_offer","sdp":us_init_sdp})).await;
-    let us_ans = event(&mut us_ws, "sdp_answer").await;
-    us_rtc.accept(us_ans["sdp"].as_str().unwrap()).unwrap();
+    timeout(
+        Duration::from_secs(8),
+        real_media::exchange(&mut cn_ws, &mut us_ws, &cn_peer_id),
+    )
+    .await
+    .expect("timed out forwarding Opus and slides over the regional link");
 }
+
+#[test]
+fn legacy_cascade_audio_defaults_to_microphone() {
+    let mut meta = serde_json::to_value(CascadeTrackMeta {
+        meeting_code: "meeting".into(),
+        peer_id: "alice".into(),
+        track_id: "mic".into(),
+        kind: Kind::Audio,
+        codec: 0,
+        is_screen_audio: false,
+    })
+    .unwrap();
+    meta.as_object_mut().unwrap().remove("is_screen_audio");
+    assert!(
+        !serde_json::from_value::<CascadeTrackMeta>(meta)
+            .unwrap()
+            .is_screen_audio
+    );
+}
+
+#[cfg(feature = "sfu")]
+#[path = "real_media.rs"]
+mod real_media;

@@ -15,6 +15,7 @@ impl Senders {
                 peer_id: t.publisher.clone(),
                 track_id: t.info.mid.to_string(),
                 kind: t.info.kind,
+                is_screen_audio: t.info.is_screen_audio,
                 codec: t.codec,
             });
     }
@@ -96,7 +97,7 @@ impl Room {
             .map_err(routing)?;
         let mut publication = Publication {
             publisher: id.into(),
-            stream: if info.kind == Kind::ScreenShare {
+            stream: if info.kind == Kind::ScreenShare || info.is_screen_audio {
                 format!("{id}-screen")
             } else {
                 id.into()
@@ -175,7 +176,7 @@ impl Room {
                     }
                 }
             }
-            Operation::Upsert(mid, kind, codec) => {
+            Operation::Upsert(mid, kind, codec, is_screen_audio) => {
                 if self.key(id).is_some() {
                     return Err(io::ErrorKind::AlreadyExists.into());
                 }
@@ -195,7 +196,10 @@ impl Room {
                     }
                 };
                 if let Some(old) = self.tracks.get(&(key, mid)) {
-                    if old.info.kind == kind && old.codec == codec {
+                    if old.info.kind == kind
+                        && old.codec == codec
+                        && old.info.is_screen_audio == is_screen_audio
+                    {
                         return Ok(());
                     }
                     self.retire_if(r, s, key, |info| info.mid == mid);
@@ -203,6 +207,7 @@ impl Room {
                 let info = TrackInfo {
                     mid,
                     kind,
+                    is_screen_audio,
                     codecs: vec![codec],
                     rids: Vec::new(),
                 };

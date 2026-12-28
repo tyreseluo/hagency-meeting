@@ -12,6 +12,7 @@ async fn link(from: &SfuEngine, tx: &mut CascadeReceivers, to: &SfuEngine, ep: &
             ref peer_id,
             ref track_id,
             kind,
+            is_screen_audio,
             codec,
         } = event
         else {
@@ -19,9 +20,16 @@ async fn link(from: &SfuEngine, tx: &mut CascadeReceivers, to: &SfuEngine, ep: &
         };
         assert_eq!(peer_id, ep.id);
         assert_eq!(meeting_code, "meeting");
-        to.upsert_remote_track(meeting_code, peer_id, track_id, kind, codec)
-            .await
-            .unwrap();
+        to.upsert_remote_track_with_source(
+            meeting_code,
+            peer_id,
+            track_id,
+            kind,
+            codec,
+            is_screen_audio,
+        )
+        .await
+        .unwrap();
         published.push(event);
     }
     assert_eq!(published.len(), 3);
@@ -424,4 +432,186 @@ async fn cascade_exports_highest_rid_and_announces_codec_switches() {
     );
     assert_eq!(rx.audio.try_recv().unwrap().codec, CodecKind::G722);
     assert!(rx.video.is_empty());
+}
+
+async fn change_share(ep: &mut Endpoint, stop: Option<Mid>) -> Mid {
+    let mut change = ep.rtc.sdp_api();
+    let audio = if let Some(system) = stop {
+        change.stop_media(ep.screen.unwrap());
+        // Leave the audio transceiver sending to simulate a delayed capture stop.
+        system
+    } else {
+        change.add_media(
+            MediaKind::Audio,
+            Direction::SendOnly,
+            Some(format!("{}-screen", ep.id)),
+            Some("system".into()),
+            None,
+        )
+    };
+    let (offer, pending) = change.apply().unwrap();
+    ep.room
+        .handle_signal(
+            ep.id,
+            Client::SdpOffer {
+                sdp: offer.to_sdp_string(),
+            },
+        )
+        .await
+        .unwrap();
+    let Server::SdpAnswer { sdp } = ep.signals.recv().await.unwrap() else {
+        panic!()
+    };
+    ep.rtc
+        .sdp_api()
+        .accept_answer(pending, SdpAnswer::from_sdp_string(&sdp).unwrap())
+        .unwrap();
+    audio
+}
+
+fn verify_share_audio(ep: &Endpoint) -> Mid {
+    let find = |kind: &str, stream: &str| {
+        last_mid(
+            ep.last_offer
+                .split("\nm=")
+                .find(|s| s.starts_with(kind) && s.contains(&format!("a=msid:{stream} ")))
+                .unwrap(),
+        )
+    };
+    let mic = find("audio ", "alice");
+    let system = find("audio ", "alice-screen");
+    let slides = find("video ", "alice-screen");
+    assert_ne!(mic, system);
+    for (mid, codec, bytes) in [
+        (mic, Codec::Opus, &[0xf8, 0xff, 1][..]),
+        (system, Codec::Opus, &[0xf8, 0xff, 2]),
+        (slides, Codec::H264, &[0x65, 3]),
+    ] {
+        assert!(ep
+            .received_headers
+            .iter()
+            .zip(&ep.received)
+            .any(|(h, p)| h.0 == mid && p.0 == codec && p.2 == bytes));
+    }
+    mic
+}
+
+#[tokio::test]
+async fn encrypted_screen_audio_local_and_cascaded_stops_without_interrupting_mic() {
+    let east = bind().await;
+    let west = bind().await;
+    let mut tx = east.take_cascade_receivers().unwrap();
+    let mut tap = east.subscribe_audio();
+    east.set_room_cascade_active("meeting", true).await.unwrap();
+    let mut alice = Endpoint::with_rtc(&east, "alice", true, client(), true).await;
+    let system = change_share(&mut alice, None).await;
+    let mut local = Endpoint::new(&east, "local", false).await;
+    drive(&mut alice, &mut local, |a, b| {
+        a.rtc.is_connected() && b.offers == 4
+    })
+    .await;
+    let mut published = 0;
+    while let Ok(Control::LocalTrackPublished {
+        meeting_code,
+        peer_id,
+        track_id,
+        kind,
+        codec,
+        is_screen_audio,
+    }) = tx.control.try_recv()
+    {
+        assert_eq!(is_screen_audio, track_id == system.to_string());
+        west.upsert_remote_track_with_source(
+            &meeting_code,
+            &peer_id,
+            &track_id,
+            kind,
+            codec,
+            is_screen_audio,
+        )
+        .await
+        .unwrap();
+        published += 1;
+    }
+    assert_eq!(published, 4);
+    let mut remote = Endpoint::new(&west, "remote", false).await;
+    drive(&mut alice, &mut remote, |_, b| b.offers == 4).await;
+    alice.send(alice.audio, Codec::Opus, 1, 960, &[0xf8, 0xff, 1]);
+    alice.send(system, Codec::Opus, 1, 960, &[0xf8, 0xff, 2]);
+    alice.send(alice.screen.unwrap(), Codec::H264, 1, 3000, &[0x65, 3]);
+    drive(&mut alice, &mut local, |_, b| b.received.len() == 3).await;
+    assert_eq!(&*tap.try_recv().unwrap().payload_bytes, &[0xf8, 0xff, 1]);
+    assert!(tap.is_empty());
+    for lane in [&mut tx.audio, &mut tx.video] {
+        while let Ok(packet) = lane.try_recv() {
+            west.inject_remote_rtp(packet).await.unwrap();
+        }
+    }
+    drive(&mut alice, &mut remote, |_, b| b.received.len() == 3).await;
+    let local_mic = verify_share_audio(&local);
+    let remote_mic = verify_share_audio(&remote);
+
+    // Muting the presentation must leave voice subscribed on its original MID.
+    east.set_subscription("local", "alice", Kind::ScreenShare, Layer::High, false)
+        .await
+        .unwrap();
+    alice.send(system, Codec::Opus, 2, 1920, &[0xf8, 0xff, 4]);
+    alice.send(alice.audio, Codec::Opus, 2, 1920, &[0xf8, 0xff, 5]);
+    drive(&mut alice, &mut local, |_, b| {
+        b.received.len() >= 4 && tx.audio.len() == 2
+    })
+    .await;
+    assert_eq!(local.received[3].2, [0xf8, 0xff, 5]);
+    while let Ok(p) = tx.audio.try_recv() {
+        west.inject_remote_rtp(p).await.unwrap();
+    }
+    drive(&mut alice, &mut remote, |_, b| b.received.len() == 5).await;
+    change_share(&mut alice, Some(system)).await;
+    let mut retired = Vec::new();
+    while let Ok(Control::LocalTrackUnpublished {
+        meeting_code,
+        peer_id,
+        track_id,
+    }) = tx.control.try_recv()
+    {
+        west.remove_remote_track(&meeting_code, &peer_id, &track_id)
+            .await
+            .unwrap();
+        retired.push(track_id);
+    }
+    assert_eq!(retired.len(), 2);
+    assert!(retired.contains(&system.to_string()));
+    assert!(retired.contains(&alice.screen.unwrap().to_string()));
+    drive(&mut local, &mut remote, |l, r| {
+        [l, r].into_iter().all(|ep| {
+            ep.offers > 4
+                && ep
+                    .last_offer
+                    .split("\nm=")
+                    .filter(|s| s.contains("a=msid:alice-screen ") && s.contains("a=inactive"))
+                    .count()
+                    == 2
+        })
+    })
+    .await;
+    alice.send(system, Codec::Opus, 3, 2880, &[0xf8, 0xff, 7]);
+    alice.send(alice.audio, Codec::Opus, 3, 2880, &[0xf8, 0xff, 6]);
+    drive(&mut alice, &mut local, |_, b| b.received.len() >= 5).await;
+    west.inject_remote_rtp(tx.audio.try_recv().unwrap())
+        .await
+        .unwrap();
+    drive(&mut alice, &mut remote, |_, b| b.received.len() >= 6).await;
+    for (ep, mid) in [(&local, local_mic), (&remote, remote_mic)] {
+        let mic: Vec<_> = ep
+            .received_headers
+            .iter()
+            .zip(&ep.received)
+            .filter(|(h, _)| h.0 == mid)
+            .map(|(_, p)| p.2[2])
+            .collect();
+        assert_eq!(mic, [1, 5, 6]);
+        assert_eq!(ep.received.last().unwrap().2, [0xf8, 0xff, 6]);
+    }
+    assert_eq!(local.received.len(), 5);
+    assert!(tx.audio.is_empty());
 }

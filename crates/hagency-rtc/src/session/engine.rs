@@ -173,6 +173,7 @@ impl VideoReceiver {
 }
 
 struct Listener {
+    is_screen: bool,
     mid: Option<Mid>,
     clock: u32,
     peer_id: String,
@@ -188,13 +189,15 @@ pub(super) struct Engine {
     media: Arc<MediaBridge>,
     opus: Option<OpusFactory>,
     pending: Option<SdpPendingOffer>,
-    local: [Option<Mid>; 3],
-    seq: [u64; 3],
+    local: [Option<Mid>; 4],
+    seq: [u64; 4],
     ticks: u32,
     origin: Instant,
     video_scratch: Vec<u8>,
     talkspurt: bool,
     mic: AudioCodec,
+    system: Option<AudioCodec>,
+    system_marker: bool,
     conditioner: VoiceConditioner,
     drift: Option<Resampler>,
     audio: HashMap<Ssrc, Listener>,
@@ -238,13 +241,15 @@ impl Engine {
             media,
             opus,
             pending: None,
-            local: [None; 3],
-            seq: [1; 3],
+            local: [None; 4],
+            seq: [1; 4],
             ticks: 0,
             origin: Instant::now(),
             video_scratch: Vec::new(),
             talkspurt: true,
             mic: AudioCodec::new(opus),
+            system: None,
+            system_marker: true,
             conditioner: VoiceConditioner::default(),
             drift: None,
             audio: HashMap::new(),
@@ -258,13 +263,16 @@ impl Engine {
     }
     pub fn offer(&mut self, id: &str) -> Result<String> {
         let mut sdp = self.rtc.sdp_api();
-        for (i, track) in ["audio", "camera", "screen"].iter().enumerate() {
-            let stream = if i == 2 {
+        for (i, track) in ["audio", "camera", "screen", "screen-audio"]
+            .iter()
+            .enumerate()
+        {
+            let stream = if i >= 2 {
                 format!("{id}-screen")
             } else {
                 id.to_owned()
             };
-            let kind = if i == 0 {
+            let kind = if matches!(i, 0 | 3) {
                 MediaKind::Audio
             } else {
                 MediaKind::Video
@@ -307,7 +315,7 @@ impl Engine {
             .iter()
             .find(|p| {
                 media.remote_pts().contains(&p.pt())
-                    && if i == 0 {
+                    && if matches!(i, 0 | 3) {
                         p.spec().codec.is_audio()
                     } else {
                         p.spec().codec == Codec::H264
@@ -328,7 +336,7 @@ impl Engine {
             tx.write_rtp(
                 RtpWrite::new(pt, self.seq[i].into(), ts, Instant::now(), data)
                     .marker(marker)
-                    .nackable(i != 0),
+                    .nackable(matches!(i, 1 | 2)),
             );
             self.seq[i] += 1;
         }
@@ -338,6 +346,11 @@ impl Engine {
             if enabled[track + 1] != self.enabled[track + 1] {
                 self.media.restart_video(track);
             }
+        }
+        if self.enabled[2] && !enabled[2] {
+            self.media.set_screen_audio_enabled(false);
+            self.system = None;
+            self.system_marker = true;
         }
         self.enabled = enabled;
     }
@@ -471,6 +484,47 @@ impl Engine {
         }
     }
 
+    // This encoder has its own RTP timeline, predictor and talkspurt marker.
+    // System sound bypasses mic conditioning and never updates the voice meter.
+    fn send_system_audio(&mut self) {
+        let marker = std::mem::replace(&mut self.system_marker, true);
+        if !self.enabled[2] {
+            return;
+        }
+        let Some(queue) = self.media.screen_audio.load_full() else {
+            self.system = None;
+            return;
+        };
+        if queue.len() < SAMPLES {
+            return;
+        }
+        let Some((mid, pt, codec)) = self.selected(3) else {
+            return;
+        };
+        let pcm = std::array::from_fn(|_| queue.pop().unwrap_or_default());
+        let mut payload = [0; MAX_PACKET];
+        let encoder = self
+            .system
+            .get_or_insert_with(|| AudioCodec::new(self.opus));
+        let Some(n) = encoder.encode(codec, &pcm, &mut payload) else {
+            return;
+        };
+        // Capture may have stopped while a platform codec was running.
+        if self
+            .media
+            .screen_audio
+            .load()
+            .as_ref()
+            .is_some_and(|q| Arc::ptr_eq(q, &queue))
+        {
+            let ts = self
+                .ticks
+                .wrapping_mul(if codec == Codec::Opus { 960 } else { 160 });
+            self.write(3, mid, pt, ts, marker, &payload[..n]);
+            self.system_marker = false;
+        }
+    }
+
     pub fn tick(&mut self) -> Option<f32> {
         if !self.rtc.is_connected() {
             return None;
@@ -479,6 +533,7 @@ impl Engine {
             .retain(|_, video| video.last.elapsed().as_secs() < 10);
         self.mix_playback(Tick(self.origin.elapsed().as_micros() as u64));
         self.ticks = self.ticks.wrapping_add(1);
+        self.send_system_audio();
         let mut pcm = [0.; SAMPLES];
         if !self.media.audio.read_mic(&mut pcm) || !self.enabled[0] {
             self.talkspurt = true;
@@ -507,7 +562,10 @@ impl Engine {
     }
 
     pub fn remote_levels(&self) -> impl Iterator<Item = (&str, f32)> {
-        self.audio.values().map(|a| (a.peer_id.as_str(), a.level))
+        self.audio
+            .values()
+            .filter(|a| !a.is_screen)
+            .map(|a| (a.peer_id.as_str(), a.level))
     }
 
     fn receive(&mut self, p: RtpPacket) {
@@ -533,13 +591,15 @@ impl Engine {
             let rtc = &mut self.rtc;
             let mut new = || {
                 let mid = rtc.direct_api().stream_rx(&h.ssrc).map(|rx| rx.mid());
+                let stream = mid
+                    .and_then(|mid| rtc.media(mid))
+                    .map(|m| m.stream_id())
+                    .unwrap_or_default();
                 Listener {
                     mid,
                     clock: p.time.denom(),
-                    peer_id: mid
-                        .and_then(|mid| rtc.media(mid))
-                        .map(|m| m.stream_id().to_owned())
-                        .unwrap_or_default(),
+                    is_screen: stream.contains("-screen"),
+                    peer_id: stream.trim_end_matches("-screen").to_owned(),
                     level: 0.,
                     codec,
                     state: AudioCodec::new(opus),
@@ -680,7 +740,7 @@ impl Engine {
                 Output::Transmit(tx) => transport.send(tx).await,
                 Output::Event(Event::RtpPacket(p)) => self.receive(p),
                 Output::Event(Event::KeyframeRequest(k)) => {
-                    if let Some(i) = self.local[1..].iter().position(|&m| m == Some(k.mid)) {
+                    if let Some(i) = self.local[1..=2].iter().position(|&m| m == Some(k.mid)) {
                         self.media.idr[i].store(true, Ordering::Release)
                     }
                 }
@@ -756,6 +816,7 @@ mod tests {
         engine.audio.insert(
             1.into(),
             Listener {
+                is_screen: false,
                 mid: None,
                 clock: 8000,
                 peer_id: "alice".into(),

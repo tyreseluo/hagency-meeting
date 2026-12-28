@@ -226,12 +226,14 @@ impl crate::cascade::MediaCascadeBridge for SfuCascadeBridge {
                         peer_id,
                         track_id,
                         kind,
+                        is_screen_audio,
                         codec,
                     } => Out::LocalTrackPublished(CascadeTrackMeta {
                         meeting_code,
                         peer_id,
                         track_id,
                         kind,
+                        is_screen_audio,
                         codec: codec_to_wire(codec),
                     }),
                     In::LocalTrackUnpublished {
@@ -299,11 +301,12 @@ impl crate::cascade::MediaCascadeBridge for SfuCascadeBridge {
         track: &'a str,
         kind: hagency_meet_proto::MediaTrackKind,
         codec: u8,
+        is_screen_audio: bool,
     ) -> crate::cascade::BridgeResult<'a> {
         Box::pin(async move {
             let codec = wire_to_codec(codec)?;
             self.0
-                .upsert_remote_track(code, peer, track, kind, codec)
+                .upsert_remote_track_with_source(code, peer, track, kind, codec, is_screen_audio)
                 .await
         })
     }
