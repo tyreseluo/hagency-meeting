@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+# Build from the workspace root. Requires cargo-makepad, Python 3 and gzip.
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+out="$root/target/meet-wasm-dist"
+crate=hagency-meet-wasm
+usage() { echo "Usage: $0 [--out-dir DIR] [--crate NAME]"; }
+while (($#)); do
+    case "$1" in
+        --out-dir) out=${2:?missing output directory}; shift 2 ;;
+        --crate) crate=${2:?missing package name}; shift 2 ;;
+        --help|-h) usage; exit 0 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+done
+[[ "$crate" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ ]] || { echo "Invalid crate name" >&2; exit 2; }
+[[ $out = /* ]] || out="$PWD/$out"
+cd "$root"
+if ! command -v cargo-makepad >/dev/null; then
+    export PATH="$HOME/.cargo/bin:$PATH"
+fi
+for tool in cargo cargo-makepad gzip python3; do
+    command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }
+done
+
+cargo makepad wasm --no-threads --production --brotli build -p "$crate"
+
+# Never evaluate the generated inline script. Read the emitted artifact names,
+# including content hashes and (when enabled) Makepad's split-module manifest.
+python3 - "$crate" "$out" "$root/scripts/build-wasm-web.sh" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import posixpath
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from urllib.parse import quote
+
+crate, output, script = sys.argv[1:]
+out = Path(output)
+host = Path("crates/hagency-meet-web/host")
+base = Path("target/makepad-wasm-app")
+candidates = [base / profile / crate for profile in ("release", "small")]
+indexes = [d / "index.html" for d in candidates if (d / "index.html").is_file()]
+if not indexes:
+    sys.exit(f"No Makepad index.html in {candidates}")
+index = max(indexes, key=lambda p: p.stat().st_mtime_ns)
+src = index.parent
+if not (host / "meet_wasm_host.js").is_file():
+    sys.exit(f"Missing {host}/meet_wasm_host.js")
+if out.is_symlink() or (out.exists() and (not out.is_dir() or
+        (any(out.iterdir()) and not (out / ".meet-wasm-dist").is_file()))):
+    sys.exit(f"Choose an empty directory or a previous Meet distribution: {out}")
+out.parent.mkdir(parents=True, exist_ok=True)
+brotli = shutil.which("brotli")
+
+def files(root):
+    return sorted(p for p in root.rglob("*") if p.is_file())
+
+def replace_text(path, text):
+    if path.exists() and path.read_text() == text:
+        return
+    path.write_text(text)
+    # cargo-makepad also compresses its HTML and JS. Never serve old bytes.
+    for ext in (".gz", ".br"):
+        Path(str(path) + ext).unlink(missing_ok=True)
+
+with tempfile.TemporaryDirectory(prefix=".meet-build-", dir=out.parent) as tmp:
+    dist = Path(tmp) / "dist"
+    for source, dest in ((src, dist), (host, dist / "host")):
+        if any(p.is_symlink() for p in source.rglob("*")):
+            sys.exit(f"Refusing symlinks in {source}")
+        shutil.copytree(source, dest, dirs_exist_ok=True)
+
+    shell = index.read_text()
+    main = re.search(r"""fetch_and_instantiate_wasm\(\s*['"](?:\./)?([\w.-]+\.wasm)['"]""", shell)
+    if main:
+        wasm = main.group(1)
+    else:
+        binaries = [p.name for p in dist.glob("*.wasm")
+                    if ".secondary." not in p.name and not p.name.endswith(".names.wasm")]
+        if len(binaries) != 1:
+            sys.exit(f"Cannot identify primary Wasm in {index}")
+        wasm = binaries[0]
+
+    digest = hashlib.sha256(Path(script).read_bytes())
+    for p in files(dist):
+        if p.suffix not in (".gz", ".br"):
+            digest.update(p.relative_to(dist).as_posix().encode() + b"\0")
+            digest.update(hashlib.sha256(p.read_bytes()).digest())
+    version = digest.hexdigest()[:16]
+
+    def asset(name):
+        if name.startswith("/") or ".." in Path(name).parts or not (dist / name).is_file():
+            sys.exit(f"Missing or unsafe web asset: {name}")
+        url = "/wasm/" + quote(name)
+        return url + ("?v=" + version if name.endswith((".wasm", ".js", ".mjs", ".css")) else "")
+
+    # Root every local import, including the host's ./makepad_platform alias.
+    # Keep API paths, blob URLs and external module specifiers untouched.
+    local = re.compile(r"""(?P<q>['"])(?P<path>(?:\.{1,2}/|/wasm/)[\w./-]+\.(?:m?js|wasm|css|ttf|otf|woff2))(?:\?v=[\w.-]+)?(?P=q)""")
+    for p in files(dist):
+        if p.suffix not in (".js", ".mjs", ".css"):
+            continue
+        def rewrite(match):
+            raw = match.group("path")
+            if raw.startswith("/wasm/"):
+                name = raw[6:]
+            elif raw.startswith(("./makepad_platform/", "./makepad_wasm_bridge/")):
+                name = raw[2:]
+            else:
+                name = posixpath.normpath(posixpath.join(p.parent.relative_to(dist).as_posix(), raw))
+            if not (dist / name).is_file():
+                return match.group(0)
+            return match.group("q") + asset(name) + match.group("q")
+
+        text = local.sub(rewrite, p.read_text())
+        if p.suffix == ".css":
+            text = re.sub(r"url\((?![/'\"#]|data:|https?:)([\w./-]+)\)",
+                          lambda m: "url(" + asset(posixpath.normpath(posixpath.join(
+                              p.parent.relative_to(dist).as_posix(), m.group(1)))) + ")", text)
+        if p.relative_to(dist).as_posix() == "makepad_platform/web.js":
+            # Makepad derives /j/<code>/<crate>/resources/... from location.pathname
+            # in Rust. Remap only packaged resources, preserving the real deep link
+            # for the meeting application and the original base for API requests.
+            hook = "new URL(url, window.location.href)"
+            if hook in text:
+                text = text.replace(hook, "meetResourceURL(url)")
+                text += r"""
+function meetResourceURL(raw) {
+    const url = new URL(raw, window.location.href);
+    if (url.origin === location.origin) {
+        url.pathname = url.pathname.replace(
+            /^\/(?:j\/(?:[^/]+\/)?|room\/)?([\w-]+\/resources\/.+)$/, "/wasm/$1");
+    }
+    return url;
+}
+"""
+        replace_text(p, text)
+
+    options = {}
+    for key, name in re.findall(r"""(split_data_url|secondary_wasm_url)\s*:\s*['"](?:\./)?([\w.-]+)['"]""", shell):
+        options[key] = asset(name)
+    if re.search(r"defer_secondary_wasm\s*:\s*true", shell):
+        options["defer_secondary_wasm"] = True
+
+    host_url = asset("host/meet_wasm_host.js")
+    css = asset("makepad_platform/full_canvas.css")
+    workers = ""
+    for name in ("audio_worklet", "web_worker"):
+        path = f"makepad_platform/{name}.js"
+        if (dist / path).is_file():
+            workers += f'globalThis.makepad_{name}_url = "{asset(path)}";\n'
+    replace_text(dist / "meet_boot.js", f"""import {{ MeetWasmWebGL }} from "{host_url}";
+{workers}
+const wasm = await MeetWasmWebGL.fetch_and_instantiate_wasm(
+    "{asset(wasm)}", undefined, {json.dumps(options)});
+if (!wasm) throw new Error("Unable to load Hagency Meeting");
+const app = {{}};
+app.webgl = new MeetWasmWebGL(wasm, app, document.querySelector(".full_canvas"));
+""")
+    replace_text(dist / "index.html", f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<base href="/wasm/">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Hagency Meeting</title>
+<link rel="stylesheet" href="{css}">
+<link rel="preload" href="{asset(wasm)}" as="fetch" type="application/wasm" crossorigin>
+<link rel="modulepreload" href="{host_url}">
+<script type="module" src="{asset('meet_boot.js')}"></script>
+</head>
+<body>
+<canvas class="full_canvas"></canvas>
+<div class="canvas_loader"><div>Hagency Meeting</div></div>
+</body>
+</html>
+""")
+    for p in files(dist):
+        if p.suffix in (".js", ".mjs", ".css", ".wasm", ".ttf", ".otf"):
+            subprocess.run(["gzip", "-k", "-9", "-f", str(p)], check=True)
+            if brotli:
+                subprocess.run([brotli, "-k", "-q", "11", "-f", str(p)], check=True)
+    (dist / ".meet-wasm-dist").write_text(version + "\n")
+    previous = Path(tmp) / "previous"
+    if out.exists():
+        out.rename(previous)
+    try:
+        dist.rename(out)
+    except OSError:
+        if previous.exists():
+            previous.rename(out)
+        raise
+    print(f"Packaged {src} as {out} (v={version})")
+PY
