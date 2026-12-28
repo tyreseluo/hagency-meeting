@@ -2,7 +2,6 @@ use crate::{auth::bearer, hub::Join, ws, ApiError, App, Result};
 use axum::{
     extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State},
     http::{header, HeaderMap, HeaderValue},
-    response::Html,
     routing::{get, post},
     Json, Router,
 };
@@ -10,14 +9,16 @@ use hagency_meet_proto::{
     CreateMeetingRequest, HostControlCommand, JoinGuestRequest, JoinMeetingOutcome,
     JoinMeetingRequest, MeetingCode, MeetingInfo, MeetingStatus,
 };
-use hagency_meet_web::{APP_JS, INDEX_HTML, STYLES_CSS};
+use hagency_meet_web::{APP_JS, STYLES_CSS};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 use tower_http::{cors::CorsLayer, set_header::SetResponseHeaderLayer};
 
+mod web_dist;
+
 pub(crate) fn routes() -> Router<App> {
-    let page = get(|| async { Html(INDEX_HTML) });
+    let page = get(web_dist::shell);
     Router::new()
         .route("/", page.clone())
         .route("/j/{code}", page.clone())
@@ -63,6 +64,18 @@ pub(crate) fn routes() -> Router<App> {
         .layer(SetResponseHeaderLayer::overriding(
             header::CACHE_CONTROL,
             HeaderValue::from_static("no-store"),
+        ))
+        // Assets set their own cache policy. Keep the shell and API uncached.
+        .route(
+            "/wasm/{*path}",
+            get(web_dist::asset).layer(SetResponseHeaderLayer::overriding(
+                header::VARY,
+                HeaderValue::from_static("Accept-Encoding"),
+            )),
+        )
+        .layer(SetResponseHeaderLayer::overriding(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
         ))
         .layer(SetResponseHeaderLayer::overriding(
             header::REFERRER_POLICY,

@@ -62,6 +62,7 @@ impl TestServer {
         cfg.database_path = dir.path().join("meet.db");
         cfg.meet_hmac_secret_file = None;
         cfg.meet_ws_public_url = None;
+        cfg.meet_web_dist_dir = None;
         cfg.matrix_rtc_membership_token_file = None;
         cfg.require_sfu = cfg!(feature = "sfu");
         cfg.allow_dev_openid_bypass = homeserver.is_none();
@@ -2149,4 +2150,229 @@ async fn anonymous_creator_ticket_proves_admission_but_cannot_restore_host_privi
         403,
     )
     .await;
+}
+
+mod wasm_dist {
+    use super::*;
+    use reqwest::header::{
+        CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, REFERRER_POLICY, VARY,
+    };
+    use std::fs;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const INDEX: &str =
+        r#"<!doctype html><script type="module" src="/wasm/boot.js?v=123"></script>"#;
+    const IMMUTABLE: &str = "public, max-age=31536000, immutable";
+
+    async fn server() -> TestServer {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("dist");
+        fs::create_dir_all(root.join("nested")).unwrap();
+        for (name, data) in [
+            ("index.html", INDEX),
+            ("app.wasm", "plain"),
+            ("app.wasm.gz", "gzip"),
+            ("app.wasm.br", "br"),
+            (".env", "private"),
+            ("nested/boot.js", "export {}"),
+        ] {
+            fs::write(root.join(name), data).unwrap();
+        }
+        fs::write(dir.path().join("secret"), "secret").unwrap();
+        TestServer::configured(dir, None, move |cfg, _| {
+            cfg.meet_web_dist_dir = Some(root.join("nested/.."))
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn deep_links_and_api_stay_uncached() {
+        let s = server().await;
+        for path in [
+            "/",
+            "/j/844128025",
+            "/room/",
+            "/api/v1/regions",
+            "/healthz",
+            "/api/v1/meetings",
+        ] {
+            let res = s
+                .http
+                .get(format!("{}{path}", s.base))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 200);
+            assert_eq!(res.headers()[CACHE_CONTROL], "no-store");
+            assert_eq!(res.headers()[REFERRER_POLICY], "no-referrer");
+            if !path.starts_with("/api/") && path != "/healthz" {
+                assert_eq!(res.headers()[CONTENT_TYPE], "text/html; charset=utf-8");
+                assert_eq!(res.text().await.unwrap(), INDEX);
+            }
+        }
+        let fallback = TestServer::new().await;
+        let res = fallback
+            .http
+            .get(format!("{}/wasm/index.html", fallback.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 404);
+        assert_eq!(res.headers()[VARY], "Accept-Encoding");
+    }
+
+    #[tokio::test]
+    async fn encoding_priority_exclusions_and_head() {
+        let s = server().await;
+        let url = format!("{}/wasm/app.wasm?v=abc123", s.base);
+        for (accept, encoding, body) in [
+            ("gzip, br", Some("br"), "br"),
+            ("gzip", Some("gzip"), "gzip"),
+            ("br;q=0, gzip", Some("gzip"), "gzip"),
+            ("*, BR; Q=0.0", Some("gzip"), "gzip"),
+            ("gzip;q=0, br;q=0.000", None, "plain"),
+            ("identity", None, "plain"),
+        ] {
+            for method in [reqwest::Method::GET, reqwest::Method::HEAD] {
+                let res = s
+                    .http
+                    .request(method.clone(), &url)
+                    .header("accept-encoding", accept)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(res.status(), 200);
+                let h = res.headers();
+                assert_eq!(h[CONTENT_TYPE], "application/wasm");
+                assert_eq!(h[CACHE_CONTROL], IMMUTABLE);
+                assert_eq!(h[VARY], "Accept-Encoding");
+                assert_eq!(
+                    h.get(CONTENT_ENCODING).map(|v| v.to_str().unwrap()),
+                    encoding
+                );
+                assert_eq!(h[CONTENT_LENGTH], body.len().to_string());
+                assert_eq!(
+                    res.bytes().await.unwrap().as_ref(),
+                    if method == reqwest::Method::HEAD {
+                        b"" as &[u8]
+                    } else {
+                        body.as_bytes()
+                    }
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn asset_mime_and_cache_policy() {
+        let s = server().await;
+        let js = "application/javascript; charset=utf-8";
+        for (file, mime, immutable) in [
+            ("nested/boot.js", js, false),
+            ("boot.012345abcdef.mjs", js, true),
+            ("theme.css", "text/css; charset=utf-8", false),
+            ("cjk.ttf", "font/ttf", true),
+            ("bold.otf", "font/otf", true),
+            ("icons.woff2", "font/woff2", true),
+            ("vector.svg", "image/svg+xml", false),
+            ("icon.png", "image/png", false),
+            ("data.json", "application/json; charset=utf-8", false),
+            ("page.html", "text/html; charset=utf-8", false),
+            ("data.bin", "application/octet-stream", false),
+        ] {
+            fs::write(s.dir.path().join("dist").join(file), "asset").unwrap();
+            let res = s
+                .http
+                .get(format!("{}/wasm/{file}?rev=abc", s.base))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 200);
+            assert_eq!(res.headers()[CONTENT_TYPE], mime);
+            assert_eq!(
+                res.headers()[CACHE_CONTROL],
+                if immutable {
+                    IMMUTABLE
+                } else {
+                    "public, max-age=300"
+                }
+            );
+            assert_eq!(res.headers()["x-content-type-options"], "nosniff");
+            assert_eq!(res.text().await.unwrap(), "asset");
+        }
+    }
+
+    // A normal URL client removes dot segments before sending the request.
+    async fn raw_not_found(s: &TestServer, path: &str) {
+        let mut stream = TcpStream::connect(s.base.trim_start_matches("http://"))
+            .await
+            .unwrap();
+        stream.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: br, gzip\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 404"), "{path}: {response}");
+    }
+
+    #[tokio::test]
+    async fn rejects_traversal_and_hidden_paths() {
+        let s = server().await;
+        for path in [
+            "/wasm/",
+            "/wasm//index.html",
+            "/wasm/../index.html",
+            "/wasm/%2e%2e/secret",
+            "/wasm/..%2Fsecret",
+            "/wasm/%2Findex.html",
+            "/wasm/.env",
+            "/wasm/%2eenv",
+            "/wasm/nested/./boot.js",
+            "/wasm/nested",
+        ] {
+            raw_not_found(&s, path).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rejects_escaping_symlinks_including_precompressed_and_shell() {
+        use std::os::unix::fs::symlink;
+        let s = server().await;
+        let dist = s.dir.path().join("dist");
+        for path in ["escape", "app.wasm.br", "index.html"] {
+            let link = dist.join(path);
+            if link.exists() {
+                fs::remove_file(&link).unwrap();
+            }
+            symlink("../secret", link).unwrap();
+            raw_not_found(&s, &format!("/wasm/{path}")).await;
+        }
+        raw_not_found(&s, "/wasm/app.wasm").await;
+        raw_not_found(&s, "/").await;
+        symlink(".env", dist.join("public")).unwrap();
+        raw_not_found(&s, "/wasm/public").await;
+        symlink("..", dist.join("outside")).unwrap();
+        raw_not_found(&s, "/wasm/outside/secret").await;
+    }
+
+    #[tokio::test]
+    async fn missing_or_non_file_index_fails_at_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        for is_dir in [false, true] {
+            if is_dir {
+                fs::create_dir(dir.path().join("index.html")).unwrap();
+            }
+            let cfg = Config::parse_from([
+                "meet",
+                "--meet-hmac-secret",
+                KEY,
+                "--meet-web-dist-dir",
+                dir.path().to_str().unwrap(),
+            ]);
+            let message = router(cfg).await.unwrap_err().to_string();
+            assert!(
+                message.contains("MEET_WEB_DIST_DIR") && message.contains("index.html"),
+                "{message}"
+            );
+        }
+    }
 }

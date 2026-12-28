@@ -37,6 +37,9 @@ pub struct Config {
     pub meet_ws_public_url: Option<Url>,
     #[arg(long, env, default_value = "/Volumes/HagencyData/hagency-meet/meet.db")]
     pub database_path: PathBuf,
+    /// Static Makepad distribution produced by scripts/build-wasm-web.sh.
+    #[arg(long, env = "MEET_WEB_DIST_DIR")]
+    pub meet_web_dist_dir: Option<PathBuf>,
     #[arg(long, env, default_value = "https://client.hagency.org")]
     pub matrix_homeserver_url: Url,
     /// Expected Matrix ID domain, which can differ from the HTTP host.
@@ -76,6 +79,27 @@ pub struct Config {
 
 impl Config {
     pub(crate) fn init(&mut self) -> std::io::Result<()> {
+        if let Some(dir) = &self.meet_web_dist_dir {
+            let root = dir.canonicalize().map_err(|err| {
+                Error::new(
+                    err.kind(),
+                    format!("MEET_WEB_DIST_DIR {}: {err}", dir.display()),
+                )
+            })?;
+            let index = root.join("index.html");
+            let resolved = index.canonicalize().map_err(|err| {
+                Error::new(
+                    err.kind(),
+                    format!("MEET_WEB_DIST_DIR requires {}: {err}", index.display()),
+                )
+            })?;
+            if !resolved.starts_with(&root) || !resolved.is_file() {
+                return Err(Error::other(
+                    "MEET_WEB_DIST_DIR requires a regular index.html inside the distribution",
+                ));
+            }
+            self.meet_web_dist_dir = Some(root);
+        }
         self.regions()?;
         self.cascade_urls()?;
         if self.require_sfu && !cfg!(feature = "sfu") {
