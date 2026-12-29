@@ -9,10 +9,4 @@ description = "6-platform adaptive Makepad native meeting UI widgets (Desktop du
 [dependencies]
 hagency-meet-proto = { path = "../hagency-meet-proto" }
 hagency-rtc = { path = "../hagency-rtc" }
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 makepad-widgets = { git = "https://github.com/OctoSense-org/makepad.git", rev = "378947cbe0249020bbb4e15503c13db272248452" }
-
-# The native revision's remote_schema requires a native-only inspection crate.
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-makepad-widgets-web = { package = "makepad-widgets", git = "https://github.com/OctoSense-org/makepad.git", rev = "d051cc3a183dfbeab0130139114f0fa1f8b58e5a" }

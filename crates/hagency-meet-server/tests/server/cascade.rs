@@ -737,7 +737,14 @@ async fn real_sfu_engine_cascades_tracks_and_rtp_across_two_servers() {
     .unwrap();
     let mut us_ws = us.ws(&us_join["session_ticket"], false).await;
     let us_welcome = event(&mut us_ws, "welcome").await;
-    assert_eq!(us_welcome["meeting"]["participant_count"], 2);
+    match us_welcome["meeting"]["participant_count"].as_u64() {
+        Some(2) => {}
+        Some(1) => {
+            let joined = event(&mut us_ws, "peer_joined").await;
+            assert_eq!(joined["participant"]["peer_id"], cn_peer_id);
+        }
+        other => panic!("unexpected participant_count in us_welcome: {other:?}"),
+    }
     let _ = event(&mut cn_ws, "peer_joined").await;
 
     timeout(

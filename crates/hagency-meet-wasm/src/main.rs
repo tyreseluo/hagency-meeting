@@ -1,6 +1,4 @@
 #![forbid(unsafe_code)]
-#[cfg(target_arch = "wasm32")]
-pub extern crate makepad_widgets_web as makepad_widgets;
 use makepad_widgets::*;
 pub mod wire;
 app_main!(App, font_set: International);

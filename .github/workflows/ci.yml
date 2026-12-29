@@ -83,7 +83,9 @@ jobs:
           -p hagency-meet-ui -p hagency-meet-web -p hagency-meet-wasm
           -p hagency-meet-agent -p hagency-meet-server
       - run: cargo test -p hagency-meet-server --no-default-features
-      - run: cargo check --target wasm32-unknown-unknown -p hagency-meet-wasm
+      - run: >-
+          cargo check --target wasm32-unknown-unknown
+          --config crates/hagency-meet-wasm/wasm-patch.toml -p hagency-meet-wasm
 
   web-host:
     runs-on: ubuntu-latest

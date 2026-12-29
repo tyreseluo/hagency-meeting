@@ -5,10 +5,6 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(target_arch = "wasm32")]
-/// Browser hosts can import the same Makepad types as the meeting widgets.
-pub extern crate makepad_widgets_web as makepad_widgets;
-
 use hagency_meet_proto::{GuestJoinPolicy, HostControlCommand, MeetingInfo};
 use hagency_rtc::AudioOutputRoute;
 use makepad_widgets::*;

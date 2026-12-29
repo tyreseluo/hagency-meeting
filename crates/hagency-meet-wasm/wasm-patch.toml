@@ -1,0 +1,5 @@
+# The native revision's remote_schema pulls a native-only inspection crate on wasm32.
+# Redirect makepad-widgets to the Wasm-compatible revision during wasm32 builds only,
+# keeping crate manifests unified on one makepad-widgets dependency for native consumers.
+[patch."https://github.com/OctoSense-org/makepad.git"]
+makepad-widgets = { git = "https://www.github.com/OctoSense-org/makepad.git", rev = "d051cc3a183dfbeab0130139114f0fa1f8b58e5a" }

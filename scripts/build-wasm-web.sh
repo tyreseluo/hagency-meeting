@@ -31,9 +31,11 @@ done
 if [[ $crate == hagency-meet-wasm ]]; then
     export RUSTC_WRAPPER="$root/crates/hagency-meet-wasm/web-rustc.sh"
     cargo makepad wasm --no-threads --production --brotli build -p "$crate" \
+        --config "$root/crates/hagency-meet-wasm/wasm-patch.toml" \
         --config 'profile.release.package.makepad-platform.opt-level="s"'
 else
-    cargo makepad wasm --no-threads --production --brotli build -p "$crate"
+    cargo makepad wasm --no-threads --production --brotli build -p "$crate" \
+        --config "$root/crates/hagency-meet-wasm/wasm-patch.toml"
 fi
 
 # Never evaluate the generated inline script. Read the emitted artifact names,
