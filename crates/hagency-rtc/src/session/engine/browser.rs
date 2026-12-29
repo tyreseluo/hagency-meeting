@@ -320,6 +320,7 @@ async fn encrypted_screen_audio_mixes_without_a_speaker_or_mic_dependency() {
     let system = tone(1500.);
     let mut phase = 0;
     let mut stopped_at = 0;
+    let mut alice_peak = 0.0_f32;
     a.set_enabled([false, false, true]);
     ma.set_screen_audio_enabled(true);
     timeout(Duration::from_secs(6), async {
@@ -347,6 +348,14 @@ async fn encrypted_screen_audio_mixes_without_a_speaker_or_mic_dependency() {
                     mb.audio.mix_playback_pcm_f32(&mut mixed);
                     let voice = amplitude(&mixed,500.);
                     let shared = amplitude(&mixed,1500.);
+                    // The meter measures the latest decoded block. Device playback
+                    // drains queued blocks, so the audible mix can lag that peak.
+                    if phase == 1 {
+                        for (id, level) in b.remote_levels() {
+                            assert_eq!(id, "alice");
+                            alice_peak = alice_peak.max(level);
+                        }
+                    }
                     match phase {
                         0 if shared > 0.08 => {
                             assert!(voice < 0.02);
@@ -358,7 +367,7 @@ async fn encrypted_screen_audio_mixes_without_a_speaker_or_mic_dependency() {
                         1 if voice > 0.08 && shared > 0.08 => {
                             assert_eq!(b.audio.len(),2);
                             assert_eq!(b.remote_levels().count(),1);
-                            assert!(b.remote_levels().any(|(id,level)|id=="alice" && level > 0.1));
+                            assert!(alice_peak > 0.1, "mic peak during mixed playback: {alice_peak}");
                             a.set_enabled([true,false,false]);
                             stopped_at = a.seq[3];
                             phase = 2;
